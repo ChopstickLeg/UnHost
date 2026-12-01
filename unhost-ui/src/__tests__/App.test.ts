@@ -39,6 +39,41 @@ async function mountAt(path = '/') {
 }
 
 describe('operator UI integration', () => {
+  it('loads applications after importing a Swarm and refreshes the list with the cluster', async () => {
+    const manager = {
+      state: 'manager', engineVersion: '28.5.0', swarmId: 'swarm', imported: false, nodes: [],
+    }
+    fetchMock.mockResolvedValueOnce(json({ setupComplete: true }))
+      .mockResolvedValueOnce(json({ email }))
+      .mockResolvedValueOnce(json(manager))
+    const { wrapper } = await mountAt()
+    expect(wrapper.text()).toContain('Initialize or import the local Swarm cluster below')
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+
+    const clusterPanel = wrapper.get('[aria-labelledby="cluster-heading"]')
+    const importButton = clusterPanel.findAll('button').find(button => button.text() === 'Import Swarm')
+    if (!importButton) throw new Error('Missing import action')
+    const imported = { ...manager, imported: true }
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(json(imported)).mockResolvedValueOnce(json([]))
+    await importButton.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('No applications or external services')
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/docker/services?swarmId=swarm', expect.anything())
+
+    fetchMock.mockResolvedValueOnce(json(imported)).mockResolvedValueOnce(json([]))
+    await clusterPanel.get('button').trigger('click')
+    await flushPromises()
+    expect(fetchMock).toHaveBeenCalledTimes(8)
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/docker/services?swarmId=swarm', expect.anything())
+
+    fetchMock.mockResolvedValueOnce(json(disconnectedCluster))
+    await clusterPanel.get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Initialize or import the local Swarm cluster below')
+    expect(fetchMock).toHaveBeenCalledTimes(9)
+  })
+
   it('creates an account, signs in, and signs out through the real auth client', async () => {
     fetchMock.mockResolvedValueOnce(json({ setupComplete: false }))
     const { wrapper, router } = await mountAt()
@@ -147,6 +182,23 @@ describe('operator UI integration', () => {
     await wrapper.get('button').trigger('click')
     await flushPromises()
     expect(wrapper.get('h1').text()).toBe('Sign in')
+  })
+
+  it('preserves the deployment form during a failed cluster refresh', async () => {
+    fetchMock
+      .mockResolvedValueOnce(json({ setupComplete: true }))
+      .mockResolvedValueOnce(json({ email }))
+      .mockResolvedValueOnce(json({ ...disconnectedCluster, state: 'manager', swarmId: 'swarm', imported: true }))
+      .mockResolvedValueOnce(json([]))
+    const { wrapper } = await mountAt('/')
+    await wrapper.get('#application-name').setValue('in-progress')
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 503 }))
+    await wrapper.get('[aria-labelledby="cluster-heading"] button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[aria-labelledby="cluster-heading"] [role="alert"]').text())
+      .toContain('Unable to complete the cluster request')
+    expect(wrapper.get('#application-name').element).toHaveProperty('value', 'in-progress')
+    expect(wrapper.get('#deploy-application').isVisible()).toBe(true)
   })
 
   it('keeps the dashboard visible when sign-out fails', async () => {

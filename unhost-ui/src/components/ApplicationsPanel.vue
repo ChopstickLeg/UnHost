@@ -1,0 +1,452 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { Check, Copy, RefreshCw } from '@lucide/vue'
+import ApplicationLogs from './ApplicationLogs.vue'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import {
+  ApplicationRequestError, deployApplication, inspectApplication, listApplications, removeApplication,
+  restartApplication, scaleApplication,
+} from '@/lib/applications'
+import type { Application, ApplicationKind } from '@/lib/applications'
+import { copyText } from '@/lib/clipboard'
+import type { LocalCluster } from '@/lib/cluster'
+
+const props = defineProps<{ swarmId: string; cluster: LocalCluster | null }>()
+const applications = ref<Application[]>([])
+const selectedId = ref<string | null>(null)
+const selected = ref<Application | null>(null)
+const loading = ref(false)
+const inspecting = ref(false)
+const listError = ref('')
+const inspectError = ref('')
+const deployError = ref('')
+const actionError = ref('')
+const copyStatus = ref('')
+const deploying = ref(false)
+const deployOpen = ref(false)
+const inspectMissing = ref(false)
+const name = ref('')
+const image = ref('')
+const kinds: ApplicationKind[] = ['web', 'worker']
+const kind = ref<ApplicationKind>('web')
+const replicas = ref<string | number>(1)
+const desired = ref<string | number>('')
+const pending = ref(false)
+const confirming = ref(false)
+const restartKeys = new Map<string, string>()
+const retryingRestart = ref(false)
+const busy = computed(() => pending.value || deploying.value)
+const hasLiveService = computed(() => {
+  const status = selected.value?.rolloutStatus
+  return status !== 'pending' && status !== 'missing' && status !== 'removing'
+})
+let listRequest: AbortController | undefined
+let inspectRequest: AbortController | undefined
+let active = true
+let hasLoaded = false
+let copyTimer: ReturnType<typeof setTimeout> | undefined
+let copyAttempt = 0
+let pollTimer: ReturnType<typeof setTimeout> | undefined
+
+function clearCopiedState() {
+  copyAttempt++
+  clearTimeout(copyTimer)
+  copyStatus.value = ''
+}
+
+function message(cause: unknown) {
+  return cause instanceof Error ? cause.message : 'UnHost could not complete this request. Try again.'
+}
+
+function replicaCount(value: string | number) {
+  const count = Number(value)
+  return value !== '' && Number.isSafeInteger(count) && count >= 0 ? count : null
+}
+
+function isTransitioning(application: Application) {
+  return (
+    application.rolloutStatus === 'deploying' ||
+    application.rolloutStatus === 'updating' ||
+    application.rolloutStatus === 'rollback_started' ||
+    (application.desiredReplicas !== null && application.runningReplicas !== application.desiredReplicas)
+  )
+}
+
+function schedulePoll() {
+  clearTimeout(pollTimer)
+  pollTimer = undefined
+  if (!active || document.hidden) return
+  const transitioning =
+    applications.value.some(isTransitioning) || (selected.value ? isTransitioning(selected.value) : false)
+  pollTimer = setTimeout(() => {
+    if (!active || document.hidden) return
+    if (busy.value || loading.value || inspecting.value) {
+      schedulePoll()
+      return
+    }
+    void refresh(true)
+  }, transitioning ? 3000 : 5000)
+}
+
+function onVisibilityChange() {
+  if (document.hidden) {
+    clearTimeout(pollTimer)
+    pollTimer = undefined
+  } else if (active && !busy.value && !loading.value && !inspecting.value) {
+    void refresh(true)
+  }
+}
+
+async function refreshList(silent = false) {
+  listRequest?.abort()
+  const request = new AbortController()
+  listRequest = request
+  if (!silent) loading.value = true
+  listError.value = ''
+  try {
+    const items = await listApplications(props.swarmId, request.signal)
+    if (request.signal.aborted) return
+    applications.value = items
+    if (!hasLoaded && !items.length) deployOpen.value = true
+    hasLoaded = true
+    const first = items[0]
+    if (first && !selectedId.value) await inspect(first.id, silent)
+  } catch (cause) {
+    if (!request.signal.aborted) listError.value = message(cause)
+  } finally {
+    if (listRequest === request) loading.value = false
+  }
+}
+
+async function inspect(id: string, silent = false) {
+  inspectRequest?.abort()
+  const request = new AbortController()
+  inspectRequest = request
+  if (selectedId.value !== id) {
+    selectedId.value = id
+    selected.value = null
+    confirming.value = false
+    actionError.value = ''
+    clearCopiedState()
+    desired.value = ''
+    retryingRestart.value = restartKeys.has(id)
+  }
+  if (!silent) inspecting.value = true
+  inspectError.value = ''
+  inspectMissing.value = false
+  try {
+    const application = await inspectApplication(props.swarmId, id, request.signal)
+    if (request.signal.aborted) return
+    if (!selected.value || desired.value === (selected.value.desiredReplicas ?? '')) {
+      desired.value = application.desiredReplicas ?? ''
+    }
+    if (selectedId.value === id && application.id !== id) {
+      selectedId.value = application.id
+    }
+    selected.value = application
+  } catch (cause) {
+    if (request.signal.aborted) return
+    if (cause instanceof ApplicationRequestError && cause.status === 404) {
+      selected.value = null
+      inspectMissing.value = true
+    }
+    inspectError.value = message(cause)
+  } finally {
+    if (inspectRequest === request) inspecting.value = false
+  }
+}
+
+function clearSelection() {
+  inspectRequest?.abort()
+  selectedId.value = null
+  selected.value = null
+  confirming.value = false
+  inspecting.value = false
+  inspectError.value = ''
+  inspectMissing.value = false
+  clearCopiedState()
+}
+
+async function refresh(silent = false) {
+  clearTimeout(pollTimer)
+  pollTimer = undefined
+  try {
+    await Promise.all([refreshList(silent), selectedId.value ? inspect(selectedId.value, silent) : undefined])
+  } finally {
+    schedulePoll()
+  }
+}
+
+document.addEventListener('visibilitychange', onVisibilityChange)
+watch(() => props.cluster, () => { void refresh() }, { immediate: true })
+onBeforeUnmount(() => {
+  active = false
+  clearTimeout(pollTimer)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  clearCopiedState()
+  listRequest?.abort()
+  inspectRequest?.abort()
+})
+
+async function deploy() {
+  if (busy.value) return
+  deployError.value = ''
+  const count = replicaCount(replicas.value)
+  if (count === null || !name.value.trim() || !image.value.trim()) {
+    deployError.value = 'Enter an application name, a public image reference, and a non-negative whole number of replicas.'
+    return
+  }
+  deploying.value = true
+  try {
+    const id = await deployApplication(props.swarmId, {
+      name: name.value.trim(), image: image.value.trim(), kind: kind.value, replicas: count,
+    })
+    if (!active) return
+    name.value = ''
+    image.value = ''
+    replicas.value = 1
+    deployOpen.value = false
+    await Promise.all([refreshList(), inspect(id)])
+    await nextTick()
+    document.getElementById('selected-application')?.focus()
+  } catch (cause) {
+    deployError.value = message(cause)
+  } finally {
+    deploying.value = false
+  }
+}
+
+async function mutate(action: 'scale' | 'restart' | 'remove') {
+  const application = selected.value
+  if (!application?.managed || busy.value || inspecting.value) return
+  if (action === 'remove' && !confirming.value) return
+  const id = application.id
+  pending.value = true
+  actionError.value = ''
+  try {
+    if (action === 'scale') {
+      const count = replicaCount(desired.value)
+      if (count === null) throw new Error('Enter a non-negative whole number of replicas.')
+      await scaleApplication(props.swarmId, id, count)
+    } else if (action === 'restart') {
+      const key = restartKeys.get(id) ?? Array.from(
+        crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0'),
+      ).join('')
+      restartKeys.set(id, key)
+      await restartApplication(props.swarmId, id, key)
+      restartKeys.delete(id)
+      retryingRestart.value = false
+    } else {
+      await removeApplication(props.swarmId, id)
+      restartKeys.delete(id)
+      clearSelection()
+    }
+    if (active) await refresh()
+    if (active && action === 'remove') {
+      await nextTick()
+      const destination = document.getElementById('selected-application') ??
+        document.querySelector<HTMLElement>('[aria-controls="deploy-application"]')
+      destination?.focus()
+    }
+  } catch (cause) {
+    if (action === 'restart') {
+      if (cause instanceof ApplicationRequestError && cause.status === 422) {
+        restartKeys.delete(id)
+        retryingRestart.value = false
+      } else {
+        retryingRestart.value = true
+      }
+    }
+    actionError.value = message(cause)
+  } finally {
+    pending.value = false
+  }
+}
+
+async function copyDigest(digest: string) {
+  clearCopiedState()
+  const attempt = copyAttempt
+  let status = 'Digest copied.'
+  try {
+    await copyText(digest)
+  } catch {
+    status = 'Could not copy the digest. Select and copy it manually.'
+  }
+  if (copyAttempt !== attempt) return
+  copyStatus.value = status
+  copyTimer = setTimeout(clearCopiedState, 2000)
+}
+
+function openRemoveConfirmation() {
+  confirming.value = true
+  void nextTick(() => document.getElementById('cancel-remove')?.focus())
+}
+
+function cancelRemoveConfirmation() {
+  confirming.value = false
+  void nextTick(() => document.getElementById('remove-application')?.focus())
+}
+
+function statusColor(status: string | null) {
+  if (status === 'ready' || status === 'completed') return 'text-emerald-400'
+  if (status === 'degraded' || status?.includes('paused')) return 'text-red-300'
+  if (status) return 'text-amber-300'
+  return 'text-muted-foreground'
+}
+</script>
+
+<template>
+  <section aria-labelledby="applications-heading" class="space-y-5">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <h2 id="applications-heading" class="text-2xl font-semibold">Applications</h2>
+      <div class="flex flex-wrap items-center gap-2">
+        <Button variant="outline" :disabled="loading || inspecting || busy" @click="refresh()">
+          <RefreshCw aria-hidden="true" /> Refresh applications
+        </Button>
+        <Button aria-controls="deploy-application" :aria-expanded="deployOpen"
+          :disabled="deploying" @click="deployOpen = !deployOpen">
+          {{ deployOpen ? 'Hide deploy form' : 'Deploy application' }}
+        </Button>
+      </div>
+    </div>
+
+    <div v-show="deployOpen" id="deploy-application" class="rounded-xl border border-border bg-card p-5">
+      <form aria-label="Deploy application" class="space-y-4" @submit.prevent="deploy">
+        <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-[1fr_2fr_10rem_7rem]">
+          <div class="space-y-2">
+            <Label for="application-name">Name</Label>
+            <Input id="application-name" v-model="name" placeholder="my-app" required :disabled="busy" />
+          </div>
+          <div class="space-y-2">
+            <Label for="application-image">Public image reference</Label>
+            <Input id="application-image" v-model="image" class="font-mono" placeholder="nginx:stable"
+              required :disabled="busy" />
+          </div>
+          <div class="space-y-2">
+            <span id="application-kind" class="block text-sm font-medium">Kind</span>
+            <div role="group" aria-labelledby="application-kind"
+              class="flex w-fit rounded-lg border border-input bg-muted p-0.5">
+              <button v-for="option in kinds" :key="option" type="button"
+                :aria-pressed="kind === option" :disabled="busy"
+                class="h-7 rounded-md px-3 text-sm capitalize text-muted-foreground hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 aria-pressed:bg-card aria-pressed:text-foreground disabled:opacity-60"
+                @click="kind = option">{{ option }}</button>
+            </div>
+          </div>
+          <div class="space-y-2">
+            <Label for="application-replicas">Replicas</Label>
+            <Input id="application-replicas" v-model="replicas" type="number" min="0" step="1" required
+              class="tabular-nums" :disabled="busy" />
+          </div>
+        </div>
+        <p v-if="deployError" role="alert" class="text-sm text-red-300">{{ deployError }}</p>
+        <Button type="submit" :disabled="busy">{{ deploying ? 'Deploying…' : 'Deploy application' }}</Button>
+      </form>
+    </div>
+
+    <p v-if="listError" role="alert" class="text-sm text-red-300">{{ listError }}</p>
+    <p v-if="loading && !applications.length" role="status" class="text-sm text-muted-foreground">Loading applications…</p>
+    <p v-else-if="!applications.length && !listError" class="text-sm text-muted-foreground">No applications or external services in this Swarm cluster.</p>
+
+    <div class="grid items-start gap-5 lg:grid-cols-[minmax(16rem,1fr)_minmax(0,2fr)]">
+      <ul v-if="applications.length" aria-label="Applications and external services"
+        class="min-w-0 divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
+        <li v-for="application in applications" :key="application.id">
+          <button type="button" :aria-pressed="selectedId === application.id" :disabled="busy"
+            class="grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 px-4 py-3 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:-outline-offset-2 aria-pressed:bg-muted disabled:opacity-60"
+            @click="inspect(application.id)">
+            <span class="truncate font-medium">{{ application.name }}</span>
+            <span class="tabular-nums">{{ application.runningReplicas ?? '—' }} / {{ application.desiredReplicas ?? '—' }}</span>
+            <span class="text-xs text-muted-foreground">
+              {{ application.managed ? (application.kind === 'worker' ? 'Worker application' : 'Web application') : 'External service' }}
+            </span>
+            <span class="text-right text-xs capitalize" :class="statusColor(application.rolloutStatus)">
+              {{ application.rolloutStatus?.replaceAll('_', ' ') }}
+            </span>
+          </button>
+        </li>
+      </ul>
+
+      <div v-if="selectedId" class="min-w-0 space-y-4 lg:col-start-2">
+        <div v-if="inspectError" class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card p-4">
+          <p role="alert" class="text-sm text-red-300">{{ inspectError }}</p>
+          <Button v-if="inspectMissing" variant="ghost" @click="clearSelection">Dismiss</Button>
+        </div>
+        <p v-if="inspecting && !selected" role="status" class="text-sm text-muted-foreground">Inspecting application…</p>
+        <article v-if="selected" aria-labelledby="selected-application" class="min-w-0 space-y-5 rounded-xl border border-border bg-card p-5">
+          <header class="flex flex-wrap items-start justify-between gap-3">
+            <div class="min-w-0">
+              <h3 id="selected-application" tabindex="-1" class="break-all text-lg font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring/50">{{ selected.name }}</h3>
+              <p class="text-sm text-muted-foreground">
+                {{ selected.managed ? (selected.kind === 'worker' ? 'Worker application' : 'Web application') : 'External service · Read-only' }}
+              </p>
+            </div>
+            <div class="text-sm">
+              <p class="capitalize" :class="statusColor(selected.rolloutStatus)">{{ selected.rolloutStatus?.replaceAll('_', ' ') ?? 'Unknown status' }}</p>
+              <p class="text-muted-foreground"><span class="tabular-nums">{{ selected.runningReplicas ?? '—' }} / {{ selected.desiredReplicas ?? '—' }}</span> replicas running</p>
+            </div>
+          </header>
+
+          <dl class="space-y-2 text-sm">
+            <div class="min-w-0">
+              <dt class="text-muted-foreground">Image</dt>
+              <dd class="truncate font-mono text-xs" :title="selected.image ?? undefined">{{ selected.image?.split('@')[0] ?? 'Unavailable' }}</dd>
+            </div>
+            <div v-if="selected.digest" class="min-w-0">
+              <dt class="text-muted-foreground">Pinned digest</dt>
+              <dd class="flex min-w-0 items-center gap-2">
+                <code class="min-w-0 truncate text-xs" :title="selected.digest">{{ selected.digest }}</code>
+                <Button variant="ghost" size="icon-sm" aria-label="Copy digest" title="Copy digest"
+                  class="shrink-0" @click="copyDigest(selected.digest)">
+                  <Check v-if="copyStatus === 'Digest copied.'" aria-hidden="true" />
+                  <Copy v-else aria-hidden="true" />
+                </Button>
+              </dd>
+              <dd v-if="copyStatus" role="status" class="text-xs text-muted-foreground">{{ copyStatus }}</dd>
+            </div>
+          </dl>
+          <p v-if="selected.rolloutMessage" class="text-sm break-words text-muted-foreground">{{ selected.rolloutMessage }}</p>
+
+          <section v-if="selected.taskErrors?.length" aria-labelledby="task-errors-heading">
+            <h4 id="task-errors-heading" class="text-sm font-medium text-red-300">Task errors</h4>
+            <ul class="mt-2 space-y-2 text-sm">
+              <li v-for="task in selected.taskErrors" :key="task.taskId" class="border-l border-border pl-3 break-words">
+                <p class="capitalize text-muted-foreground">{{ task.state ?? 'Task' }} <code class="text-xs normal-case">{{ task.taskId }}</code></p>
+                <p v-if="task.message">{{ task.message }}</p>
+                <p v-if="task.error" class="text-red-300">{{ task.error }}</p>
+              </li>
+            </ul>
+          </section>
+
+          <section v-if="selected.managed" aria-label="Application actions" class="space-y-3 border-t border-border pt-4">
+            <div class="flex flex-wrap items-center gap-2">
+              <form v-if="hasLiveService" aria-label="Scale application" class="flex flex-wrap items-center gap-2" @submit.prevent="mutate('scale')">
+                <Label for="desired-replicas">Replicas</Label>
+                <Input id="desired-replicas" v-model="desired" type="number" min="0" step="1" required
+                  class="w-20 tabular-nums" :disabled="busy || inspecting" />
+                <Button type="submit" variant="outline" :disabled="busy || inspecting">Scale</Button>
+              </form>
+              <Button v-if="hasLiveService" variant="outline" :disabled="busy || inspecting" @click="mutate('restart')">
+                {{ retryingRestart ? 'Retry restart' : 'Restart' }}
+              </Button>
+              <Button v-if="!confirming" id="remove-application" variant="ghost" class="text-red-300 sm:ml-auto" :disabled="busy || inspecting"
+                @click="openRemoveConfirmation">Remove</Button>
+            </div>
+            <div v-if="confirming" class="flex flex-wrap items-center gap-2">
+              <p class="text-sm break-all text-muted-foreground">Remove {{ selected.name }} from this Swarm cluster?</p>
+              <Button variant="outline" class="text-red-300" :disabled="busy || inspecting" @click="mutate('remove')">Confirm removal</Button>
+              <Button id="cancel-remove" variant="ghost" :disabled="busy" @click="cancelRemoveConfirmation">Cancel</Button>
+            </div>
+            <p v-if="actionError" role="alert" class="text-sm text-red-300">{{ actionError }}</p>
+          </section>
+
+          <ApplicationLogs v-if="hasLiveService" :key="selected.id" :swarm-id="swarmId" :id="selected.id" />
+        </article>
+      </div>
+      <div v-else-if="applications.length" class="rounded-xl border border-border bg-card p-5 text-sm text-muted-foreground">
+        Select an application or service to view its details.
+      </div>
+    </div>
+  </section>
+</template>

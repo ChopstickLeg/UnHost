@@ -15,7 +15,7 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261125030026_AddLocalSwarms";
+    public override string LastMigrationId => "20261130212415_AddSwarmApplications";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -104,6 +104,66 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.HasKey("Id");
 
                 b.ToTable("LocalSwarms");
+            });
+
+        modelBuilder.Entity("Unhost.Infrastructure.Database.SwarmApplication", b =>
+            {
+                b.Property<string>("SwarmId")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("Name")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("IntentId")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("PinnedSpec")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<bool>("Removing")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("RequestHash")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("ServiceId")
+                    .HasColumnType("TEXT");
+
+                b.HasKey("SwarmId", "Name");
+
+                b.ToTable("SwarmApplications");
+            });
+
+        modelBuilder.Entity("Unhost.Infrastructure.Database.SwarmRestart", b =>
+            {
+                b.Property<string>("SwarmId")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("ServiceId")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("RequestKey")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("ForceUpdate")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.HasKey("SwarmId", "ServiceId", "RequestKey");
+
+                b.ToTable("SwarmRestarts");
+            });
+
+        modelBuilder.Entity("Unhost.Infrastructure.Database.SwarmApplication", b =>
+            {
+                b.HasOne("Unhost.Infrastructure.Database.LocalSwarm", null)
+                    .WithMany()
+                    .HasForeignKey("SwarmId")
+                    .OnDelete(DeleteBehavior.NoAction)
+                    .IsRequired();
             });
 #pragma warning restore 612, 618
     }

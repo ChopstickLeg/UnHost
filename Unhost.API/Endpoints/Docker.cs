@@ -1,7 +1,10 @@
 using System.Net;
+using System.Net.ServerSentEvents;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Mvc;
+using Unhost.Application.Models.Docker;
 using Unhost.Application.Models.DTO.Request;
 using Unhost.Application.Models.DTO.Response;
 using Unhost.Infrastructure.Database;
@@ -21,6 +24,16 @@ public static class Docker
                 {
                     return await next(context);
                 }
+                catch (ApplicationProblem error)
+                {
+                    return Results.Problem(error.Message, statusCode: error.StatusCode);
+                }
+                catch (HttpRequestException error) when (error.StatusCode is { } status &&
+                    ((int)status is >= 400 and < 500 or 501))
+                {
+                    var code = status == HttpStatusCode.Unauthorized ? StatusCodes.Status422UnprocessableEntity : (int)status;
+                    return Results.Problem(error.Message, statusCode: code);
+                }
                 catch (Exception error) when (IsDockerFailure(error, context.HttpContext.RequestAborted))
                 {
                     return Results.Problem("Check the Docker connection and Swarm manager health, then refresh.",
@@ -31,6 +44,22 @@ public static class Docker
         docker.MapPost("/init", Init);
         docker.MapPost("/import", Import);
         docker.MapGet("/join-commands", JoinCommands);
+        var applications = docker.MapGroup("").AddEndpointFilter(async (context, next) =>
+        {
+            var http = context.HttpContext;
+            var manager = http.RequestServices.GetRequiredService<SwarmApplications>();
+            http.Items[typeof(SwarmApplications)] = await manager.CheckClusterAsync(
+                http.Request.Query["swarmId"], http.RequestAborted);
+            return await next(context);
+        });
+        applications.MapGet("/services", GetServices);
+        applications.MapGet("/service/{id}", InspectService);
+        applications.MapGet("/service/{id}/logs", FollowServiceLogs);
+        applications.MapPost("/service", CreateService);
+        applications.MapPost("/service/{id}/update", ModifyService);
+        applications.MapPost("/service/{id}/scale", ScaleService);
+        applications.MapPost("/service/{id}/restart", RestartService);
+        applications.MapDelete("/service/{id}", RemoveService);
     }
 
     private static async Task<IResult> Cluster(
@@ -172,6 +201,82 @@ public static class Docker
             $"docker swarm join --token {tokens.Manager} {target}"));
     }
 
+    private static string SelectedSwarm(HttpContext context) => (string)context.Items[typeof(SwarmApplications)]!;
+
+    private static async Task<IResult> CreateService([FromBody] CreateServiceRequest request,
+        [FromHeader(Name = "X-Registry-Auth")] string? registryAuth, [FromServices] SwarmApplications applications,
+        HttpContext context, CancellationToken cancellation) =>
+        TypedResults.Ok(await applications.CreateAsync(SelectedSwarm(context), request, registryAuth, cancellation));
+
+    private static async Task<IResult> GetServices([FromServices] SwarmApplications applications,
+        HttpContext context, CancellationToken cancellation) =>
+        TypedResults.Ok(await applications.ListAsync(SelectedSwarm(context), cancellation));
+
+    private static async Task<IResult> InspectService(string id,
+        [FromServices] SwarmApplications applications, HttpContext context, CancellationToken cancellation) =>
+        TypedResults.Ok(await applications.InspectAsync(SelectedSwarm(context), id, cancellation));
+
+    private static async Task<IResult> FollowServiceLogs(string id, [FromQuery] int? tail,
+        [FromServices] ServiceLogStreams streams, [FromServices] DockerService docker,
+        HttpContext context, CancellationToken cancellation)
+    {
+        var backlog = tail ?? 100;
+        if (backlog is < 0 or > ServiceLogStreams.MaximumTail)
+        {
+            return Results.Problem($"Tail must be between 0 and {ServiceLogStreams.MaximumTail}.",
+                statusCode: StatusCodes.Status400BadRequest);
+        }
+
+        var service = await docker.InspectServiceAsync(id, cancellation);
+        var subscription = await streams.SubscribeAsync(SelectedSwarm(context), service.Id, backlog, cancellation);
+        context.Response.RegisterForDispose(subscription);
+        return TypedResults.ServerSentEvents(ReadLogEvents(subscription, cancellation));
+    }
+
+    private static async IAsyncEnumerable<SseItem<DockerLogEntry?>> ReadLogEvents(
+        ServiceLogStreams.Subscription subscription, [EnumeratorCancellation] CancellationToken cancellation)
+    {
+        yield return new(null, "ready");
+        await foreach (var entry in subscription.Reader.ReadAllAsync(cancellation))
+        {
+            yield return new(entry, entry.Stream == "error" ? "error" : "log");
+        }
+    }
+
+    private static async Task<IResult> ModifyService(string id, [FromQuery] ulong version,
+        [FromQuery] string? registryAuthFrom, [FromQuery] string? rollback,
+        [FromHeader(Name = "X-Registry-Auth")] string? registryAuth, [FromBody] DockerServiceSpec spec,
+        [FromServices] SwarmApplications applications, HttpContext context, CancellationToken cancellation) =>
+        TypedResults.Ok(await applications.UpdateAsync(SelectedSwarm(context), id, version, spec, registryAuthFrom,
+            rollback, registryAuth, cancellation));
+
+    private static async Task<IResult> ScaleService(string id, [FromBody] ScaleApplicationRequest request,
+        [FromServices] SwarmApplications applications, HttpContext context, CancellationToken cancellation)
+    {
+        if (request.Replicas is null)
+            return Results.Problem("Provide the desired number of replicas.", statusCode: 400);
+
+        await applications.ChangeAsync(SelectedSwarm(context), id, request.Replicas, null, cancellation);
+        return TypedResults.NoContent();
+    }
+
+    private static async Task<IResult> RestartService(string id, [FromHeader(Name = "Idempotency-Key")] string? key,
+        [FromServices] SwarmApplications applications, HttpContext context, CancellationToken cancellation)
+    {
+        if (string.IsNullOrWhiteSpace(key) || key.Length > 128)
+            return Results.Problem("Provide an Idempotency-Key header of up to 128 characters. Reuse the key when retrying this restart.", statusCode: 400);
+
+        await applications.ChangeAsync(SelectedSwarm(context), id, null, key, cancellation);
+        return TypedResults.NoContent();
+    }
+
+    private static async Task<IResult> RemoveService(string id, [FromServices] SwarmApplications applications,
+        HttpContext context, CancellationToken cancellation)
+    {
+        await applications.RemoveAsync(SelectedSwarm(context), id, cancellation);
+        return TypedResults.NoContent();
+    }
+
     private static bool ValidToken(string? token) =>
         token is not null && token.StartsWith("SWMTKN-", StringComparison.Ordinal) &&
         token.All(character => char.IsAsciiLetterOrDigit(character) || character == '-');
@@ -204,4 +309,12 @@ internal sealed class SwarmInitialization : IDisposable
 [JsonSerializable(typeof(ClusterJoinCommandsResponse))]
 [JsonSerializable(typeof(ProblemDetails))]
 [JsonSerializable(typeof(HttpValidationProblemDetails))]
+[JsonSerializable(typeof(CreateServiceRequest))]
+[JsonSerializable(typeof(CreateServiceResponse))]
+[JsonSerializable(typeof(DockerServiceSpec))]
+[JsonSerializable(typeof(UpdateServiceResponse))]
+[JsonSerializable(typeof(ServiceListItemResponse[]))]
+[JsonSerializable(typeof(ScaleApplicationRequest))]
+[JsonSerializable(typeof(ServiceListItemResponse))]
+[JsonSerializable(typeof(DockerLogEntry))]
 internal partial class AppJsonSerializerContext;

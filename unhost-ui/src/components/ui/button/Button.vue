@@ -6,6 +6,8 @@ import { cn } from 'cn'
 import { Primitive } from 'reka-ui'
 import { buttonVariants } from '.'
 
+defineOptions({ name: 'UiButton' })
+
 interface Props extends PrimitiveProps {
   variant?: ButtonVariants['variant']
   size?: ButtonVariants['size']
