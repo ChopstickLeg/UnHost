@@ -2,23 +2,25 @@ using System.Net.Http.Json;
 using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
+using Unhost.Application.Models.Docker;
 using Unhost.Infrastructure.Docker.Models;
 
 namespace Unhost.Infrastructure.Docker;
 
 public sealed class DockerService : IDisposable
 {
-    private static readonly Version MinimumApiVersion = new(1, 40);
-    private static readonly Version MaximumApiVersion = new(1, 44);
+    private static readonly Version MinimumApiVersion = new(1, 42);
+    private static readonly Version MaximumApiVersion = new(1, 57);
     private static readonly DockerJsonContext Json = DockerJsonContext.Default;
 
     private readonly HttpClient _http;
+    private readonly HttpClient _registryHttp;
     private volatile string? _apiPrefix;
 
     public DockerService(string socketPath = "/var/run/docker.sock")
     {
         var endpoint = new UnixDomainSocketEndPoint(socketPath);
-        _http = new HttpClient(new SocketsHttpHandler
+        var handler = new SocketsHttpHandler
         {
             UseProxy = false,
             AllowAutoRedirect = false,
@@ -36,10 +38,16 @@ public sealed class DockerService : IDisposable
                     throw;
                 }
             }
-        })
+        };
+        _http = new HttpClient(handler)
         {
             BaseAddress = new Uri("http://localhost"),
             Timeout = TimeSpan.FromSeconds(10)
+        };
+        _registryHttp = new HttpClient(handler, disposeHandler: false)
+        {
+            BaseAddress = _http.BaseAddress,
+            Timeout = TimeSpan.FromSeconds(60)
         };
     }
 
@@ -83,7 +91,174 @@ public sealed class DockerService : IDisposable
         return await SendAsync(message, Json.String, cancellationToken);
     }
 
-    public void Dispose() => _http.Dispose();
+    public async Task<DockerDistributionInspectResponse> InspectDistributionAsync(
+        string imageReference, CancellationToken cancellationToken = default, string? registryAuth = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(imageReference);
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"/distribution/{Uri.EscapeDataString(imageReference)}/json");
+        if (!string.IsNullOrEmpty(registryAuth))
+            request.Headers.TryAddWithoutValidation("X-Registry-Auth", registryAuth);
+
+        var distribution = await SendAsync(request,
+            Json.DockerDistributionInspectResponse, cancellationToken, _registryHttp);
+        return !string.IsNullOrWhiteSpace(distribution.Descriptor?.Digest)
+            ? distribution
+            : throw new JsonException("Docker returned a registry descriptor without a digest.");
+    }
+
+    public async Task<DockerServiceListItem[]> ListServicesAsync(CancellationToken cancellationToken = default)
+    {
+        var services = await GetAsync("/services?status=true", Json.DockerServiceListItemArray, cancellationToken);
+        if (services.Any(service => service is null || string.IsNullOrWhiteSpace(service.Id) ||
+            string.IsNullOrWhiteSpace(service.Spec?.Name)))
+        {
+            throw new JsonException("Docker returned incomplete Swarm service information.");
+        }
+
+        return services;
+    }
+
+    public async Task<DockerServiceListItem[]> ListServicesByNameAsync(string name, CancellationToken cancellationToken = default)
+    {
+        var filters = Uri.EscapeDataString(JsonSerializer.Serialize(new Dictionary<string, string[]> { ["name"] = [name] }, Json.DictionaryStringStringArray));
+        var services = await GetAsync($"/services?status=true&filters={filters}", Json.DockerServiceListItemArray, cancellationToken);
+        if (services.Any(service => service is null || string.IsNullOrWhiteSpace(service.Id) ||
+            string.IsNullOrWhiteSpace(service.Spec?.Name)))
+        {
+            throw new JsonException("Docker returned incomplete Swarm service information.");
+        }
+
+        return services;
+    }
+
+    public async Task<DockerServiceListItem> InspectServiceAsync(string id, CancellationToken cancellationToken)
+    {
+        var service = await GetAsync($"/services/{Uri.EscapeDataString(id)}", Json.DockerServiceListItem, cancellationToken);
+        return !string.IsNullOrWhiteSpace(service.Id) && !string.IsNullOrWhiteSpace(service.Spec?.Name)
+            ? service
+            : throw new JsonException("Docker returned incomplete Swarm service information.");
+    }
+
+    public Task<DockerSwarmTask[]> ListTasksAsync(CancellationToken cancellationToken) =>
+        GetAsync("/tasks", Json.DockerSwarmTaskArray, cancellationToken);
+
+    public Task<DockerSwarmTask[]> ListTasksAsync(string serviceId, CancellationToken cancellationToken)
+    {
+        // A Swarm service ID consists of lowercase base36 digits.
+        if (serviceId.Length == 0 || !serviceId.All(character => char.IsAsciiLetterOrDigit(character) || character == '-'))
+        {
+            throw new JsonException("Docker returned an invalid service ID.");
+        }
+
+        var filters = Uri.EscapeDataString($$"""{"service":["{{serviceId}}"]}""");
+        return GetAsync($"/tasks?filters={filters}", Json.DockerSwarmTaskArray, cancellationToken);
+    }
+
+    public async Task RemoveServiceAsync(string id, CancellationToken cancellationToken)
+    {
+        var prefix = await GetApiPrefixAsync(cancellationToken);
+        try
+        {
+            using var response = await _http.DeleteAsync($"{prefix}/services/{Uri.EscapeDataString(id)}", cancellationToken);
+            await EnsureSuccessAsync(response, cancellationToken);
+        }
+        catch (HttpRequestException)
+        {
+            _apiPrefix = null;
+            throw;
+        }
+    }
+
+    public static async Task EnsureSuccessAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        if (response.IsSuccessStatusCode)
+        {
+            return;
+        }
+
+        string? message = null;
+        try
+        {
+            if (response.Content.Headers.ContentType?.MediaType == "application/json")
+            {
+                message = (await response.Content.ReadFromJsonAsync(Json.DockerErrorResponse, cancellationToken))?.Message;
+            }
+        }
+        catch (JsonException)
+        {
+            // Preserve the HTTP status when the daemon returns a malformed error.
+        }
+
+        throw new HttpRequestException(message ?? $"Docker returned HTTP {(int)response.StatusCode}.", null, response.StatusCode);
+    }
+
+    public async Task<DockerServiceCreateResponse> CreateServiceAsync(
+        DockerServiceSpec request, CancellationToken cancellationToken = default, string? registryAuth = null)
+    {
+        using var message = CreateServiceSpecMessage("/services/create", request, registryAuth);
+        var service = await SendAsync(message, Json.DockerServiceCreateResponse, cancellationToken, _registryHttp);
+        return !string.IsNullOrWhiteSpace(service.Id)
+            ? service
+            : throw new JsonException("Docker created a service without returning its ID.");
+    }
+
+    public async Task<HttpResponseMessage> OpenServiceLogsAsync(
+        string id, int tail, CancellationToken cancellationToken)
+    {
+        var prefix = await GetApiPrefixAsync(cancellationToken);
+        var path = FormattableString.Invariant(
+            $"{prefix}/services/{Uri.EscapeDataString(id)}/logs?stdout=true&stderr=true&follow=true&tail={tail}");
+        try
+        {
+            return await _http.GetAsync(path, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        }
+        catch (HttpRequestException)
+        {
+            _apiPrefix = null;
+            throw;
+        }
+    }
+
+    public async Task<DockerServiceUpdateResponse> UpdateServiceAsync(
+        string id, ulong version, DockerServiceSpec request, string? registryAuthFrom = null,
+        string? rollback = null, string? registryAuth = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+        var path = FormattableString.Invariant($"/services/{Uri.EscapeDataString(id)}/update?version={version}");
+        if (registryAuthFrom is not null)
+        {
+            path += $"&registryAuthFrom={Uri.EscapeDataString(registryAuthFrom)}";
+        }
+
+        if (rollback is not null)
+        {
+            path += $"&rollback={Uri.EscapeDataString(rollback)}";
+        }
+
+        using var message = CreateServiceSpecMessage(path, request, registryAuth);
+        return await SendAsync(message, Json.DockerServiceUpdateResponse, cancellationToken);
+    }
+
+    private static HttpRequestMessage CreateServiceSpecMessage(string path, DockerServiceSpec spec, string? registryAuth)
+    {
+        var message = new HttpRequestMessage(HttpMethod.Post, path)
+        {
+            Content = JsonContent.Create(spec, Json.DockerServiceSpec)
+        };
+        if (!string.IsNullOrEmpty(registryAuth))
+        {
+            message.Headers.TryAddWithoutValidation("X-Registry-Auth", registryAuth);
+        }
+
+        return message;
+    }
+
+    public void Dispose()
+    {
+        _registryHttp.Dispose();
+        _http.Dispose();
+    }
 
     private async Task<T> GetAsync<T>(
         string path, JsonTypeInfo<T> type, CancellationToken cancellationToken)
@@ -93,13 +268,13 @@ public sealed class DockerService : IDisposable
     }
 
     private async Task<T> SendAsync<T>(
-        HttpRequestMessage request, JsonTypeInfo<T> type, CancellationToken cancellationToken)
+        HttpRequestMessage request, JsonTypeInfo<T> type, CancellationToken cancellationToken, HttpClient? client = null)
     {
         var prefix = await GetApiPrefixAsync(cancellationToken);
         request.RequestUri = new Uri(prefix + request.RequestUri, UriKind.Relative);
         try
         {
-            using var response = await _http.SendAsync(request, cancellationToken);
+            using var response = await (client ?? _http).SendAsync(request, cancellationToken);
             return await ReadAsync(response, type, cancellationToken);
         }
         catch (Exception error) when (error is HttpRequestException or OperationCanceledException)
@@ -136,7 +311,7 @@ public sealed class DockerService : IDisposable
     private static async Task<T> ReadAsync<T>(
         HttpResponseMessage response, JsonTypeInfo<T> type, CancellationToken cancellationToken)
     {
-        response.EnsureSuccessStatusCode();
+        await EnsureSuccessAsync(response, cancellationToken);
         return await response.Content.ReadFromJsonAsync(type, cancellationToken)
             ?? throw new JsonException("Docker returned a null response.");
     }

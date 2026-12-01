@@ -3,6 +3,8 @@ import type { HTMLAttributes } from 'vue'
 import { useVModel } from '@vueuse/core'
 import { cn } from 'cn'
 
+defineOptions({ name: 'UiInput' })
+
 const props = defineProps<{
   defaultValue?: string | number
   modelValue?: string | number

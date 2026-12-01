@@ -37,8 +37,9 @@ for (const action of ['initialize', 'import'] as const) {
     const swarmId = await identity.innerText()
 
     if (action === 'initialize') {
+      const localCluster = page.getByRole('region', { name: 'Local cluster' })
       await expect.poll(async () => {
-        await page.getByRole('button', { name: 'Refresh' }).click()
+        await localCluster.getByRole('button', { name: 'Refresh', exact: true }).click()
         await expect(imported).toBeVisible()
         const manager = page.getByRole('row').filter({
           has: page.getByRole('cell', { name: /^manager$/i }),
@@ -59,7 +60,7 @@ for (const action of ['initialize', 'import'] as const) {
       if (!worker) throw new Error('The worker join command was missing.')
       await dockerEngine.withJoinedWorker(worker, async (hostname) => {
         await expect.poll(async () => {
-          await page.getByRole('button', { name: 'Refresh' }).click()
+          await localCluster.getByRole('button', { name: 'Refresh', exact: true }).click()
           await expect(identity).toHaveText(swarmId)
           const node = page.getByRole('row').filter({ hasText: hostname })
           return await node.getByRole('cell', { name: /^worker$/i }).count() === 1 &&
