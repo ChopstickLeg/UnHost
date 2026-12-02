@@ -5,7 +5,10 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
+using Unhost.Application.Models.Docker;
 using Unhost.Application.Models.DTO.Response;
+using Unhost.Infrastructure.Docker;
+using Microsoft.Data.Sqlite;
 
 namespace Unhost.Tests.Integration;
 
@@ -16,6 +19,136 @@ public sealed class DockerApiTests
     private const string InitUrl = "/api/docker/init";
     private const string ImportUrl = "/api/docker/import";
     private const string JoinUrl = "/api/docker/join-commands";
+    private const string Scope = "?swarmId=swarm-test";
+    private const string ServicesUrl = "/api/docker/services" + Scope;
+    private const string CreateUrl = "/api/docker/service" + Scope;
+    private const string ServiceUrl = "/api/docker/service/service-test";
+    private const string ImageRepository = "registry.example.com:5000/team/web";
+    private const string ImageDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    [Fact]
+    public async Task ListServices_RequiresAuthenticationAndReturnsServiceDetails()
+    {
+        await using var engine = await Engine.StartAsync("active", manager: true);
+        using var factory = new ApiFactory { DockerSocketPath = engine.SocketPath };
+        using var client = factory.NewClient();
+
+        using var unauthorized = await client.GetAsync(ServicesUrl);
+        Assert.Equal(HttpStatusCode.Unauthorized, unauthorized.StatusCode);
+
+        await SignInAsync(client);
+        using var beforeImport = await client.GetAsync(ServicesUrl);
+        Assert.Equal(HttpStatusCode.Conflict, beforeImport.StatusCode);
+        await ImportAsync(client);
+        using var wrongCluster = await client.GetAsync("/api/docker/services?swarmId=other");
+        Assert.Equal(HttpStatusCode.Conflict, wrongCluster.StatusCode);
+
+        using var crossSite = new HttpRequestMessage(HttpMethod.Post, CreateUrl)
+        {
+            Content = JsonContent.Create(new { name = "web", image = $"{ImageRepository}:stable" })
+        };
+        crossSite.Headers.Add("Origin", "https://untrusted.example");
+        crossSite.Headers.Add("Sec-Fetch-Site", "cross-site");
+        using var forbidden = await client.SendAsync(crossSite);
+        Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+        using var wrongClusterCreate = await client.PostAsJsonAsync("/api/docker/service?swarmId=other",
+            new { name = "web", image = $"{ImageRepository}:stable" });
+        Assert.Equal(HttpStatusCode.Conflict, wrongClusterCreate.StatusCode);
+        Assert.Equal(0, engine.CreateCount);
+
+        var services = await client.GetFromJsonAsync<ServiceListItemResponse[]>(ServicesUrl);
+        var external = Assert.Single(services!);
+        Assert.Equal("external-test", external.Id);
+        Assert.False(external.Managed);
+        using var inspectMissing = await client.GetAsync(ServiceUrl + Scope);
+        Assert.Equal(HttpStatusCode.NotFound, inspectMissing.StatusCode);
+
+        using var scaleExternal = await client.PostAsJsonAsync("/api/docker/service/external-test/scale" + Scope, new { replicas = 3 });
+        using var removeExternal = await client.DeleteAsync("/api/docker/service/external-test" + Scope);
+        using var updateExternal = await client.PostAsJsonAsync("/api/docker/service/external-test/update" + Scope + "&version=42", new { });
+        using var restartExternal = await RestartAsync(client, "external-test", "first");
+        Assert.All(new[] { scaleExternal, removeExternal, updateExternal, restartExternal },
+            response => Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode));
+        Assert.Equal(0, engine.UpdateCount);
+        Assert.Equal(0, engine.RemoveCount);
+    }
+
+    [Fact]
+    public async Task Engine_ResolvesImageAndCreatesServiceWithPinnedDigest()
+    {
+        await using var engine = await Engine.StartAsync("active", manager: true);
+        using var docker = new DockerService(engine.SocketPath);
+
+        engine.DistributionDelay = TimeSpan.FromSeconds(11);
+        var image = await docker.InspectDistributionAsync($"{ImageRepository}:stable");
+        Assert.Equal(ImageDigest, image.Descriptor.Digest);
+        var platform = Assert.Single(image.Platforms!);
+        Assert.Equal("arm64", platform.Architecture);
+        Assert.Equal("linux", platform.Os);
+
+        var service = await docker.CreateServiceAsync(new DockerServiceSpec
+        {
+            Name = "web",
+            TaskTemplate = new() { ContainerSpec = new() { Image = $"{ImageRepository}@{image.Descriptor.Digest}" } },
+            Mode = new() { Replicated = new() { Replicas = 2 } },
+            Labels = new() { ["unhost.application"] = "web" },
+        });
+
+        Assert.Equal("service-test", service.Id);
+        Assert.Equal("example warning", Assert.Single(service.Warnings!));
+    }
+
+    [Fact]
+    public async Task ServiceMutations_ForwardNestedSpecAndUpdateOptions()
+    {
+        await using var engine = await Engine.StartAsync("active", manager: true);
+        using var factory = new ApiFactory { DockerSocketPath = engine.SocketPath };
+        using var client = factory.NewClient();
+        await SignInAsync(client);
+        await ImportAsync(client);
+        client.DefaultRequestHeaders.Add("X-Registry-Auth", "e30=");
+
+        var spec = new DockerServiceSpec
+        {
+            Name = "web",
+            TaskTemplate = new()
+            {
+                ContainerSpec = new()
+                {
+                    Image = $"{ImageRepository}@{ImageDigest}",
+                    ReadOnly = false,
+                    Mounts = [new() { Type = "tmpfs", Target = "/cache", TmpfsOptions = new() { Options = [["noexec"]] } }],
+                },
+                Resources = new() { MemorySwappiness = 0 },
+            },
+            Mode = new() { Replicated = new() { Replicas = 2 } },
+            Labels = new() { ["unhost.application"] = "web" },
+            UpdateConfig = new() { Order = "start-first" },
+        };
+        using var create = await client.PostAsJsonAsync(CreateUrl, spec);
+        Assert.Equal(HttpStatusCode.OK, create.StatusCode);
+
+        const string updateUrl = ServiceUrl + "/update" + Scope + "&version=42&registryAuthFrom=spec&rollback=none";
+        using var update = await client.PostAsJsonAsync(updateUrl, spec);
+        Assert.Equal(HttpStatusCode.OK, update.StatusCode);
+        var result = await update.Content.ReadFromJsonAsync<UpdateServiceResponse>();
+        Assert.Equal("update warning", Assert.Single(Assert.IsType<string[]>(result?.Warnings)));
+
+        Assert.Equal("e30=", engine.CreateRegistryAuth);
+        Assert.Equal("e30=", engine.UpdateRegistryAuth);
+        Assert.Equal("spec", engine.UpdateRegistryAuthFrom);
+        Assert.Equal("none", engine.UpdateRollback);
+        foreach (var forwarded in new[] { engine.CreatedSpec, engine.UpdatedSpec })
+        {
+            var task = forwarded.GetProperty("TaskTemplate");
+            var container = task.GetProperty("ContainerSpec");
+            Assert.False(container.GetProperty("ReadOnly").GetBoolean());
+            Assert.False(container.TryGetProperty("Secrets", out _));
+            Assert.Equal("noexec", container.GetProperty("Mounts")[0].GetProperty("TmpfsOptions").GetProperty("Options")[0][0].GetString());
+            Assert.Equal(0, task.GetProperty("Resources").GetProperty("MemorySwappiness").GetInt32());
+            Assert.Equal("start-first", forwarded.GetProperty("UpdateConfig").GetProperty("Order").GetString());
+        }
+    }
 
     [Fact]
     public async Task Init_AppliedBeforeDockerError_RegistersSameSwarmOnConcurrentRetries()
@@ -49,12 +182,13 @@ public sealed class DockerApiTests
     }
 
     [Theory]
-    [InlineData("active", "1.40", "worker")]
-    [InlineData("locked", "1.40", "unavailable")]
-    [InlineData("inactive", "1.45", "incompatible")]
-    public async Task Cluster_IdentifiesEngineWithNoManagerAccess(string nodeState, string minimumApi, string expected)
+    [InlineData("active", "1.40", "1.44", "worker")]
+    [InlineData("locked", "1.40", "1.57", "unavailable")]
+    [InlineData("inactive", "1.58", "1.58", "incompatible")]
+    public async Task Cluster_IdentifiesEngineWithNoManagerAccess(
+        string nodeState, string minimumApi, string apiVersion, string expected)
     {
-        await using var engine = await Engine.StartAsync(nodeState, minimumApi);
+        await using var engine = await Engine.StartAsync(nodeState, minimumApi, apiVersion: apiVersion);
         using var factory = new ApiFactory { DockerSocketPath = engine.SocketPath };
         using var client = factory.NewClient();
         await SignInAsync(client);
@@ -122,6 +256,270 @@ public sealed class DockerApiTests
         Assert.Equal(HttpStatusCode.ServiceUnavailable, malformed.StatusCode);
     }
 
+    [Fact]
+    public async Task Deploy_ResolvesTagAndShowsRolloutReplicasAndPullFailureInListAndInspect()
+    {
+        await using var engine = await Engine.StartAsync("active", manager: true);
+        using var factory = new ApiFactory { DockerSocketPath = engine.SocketPath };
+        using var client = factory.NewClient();
+        await SignInAsync(client);
+        await ImportAsync(client);
+
+        using var invalid = await client.PostAsJsonAsync(CreateUrl, new { image = "<invalid>" });
+        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        using var invalidImage = await client.PostAsJsonAsync(CreateUrl, new { name = "web", image = "<invalid>" });
+        Assert.Equal(HttpStatusCode.BadRequest, invalidImage.StatusCode);
+        using var unknown = await client.PostAsJsonAsync(CreateUrl, new { name = "web", image = $"{ImageRepository}:missing" });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, unknown.StatusCode);
+        Assert.Contains("manifest unknown", await unknown.Content.ReadAsStringAsync());
+        Assert.Equal(0, engine.CreateCount);
+
+        var request = new
+        {
+            name = "web", kind = "worker", image = $"{ImageRepository}:stable",
+            mode = new { replicated = new { replicas = 2 } },
+        };
+        var replies = await Task.WhenAll(client.PostAsJsonAsync(CreateUrl, request), client.PostAsJsonAsync(CreateUrl, request));
+        foreach (var reply in replies)
+        {
+            using (reply)
+            {
+                Assert.Equal(HttpStatusCode.OK, reply.StatusCode);
+                Assert.Equal("service-test", (await reply.Content.ReadFromJsonAsync<CreateServiceResponse>())?.Id);
+            }
+        }
+
+        Assert.Equal(1, engine.CreateCount);
+        Assert.Equal(2, engine.DistributionCount);
+        Assert.Equal("swarm-test", engine.CreatedSpec.GetProperty("Labels").GetProperty("unhost.swarm").GetString());
+        using var conflicting = await client.PostAsJsonAsync(CreateUrl, new { name = "web", image = "nginx" });
+        Assert.Equal(HttpStatusCode.Conflict, conflicting.StatusCode);
+
+        var listed = await client.GetFromJsonAsync<ServiceListItemResponse[]>(ServicesUrl);
+        var detail = await client.GetFromJsonAsync<ServiceListItemResponse>(ServiceUrl + Scope);
+        foreach (var item in new[] { Assert.Single(listed!, x => x.Managed), detail! })
+        {
+            Assert.Equal("worker", item.Kind);
+            Assert.Equal($"{ImageRepository}@{ImageDigest}", item.Image);
+            Assert.Equal(ImageDigest, item.Digest);
+            Assert.Equal(2UL, item.DesiredReplicas);
+            Assert.Equal(1UL, item.RunningReplicas);
+            Assert.Equal("paused", item.RolloutStatus);
+            Assert.Equal("update paused", item.RolloutMessage);
+            Assert.Equal(new ServiceTaskError("task-rejected", "rejected", "pull failed", "No such image"),
+                Assert.Single(item.TaskErrors!));
+        }
+    }
+
+    [Fact]
+    public async Task ApplicationActions_ScaleRestartAndRemoveConvergeAfterAmbiguousDockerErrors()
+    {
+        await using var engine = await Engine.StartAsync("active", manager: true);
+        using var factory = new ApiFactory { DockerSocketPath = engine.SocketPath };
+        using var client = factory.NewClient();
+        await SignInAsync(client);
+        await ImportAsync(client);
+
+        using var create = await client.PostAsJsonAsync(CreateUrl, new
+        {
+            name = "web",
+            taskTemplate = new
+            {
+                containerSpec = new
+                {
+                    image = $"{ImageRepository}@{ImageDigest}",
+                    env = new[] { "APP_ENV=production" },
+                    mounts = new[] { new { type = "tmpfs", target = "/cache" } },
+                },
+                resources = new { memorySwappiness = 0 },
+            },
+            updateConfig = new { order = "start-first" },
+        });
+        Assert.Equal(HttpStatusCode.OK, create.StatusCode);
+        Assert.Equal(0, engine.DistributionCount);
+
+        using var retag = await client.PostAsJsonAsync(ServiceUrl + "/update" + Scope + "&version=42",
+            new { taskTemplate = new { containerSpec = new { image = $"{ImageRepository}:stable" } } });
+        Assert.Equal(HttpStatusCode.OK, retag.StatusCode);
+        Assert.Equal(1, engine.DistributionCount);
+        var updatedTask = engine.UpdatedSpec.GetProperty("TaskTemplate");
+        var updatedContainer = updatedTask.GetProperty("ContainerSpec");
+        Assert.Equal($"{ImageRepository}@{ImageDigest}", updatedContainer.GetProperty("Image").GetString());
+        Assert.Equal("APP_ENV=production", updatedContainer.GetProperty("Env")[0].GetString());
+        Assert.Equal("/cache", updatedContainer.GetProperty("Mounts")[0].GetProperty("Target").GetString());
+        Assert.Equal(0, updatedTask.GetProperty("Resources").GetProperty("MemorySwappiness").GetInt32());
+        Assert.Equal("start-first", engine.UpdatedSpec.GetProperty("UpdateConfig").GetProperty("Order").GetString());
+
+        engine.FailAfterUpdate = true;
+        using var failedScale = await client.PostAsJsonAsync(ServiceUrl + "/scale" + Scope, new { replicas = 0 });
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, failedScale.StatusCode);
+        using var scaleRetry = await client.PostAsJsonAsync(ServiceUrl + "/scale" + Scope, new { replicas = 0 });
+        Assert.Equal(HttpStatusCode.NoContent, scaleRetry.StatusCode);
+        Assert.Equal(0UL, engine.UpdatedSpec.GetProperty("Mode").GetProperty("Replicated").GetProperty("Replicas").GetUInt64());
+        Assert.Equal(2, engine.UpdateCount);
+
+        engine.FailAfterUpdate = true;
+        using var failedRestart = await RestartAsync(client, "service-test", "first");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, failedRestart.StatusCode);
+        using var restartRetry = await RestartAsync(client, "service-test", "first");
+        Assert.Equal(HttpStatusCode.NoContent, restartRetry.StatusCode);
+        using var nextRestart = await RestartAsync(client, "service-test", "second");
+        Assert.Equal(HttpStatusCode.NoContent, nextRestart.StatusCode);
+        using var delayedRetry = await RestartAsync(client, "service-test", "first");
+        Assert.Equal(HttpStatusCode.NoContent, delayedRetry.StatusCode);
+        Assert.Equal(4, engine.UpdateCount);
+        Assert.Equal(2UL, engine.UpdatedSpec.GetProperty("TaskTemplate").GetProperty("ForceUpdate").GetUInt64());
+
+        engine.FailAfterRemove = true;
+        using var failedRemove = await client.DeleteAsync(ServiceUrl + Scope);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, failedRemove.StatusCode);
+        using var removeRetry = await client.DeleteAsync(ServiceUrl + Scope);
+        Assert.Equal(HttpStatusCode.NoContent, removeRetry.StatusCode);
+        Assert.Equal(1, engine.RemoveCount);
+        await using var connection = new SqliteConnection($"Data Source={factory.DataDirectory}/unhost.db;Pooling=False");
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT COUNT(*) FROM SwarmRestarts WHERE SwarmId = 'swarm-test' AND ServiceId = 'service-test'";
+        Assert.Equal(0L, await command.ExecuteScalarAsync());
+
+        using var inspect = await client.GetAsync(ServiceUrl + Scope);
+        Assert.Equal(HttpStatusCode.NotFound, inspect.StatusCode);
+    }
+
+    [Fact]
+    public async Task Remove_ByNameCancelsPendingDeployment()
+    {
+        await using var engine = await Engine.StartAsync("active", manager: true);
+        using var factory = new ApiFactory { DockerSocketPath = engine.SocketPath };
+        using var client = factory.NewClient();
+        await SignInAsync(client);
+        await ImportAsync(client);
+
+        engine.FailBeforeCreate = true;
+        using var failed = await client.PostAsJsonAsync(CreateUrl, new { name = "web", image = $"{ImageRepository}:stable" });
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, failed.StatusCode);
+
+        using var removed = await client.DeleteAsync("/api/docker/service/web" + Scope);
+        Assert.Equal(HttpStatusCode.NoContent, removed.StatusCode);
+        Assert.Equal(0, engine.RemoveCount);
+
+        // A changed request would conflict with the saved intent if cancellation left it behind.
+        using var redeployed = await client.PostAsJsonAsync(CreateUrl,
+            new { name = "web", image = $"{ImageRepository}@{ImageDigest}" });
+        Assert.Equal(HttpStatusCode.OK, redeployed.StatusCode);
+    }
+
+    [Fact]
+    public async Task TaskHistory_SuppressesSupersededFailuresAndBatchesServiceList()
+    {
+        await using var engine = await Engine.StartAsync("active", manager: true);
+        using var factory = new ApiFactory { DockerSocketPath = engine.SocketPath };
+        using var client = factory.NewClient();
+        await SignInAsync(client);
+        await ImportAsync(client);
+        using var created = await client.PostAsJsonAsync(CreateUrl, new
+        {
+            name = "web", image = $"{ImageRepository}@{ImageDigest}", mode = new { replicated = new { replicas = 3 } },
+        });
+        Assert.Equal(HttpStatusCode.OK, created.StatusCode);
+        engine.CustomTaskHistory = true;
+
+        var deploying = await client.GetFromJsonAsync<ServiceListItemResponse>(ServiceUrl + Scope);
+        Assert.Equal("deploying", deploying!.RolloutStatus);
+        Assert.Empty(deploying.TaskErrors!);
+
+        engine.AddCurrentFailures = true;
+        var requests = engine.TaskRequests;
+        var services = await client.GetFromJsonAsync<ServiceListItemResponse[]>(ServicesUrl);
+        Assert.Equal(2, services!.Length);
+        Assert.Equal(requests + 1, engine.TaskRequests);
+        var managed = Assert.Single(services, service => service.Managed);
+        Assert.Equal("degraded", managed.RolloutStatus);
+        Assert.Equal(new[] { "newest-error", "current-error" }, managed.TaskErrors!.Select(error => error.TaskId));
+    }
+
+    [Fact]
+    public async Task Logs_StreamOutputAndReportUnsupportedDriver()
+    {
+        await using var engine = await Engine.StartAsync("active", manager: true);
+        using var factory = new ApiFactory { DockerSocketPath = engine.SocketPath };
+        using var client = factory.NewClient();
+        await SignInAsync(client);
+        await ImportAsync(client);
+        using var create = await client.PostAsJsonAsync(CreateUrl, new { name = "web", image = $"{ImageRepository}@{ImageDigest}" });
+        Assert.Equal(HttpStatusCode.OK, create.StatusCode);
+
+        engine.LogFailureStatus = 500;
+        using var unsupported = await client.GetAsync(ServiceUrl + "/logs" + Scope);
+        Assert.Equal(HttpStatusCode.NotImplemented, unsupported.StatusCode);
+        Assert.Contains("logging driver", await unsupported.Content.ReadAsStringAsync());
+
+        engine.LogFailureStatus = 501;
+        using var notImplemented = await client.GetAsync(ServiceUrl + "/logs" + Scope);
+        Assert.Equal(HttpStatusCode.NotImplemented, notImplemented.StatusCode);
+        Assert.Contains("journald", await notImplemented.Content.ReadAsStringAsync());
+
+        engine.LogFailureStatus = null;
+        using var logs = await client.GetAsync(ServiceUrl + "/logs" + Scope + "&tail=5");
+        Assert.Equal("text/event-stream", logs.Content.Headers.ContentType?.MediaType);
+        var events = await logs.Content.ReadAsStringAsync();
+        Assert.Contains("event: ready", events);
+        Assert.Contains("event: log", events);
+        Assert.Contains("application booted", events);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Startup_ReconcilesDeploymentWithOrWithoutAnExistingService(bool appliedBeforeFailure)
+    {
+        await using var engine = await Engine.StartAsync("active", manager: true);
+        using var owner = new ApiFactory { DockerSocketPath = engine.SocketPath };
+        var request = new { name = "web", image = $"{ImageRepository}:stable" };
+
+        using (var first = new ApiFactory(owner.DataDirectory) { DockerSocketPath = engine.SocketPath })
+        using (var client = first.NewClient())
+        {
+            await SignInAsync(client);
+            await ImportAsync(client);
+            engine.FailAfterCreate = appliedBeforeFailure;
+            engine.FailBeforeCreate = !appliedBeforeFailure;
+            using var interrupted = await client.PostAsJsonAsync(CreateUrl, request);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, interrupted.StatusCode);
+        }
+
+        using var second = new ApiFactory(owner.DataDirectory) { DockerSocketPath = engine.SocketPath };
+        using var restarted = second.NewClient();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using var connection = new SqliteConnection($"Data Source={owner.DataDirectory}/unhost.db;Pooling=False");
+        await connection.OpenAsync(timeout.Token);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT ServiceId FROM SwarmApplications WHERE Name = 'web' AND SwarmId = 'swarm-test'";
+        while ((await command.ExecuteScalarAsync(timeout.Token)) is not string)
+            await Task.Delay(25, timeout.Token);
+        Assert.Equal("service-test", await command.ExecuteScalarAsync(timeout.Token));
+
+        await LogInAsync(restarted);
+        using var retried = await restarted.PostAsJsonAsync(CreateUrl, request);
+        Assert.Equal(HttpStatusCode.OK, retried.StatusCode);
+        Assert.Equal("service-test", (await retried.Content.ReadFromJsonAsync<CreateServiceResponse>())?.Id);
+        Assert.Equal(appliedBeforeFailure ? 1 : 2, engine.CreateCount);
+        Assert.Equal(1, engine.DistributionCount);
+    }
+
+    private static async Task ImportAsync(HttpClient client)
+    {
+        using var import = await client.PostAsync(ImportUrl, null);
+        Assert.Equal(HttpStatusCode.NoContent, import.StatusCode);
+    }
+
+    private static async Task<HttpResponseMessage> RestartAsync(HttpClient client, string id, string key)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"/api/docker/service/{id}/restart{Scope}");
+        request.Headers.Add("Idempotency-Key", key);
+        return await client.SendAsync(request);
+    }
+
     private static async Task<LocalClusterResponse> ReadClusterAsync(HttpClient client) =>
         Assert.IsType<LocalClusterResponse>(await client.GetFromJsonAsync<LocalClusterResponse>(ClusterUrl));
 
@@ -132,7 +530,13 @@ public sealed class DockerApiTests
         using var setup = await client.PostAsJsonAsync("/api/auth/setup",
             new { email, password, bootstrapSecret = ApiFactory.BootstrapSecret });
         Assert.Equal(HttpStatusCode.Created, setup.StatusCode);
-        using var login = await client.PostAsJsonAsync("/api/auth/login", new { email, password, isPersistent = false });
+        await LogInAsync(client);
+    }
+
+    private static async Task LogInAsync(HttpClient client)
+    {
+        using var login = await client.PostAsJsonAsync("/api/auth/login",
+            new { email = "operator@example.com", password = "Test-Password123!", isPersistent = false });
         Assert.Equal(HttpStatusCode.OK, login.StatusCode);
     }
 
@@ -148,8 +552,43 @@ public sealed class DockerApiTests
         public int VersionRequests => Volatile.Read(ref _versionRequests);
         public string? AdvertiseAddress { get; private set; }
         public bool OmitReadiness { get; set; }
+        public JsonElement CreatedSpec { get; private set; }
+        public JsonElement UpdatedSpec { get; private set; }
+        public string? CreateRegistryAuth { get; private set; }
+        public string? UpdateRegistryAuth { get; private set; }
+        public string? UpdateRegistryAuthFrom { get; private set; }
+        public string? UpdateRollback { get; private set; }
 
-        public static async Task<Engine> StartAsync(string nodeState, string minimumApi = "1.40", bool manager = false)
+        private JsonElement? _service;
+        private ulong _serviceVersion = 42;
+        public int CreateCount { get; private set; }
+        public int UpdateCount { get; private set; }
+        public int RemoveCount { get; private set; }
+        public int DistributionCount { get; private set; }
+        public TimeSpan DistributionDelay { get; set; }
+        public int TaskRequests { get; private set; }
+        public bool CustomTaskHistory { get; set; }
+        public bool AddCurrentFailures { get; set; }
+        public bool FailBeforeCreate { get; set; }
+        public bool FailAfterCreate { get; set; }
+        public bool FailAfterUpdate { get; set; }
+        public bool FailAfterRemove { get; set; }
+        public int? LogFailureStatus { get; set; }
+
+        private object Service(string id, object spec, bool includeStatus) => new
+        {
+            ID = id,
+            Version = new { Index = id == "service-test" ? _serviceVersion : 42UL },
+            Spec = spec,
+            ServiceStatus = includeStatus && !CustomTaskHistory ? new { RunningTasks = 1, DesiredTasks = 2 } : null,
+            UpdateStatus = CustomTaskHistory ? null : new { State = "paused", Message = "update paused" },
+        };
+
+        private object ExternalService(bool includeStatus) =>
+            Service("external-test", new { Name = "external", Labels = new Dictionary<string, string> { ["unhost.application"] = "external" } }, includeStatus);
+
+        public static async Task<Engine> StartAsync(
+            string nodeState, string minimumApi = "1.40", bool manager = false, string apiVersion = "1.57")
         {
             var socketPath = Path.Combine(Path.GetTempPath(), $"unhost-{Guid.NewGuid():N}.sock");
             var builder = WebApplication.CreateSlimBuilder();
@@ -157,17 +596,18 @@ public sealed class DockerApiTests
             builder.Services.ConfigureHttpJsonOptions(options => options.SerializerOptions.PropertyNamingPolicy = null);
             var app = builder.Build();
             var engine = new Engine(app, socketPath, nodeState, manager);
+            var api = app.MapGroup($"/v{apiVersion}");
             app.MapGet("/version", () =>
             {
                 Interlocked.Increment(ref engine._versionRequests);
-                return new { Version = "28.5.0", ApiVersion = "1.51", MinAPIVersion = minimumApi };
+                return new { Version = "29.10.0", ApiVersion = apiVersion, MinAPIVersion = minimumApi };
             });
-            app.MapGet("/v1.44/info", () => new
+            api.MapGet("/info", () => new
             {
-                ServerVersion = "28.5.0",
+                ServerVersion = "29.10.0",
                 Swarm = new { LocalNodeState = engine._nodeState, ControlAvailable = engine._manager, NodeID = "manager-node" },
             });
-            app.MapPost("/v1.44/swarm/init", async Task<IResult> (HttpRequest request) =>
+            api.MapPost("/swarm/init", async Task<IResult> (HttpRequest request) =>
             {
                 Interlocked.Increment(ref engine._initCount);
                 using var body = await JsonDocument.ParseAsync(request.Body, cancellationToken: request.HttpContext.RequestAborted);
@@ -177,15 +617,118 @@ public sealed class DockerApiTests
                 engine._manager = true;
                 return Results.StatusCode(500);
             });
-            app.MapGet("/v1.44/swarm", () => new
+            api.MapGet("/swarm", () => new
             {
                 ID = "swarm-test",
                 JoinTokens = new { Worker = "SWMTKN-1-test-worker", Manager = "SWMTKN-1-test-manager" },
             });
-            app.MapGet("/v1.44/nodes", () => new[]
+            api.MapGet("/nodes", () => new[]
             {
                 Node("manager-node", "Zulu", "manager", engine.OmitReadiness ? null : "ready", "[2001:db8::1]:2377"),
                 Node("worker-node", "Alpha", "worker", "ready", null),
+            });
+            api.MapGet("/distribution/{**path}", async Task<IResult> (string path, CancellationToken cancellation) =>
+            {
+                engine.DistributionCount++;
+                await Task.Delay(engine.DistributionDelay, cancellation);
+                return Uri.UnescapeDataString(path) == $"{ImageRepository}:stable/json"
+                    ? Results.Json(new
+                    {
+                        Descriptor = new { digest = ImageDigest, mediaType = "application/vnd.oci.image.index.v1+json", size = 542 },
+                        Platforms = new[] { new { architecture = "arm64", os = "linux" } },
+                    })
+                    : Results.NotFound(new { message = "manifest unknown" });
+            });
+            api.MapPost("/services/create", async Task<IResult> (HttpRequest request) =>
+            {
+                engine.CreateCount++;
+                if (engine.FailBeforeCreate)
+                {
+                    engine.FailBeforeCreate = false;
+                    return Results.StatusCode(500);
+                }
+                if (engine._service.HasValue) return Results.Conflict();
+                using var body = await JsonDocument.ParseAsync(request.Body, cancellationToken: request.HttpContext.RequestAborted);
+                var spec = body.RootElement;
+                var image = spec.GetProperty("TaskTemplate").GetProperty("ContainerSpec").GetProperty("Image").GetString();
+                var label = spec.GetProperty("Labels").GetProperty("unhost.application").GetString();
+                if (spec.GetProperty("Name").GetString() != "web" || image != $"{ImageRepository}@{ImageDigest}" ||
+                    label != "web") return Results.BadRequest();
+                engine._service = engine.CreatedSpec = spec.Clone();
+                engine.CreateRegistryAuth = request.Headers["X-Registry-Auth"].ToString();
+                if (engine.FailAfterCreate) return Results.StatusCode(500);
+                return Results.Json(new { ID = "service-test", Warnings = new[] { "example warning" } }, statusCode: 201);
+            });
+            api.MapPost("/services/service-test/update", async Task<IResult> (HttpRequest request) =>
+            {
+                if (request.Query["version"] != engine._serviceVersion.ToString()) return Results.Conflict();
+                using var body = await JsonDocument.ParseAsync(request.Body, cancellationToken: request.HttpContext.RequestAborted);
+                engine._service = engine.UpdatedSpec = body.RootElement.Clone();
+                engine.UpdateRegistryAuth = request.Headers["X-Registry-Auth"].ToString();
+                engine.UpdateRegistryAuthFrom = request.Query["registryAuthFrom"].ToString();
+                engine.UpdateRollback = request.Query["rollback"].ToString();
+                engine.UpdateCount++;
+                engine._serviceVersion++;
+                if (engine.FailAfterUpdate)
+                {
+                    engine.FailAfterUpdate = false;
+                    return Results.StatusCode(500);
+                }
+                return Results.Json(new { Warnings = new[] { "update warning" } });
+            });
+            api.MapDelete("/services/service-test", IResult () =>
+            {
+                if (!engine._service.HasValue) return Results.NotFound();
+                engine.RemoveCount++;
+                engine._service = null;
+                return engine.FailAfterRemove ? Results.StatusCode(500) : Results.NoContent();
+            });
+            api.MapGet("/services", IResult (HttpRequest request) =>
+            {
+                if (request.Query["status"] != "true") return Results.BadRequest();
+                var services = new List<object> { engine.ExternalService(true) };
+                if (engine._service is { } spec) services.Add(engine.Service("service-test", spec, true));
+                return Results.Json(services);
+            });
+            api.MapGet("/services/{id}", IResult (string id) => id switch
+            {
+                "external-test" or "external" => Results.Json(engine.ExternalService(false)),
+                "service-test" or "web" when engine._service is { } spec => Results.Json(engine.Service("service-test", spec, false)),
+                _ => Results.NotFound(new { message = "no such service" }),
+            });
+            api.MapGet("/services/service-test/logs", IResult () => engine.LogFailureStatus switch
+            {
+                500 => Results.Json(new { message = "configured logging driver does not support reading" }, statusCode: 500),
+                501 => Results.StatusCode(501),
+                _ => Results.Text("application booted\n", "application/vnd.docker.raw-stream"),
+            });
+            api.MapGet("/tasks", IResult (HttpRequest request) =>
+            {
+                engine.TaskRequests++;
+                var filters = request.Query["filters"].ToString();
+                if (filters == """{"service":["external-test"]}""") return Results.Json(Array.Empty<object>());
+                if (filters.Length > 0 && filters != """{"service":["service-test"]}""") return Results.BadRequest();
+                if (engine.CustomTaskHistory)
+                {
+                    var tasks = new List<object>
+                    {
+                        SwarmTask("old-error", 1, "failed", "shutdown", 1, 5),
+                        SwarmTask("replacement", 1, "running", "running", 2, 2),
+                        SwarmTask("rolling-out", 2, "preparing", "running", 3, 3),
+                    };
+                    if (engine.AddCurrentFailures)
+                    {
+                        tasks.Add(SwarmTask("current-error", 2, "rejected", "shutdown", 4, 4));
+                        tasks.Add(SwarmTask("newest-error", 3, "failed", "shutdown", 3, 6));
+                    }
+                    return Results.Json(tasks);
+                }
+
+                return Results.Json(new[]
+                {
+                    new { ID = "task-running", ServiceID = "service-test", DesiredState = "running", Status = new { State = "running", Message = "", Err = "" } },
+                    new { ID = "task-rejected", ServiceID = "service-test", DesiredState = "shutdown", Status = new { State = "rejected", Message = "pull failed", Err = "No such image" } },
+                });
             });
             try
             {
@@ -198,6 +741,14 @@ public sealed class DockerApiTests
                 throw;
             }
         }
+
+        private static object SwarmTask(string id, int slot, string state, string desired, int created, int updated) => new
+        {
+            ID = id, ServiceID = "service-test", Slot = slot, DesiredState = desired,
+            CreatedAt = new DateTimeOffset(2026, 11, 30, 12, created, 0, TimeSpan.Zero),
+            UpdatedAt = new DateTimeOffset(2026, 11, 30, 12, updated, 0, TimeSpan.Zero),
+            Status = new { State = state },
+        };
 
         private static object Node(string id, string hostname, string role, string? readiness, string? address) => new
         {

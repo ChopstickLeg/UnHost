@@ -5,6 +5,8 @@ import { reactiveOmit } from '@vueuse/core'
 import { cn } from 'cn'
 import { Label } from 'reka-ui'
 
+defineOptions({ name: 'UiLabel' })
+
 const props = defineProps<LabelProps & { class?: HTMLAttributes['class'] }>()
 
 const delegatedProps = reactiveOmit(props, 'class')

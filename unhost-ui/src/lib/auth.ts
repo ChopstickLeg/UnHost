@@ -11,12 +11,14 @@ export type Credentials =
   | (AccountCredentials & { kind: 'login' })
   | (AccountCredentials & { kind: 'setup'; bootstrapSecret: string })
 
-export async function request(path: string, init?: RequestInit, timeout = 15_000): Promise<Response> {
+export async function request(path: string, init?: RequestInit, timeout: number | null = 15_000): Promise<Response> {
   try {
+    const deadline = timeout === null ? undefined : AbortSignal.timeout(timeout)
+    const signal = init?.signal && deadline ? AbortSignal.any([init.signal, deadline]) : init?.signal ?? deadline
     const response = await fetch(`/api/${path}`, {
       ...init,
       credentials: 'same-origin',
-      signal: AbortSignal.timeout(timeout),
+      signal,
     })
     if (response.redirected) {
       throw new Error('The server redirected the request. Check the UnHost server configuration.')

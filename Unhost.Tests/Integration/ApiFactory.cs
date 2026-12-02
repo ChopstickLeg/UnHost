@@ -7,12 +7,18 @@ namespace Unhost.Tests.Integration;
 public sealed class ApiFactory : WebApplicationFactory<Program>
 {
     private bool cleanedUp;
-    public string DataDirectory { get; } = Path.Combine(Path.GetTempPath(), "unhost-tests", Guid.NewGuid().ToString("N"));
+    private readonly bool ownsDirectory;
+    public string DataDirectory { get; }
     public string? DockerSocketPath { get; init; }
     public const string BootstrapSecret = "test-only-bootstrap-secret-with-enough-entropy";
 
-    public ApiFactory()
+    public ApiFactory(string? dataDirectory = null)
     {
+        ownsDirectory = dataDirectory is null;
+        DataDirectory = dataDirectory ?? Path.Combine(Path.GetTempPath(), "unhost-tests", Guid.NewGuid().ToString("N"));
+        if (!ownsDirectory)
+            return;
+
         Directory.CreateDirectory(DataDirectory);
         File.WriteAllText(Path.Combine(DataDirectory, "bootstrap.txt"), BootstrapSecret + "\r\n");
     }
@@ -34,7 +40,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
     protected override void Dispose(bool disposing)
     {
         base.Dispose(disposing);
-        if (disposing && !cleanedUp)
+        if (disposing && ownsDirectory && !cleanedUp)
         {
             cleanedUp = true;
             SqliteConnection.ClearAllPools();
