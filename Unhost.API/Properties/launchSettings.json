@@ -3,7 +3,6 @@
     "http": {
       "commandName": "Project",
       "launchBrowser": true,
-      "launchUrl": "",
       "environmentVariables": {
         "ASPNETCORE_ENVIRONMENT": "Development",
         "UnHost__DataDirectory": "../.secrets/debug-data",
@@ -15,7 +14,6 @@
     },
     "Ubuntu (WSL)": {
       "commandName": "WSL",
-      "distributionName": "Ubuntu",
       "launchBrowser": true,
       "environmentVariables": {
         "ASPNETCORE_ENVIRONMENT": "Development",
@@ -23,7 +21,9 @@
         "UnHost__DataDirectory": "../.secrets/wsl-debug-data",
         "UnHost__BootstrapSecretFile": "../.secrets/bootstrap.txt",
         "UnHost__DockerSocketPath": "/tmp/unhost-debug-engine/docker.sock"
-      }
+      },
+      "applicationUrl": "http://localhost:5189",
+      "distributionName": "Ubuntu"
     }
   },
   "$schema": "https://json.schemastore.org/launchsettings.json"

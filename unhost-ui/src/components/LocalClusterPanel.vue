@@ -4,10 +4,13 @@ import { Check, Copy } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { copyText } from '@/lib/clipboard'
 import { getCluster, getJoinCommands, importCluster, initializeCluster } from '@/lib/cluster'
 import type { JoinCommands, LocalCluster } from '@/lib/cluster'
 
 type JoinRole = keyof JoinCommands
+
+const emit = defineEmits<{ cluster: [LocalCluster | null] }>()
 
 const cluster = ref<LocalCluster | null>(null)
 const joins = ref<JoinCommands | null>(null)
@@ -32,34 +35,6 @@ function clearCopiedState() {
   copiedRole.value = null
 }
 
-async function copyText(text: string): Promise<void> {
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text)
-      return
-    } catch {
-      // Fall back for non-secure origins or denied clipboard permissions.
-    }
-  }
-
-  const textarea = document.createElement('textarea')
-  textarea.value = text
-  textarea.setAttribute('readonly', '')
-  textarea.style.position = 'fixed'
-  textarea.style.opacity = '0'
-  document.body.appendChild(textarea)
-  textarea.select()
-  let copied = false
-  try {
-    copied = document.execCommand('copy')
-  } finally {
-    document.body.removeChild(textarea)
-  }
-  if (!copied) {
-    throw new Error('Unable to copy the join command. Select and copy it manually.')
-  }
-}
-
 async function copyJoinCommand(role: JoinRole, command: string) {
   error.value = ''
   try {
@@ -70,9 +45,8 @@ async function copyJoinCommand(role: JoinRole, command: string) {
       copiedRole.value = null
       copiedResetTimer = undefined
     }, 2000)
-  } catch (cause) {
-    error.value =
-      cause instanceof Error ? cause.message : 'Unable to copy the join command. Select and copy it manually.'
+  } catch {
+    error.value = 'Unable to copy the join command. Select and copy it manually.'
   }
 }
 
@@ -92,8 +66,8 @@ async function run(action: () => Promise<void>) {
 async function loadCluster() {
   clearCopiedState()
   joins.value = null
-  cluster.value = null
   cluster.value = await getCluster()
+  emit('cluster', cluster.value)
 }
 
 function refresh() {
@@ -140,7 +114,7 @@ onBeforeUnmount(clearCopiedState)
     </p>
 
     <template v-if="cluster">
-      <div class="space-y-4 rounded-lg border border-border p-5">
+      <div class="space-y-4 rounded-xl border border-border bg-card p-5">
         <div>
           <p class="font-medium">{{ connectionLabels[cluster.state] }}</p>
           <p v-if="cluster.engineVersion" class="text-sm text-muted-foreground">
@@ -184,7 +158,7 @@ onBeforeUnmount(clearCopiedState)
             {{ joins ? 'Hide join commands' : 'Show join commands' }}
           </Button>
         </div>
-        <div v-if="joins" class="space-y-4 rounded-lg border border-border p-4">
+        <div v-if="joins" class="space-y-4 rounded-xl border border-border bg-card p-4">
           <p class="text-sm text-muted-foreground">Run the command for the desired role on the node you want to join.</p>
           <div>
             <p class="text-sm font-medium">Worker</p>
@@ -223,7 +197,7 @@ onBeforeUnmount(clearCopiedState)
             </div>
           </div>
         </div>
-        <div v-if="cluster.nodes.length" class="overflow-x-auto rounded-lg border border-border">
+        <div v-if="cluster.nodes.length" class="overflow-x-auto rounded-xl border border-border bg-card">
           <table class="w-full text-left text-sm">
             <thead class="border-b border-border text-muted-foreground">
               <tr>

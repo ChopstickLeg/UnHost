@@ -59,6 +59,11 @@ builder.Services.AddSingleton(_ => string.IsNullOrWhiteSpace(dockerSocketPath)
     ? new DockerService()
     : new DockerService(dockerSocketPath));
 builder.Services.AddSingleton<SwarmInitialization>();
+builder.Services.AddSingleton<ServiceLogStreams>();
+builder.Services.AddScoped<SwarmApplicationStore>();
+builder.Services.AddScoped<SwarmApplications>();
+builder.Services.AddSingleton<ApplicationMutationGate>();
+builder.Services.AddHostedService<SwarmApplicationReconciler>();
 
 // Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
 builder.Services.AddOpenApi();

@@ -17,6 +17,20 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
             swarm.Property(x => x.Id).ValueGeneratedNever();
         });
 
+        modelBuilder.Entity<SwarmApplication>(application =>
+        {
+            application.ToTable("SwarmApplications");
+            application.HasKey(x => new { x.SwarmId, x.Name });
+            application.HasOne<LocalSwarm>().WithMany().HasForeignKey(x => x.SwarmId).OnDelete(DeleteBehavior.NoAction);
+        });
+
+        modelBuilder.Entity<SwarmRestart>(restart =>
+        {
+            restart.ToTable("SwarmRestarts");
+            restart.HasKey(x => new { x.SwarmId, x.ServiceId, x.RequestKey });
+            restart.Property(x => x.ForceUpdate).HasConversion<string>();
+        });
+
         modelBuilder.Entity<OperatorUser>(user =>
         {
             user.ToTable("AspNetUsers");
