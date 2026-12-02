@@ -335,20 +335,7 @@ internal sealed partial class SwarmApplications(
             if (spec.Name is not null && spec.Name != current.Name)
                 throw new ApplicationProblem(400, "An application name cannot be changed.");
 
-            var task = spec.TaskTemplate ?? current.TaskTemplate!;
-            var container = task.ContainerSpec ?? current.TaskTemplate?.ContainerSpec ?? new();
-            spec = spec with
-            {
-                Name = current.Name,
-                Mode = ReplicatedMode(spec.Mode ?? current.Mode),
-                Labels = StampLabels(spec.Labels ?? current.Labels, current.Name!, current.Labels![KindLabel], swarm,
-                    current.Labels[IntentLabel]),
-                TaskTemplate = task with
-                {
-                    ForceUpdate = current.TaskTemplate?.ForceUpdate,
-                    ContainerSpec = container with { Image = container.Image ?? current.TaskTemplate?.ContainerSpec?.Image }
-                }
-            };
+            spec = MergeSpec(current, spec, swarm);
             RejectUnsupportedMounts(spec);
             spec = await PinImageAsync(spec, registryAuth, cancellation);
             await CheckClusterAsync(swarm, cancellation);
@@ -609,6 +596,79 @@ internal sealed partial class SwarmApplications(
         {
             [ApplicationLabel] = name, [KindLabel] = kind, [SwarmLabel] = swarm, [IntentLabel] = intent
         };
+
+    private static DockerServiceSpec MergeSpec(DockerServiceSpec current, DockerServiceSpec incoming, string swarm)
+    {
+        var currentTask = current.TaskTemplate;
+        var incomingTask = incoming.TaskTemplate;
+        var currentContainer = currentTask?.ContainerSpec;
+        var incomingContainer = incomingTask?.ContainerSpec;
+        var mergedContainer = incomingContainer is null
+            ? currentContainer ?? new()
+            : currentContainer is null
+                ? incomingContainer
+                : incomingContainer with
+                {
+                    Image = incomingContainer.Image ?? currentContainer.Image,
+                    Labels = incomingContainer.Labels ?? currentContainer.Labels,
+                    Command = incomingContainer.Command ?? currentContainer.Command,
+                    Args = incomingContainer.Args ?? currentContainer.Args,
+                    Hostname = incomingContainer.Hostname ?? currentContainer.Hostname,
+                    Env = incomingContainer.Env ?? currentContainer.Env,
+                    Dir = incomingContainer.Dir ?? currentContainer.Dir,
+                    User = incomingContainer.User ?? currentContainer.User,
+                    Groups = incomingContainer.Groups ?? currentContainer.Groups,
+                    Privileges = incomingContainer.Privileges ?? currentContainer.Privileges,
+                    TTY = incomingContainer.TTY ?? currentContainer.TTY,
+                    OpenStdin = incomingContainer.OpenStdin ?? currentContainer.OpenStdin,
+                    ReadOnly = incomingContainer.ReadOnly ?? currentContainer.ReadOnly,
+                    Mounts = incomingContainer.Mounts ?? currentContainer.Mounts,
+                    StopSignal = incomingContainer.StopSignal ?? currentContainer.StopSignal,
+                    StopGracePeriod = incomingContainer.StopGracePeriod ?? currentContainer.StopGracePeriod,
+                    Healthcheck = incomingContainer.Healthcheck ?? currentContainer.Healthcheck,
+                    Hosts = incomingContainer.Hosts ?? currentContainer.Hosts,
+                    DNSConfig = incomingContainer.DNSConfig ?? currentContainer.DNSConfig,
+                    Secrets = incomingContainer.Secrets ?? currentContainer.Secrets,
+                    OomScoreAdj = incomingContainer.OomScoreAdj ?? currentContainer.OomScoreAdj,
+                    Configs = incomingContainer.Configs ?? currentContainer.Configs,
+                    Isolation = incomingContainer.Isolation ?? currentContainer.Isolation,
+                    Init = incomingContainer.Init ?? currentContainer.Init,
+                    Sysctls = incomingContainer.Sysctls ?? currentContainer.Sysctls,
+                    CapabilityAdd = incomingContainer.CapabilityAdd ?? currentContainer.CapabilityAdd,
+                    CapabilityDrop = incomingContainer.CapabilityDrop ?? currentContainer.CapabilityDrop,
+                    Ulimits = incomingContainer.Ulimits ?? currentContainer.Ulimits,
+                };
+        var mergedTask = incomingTask is null
+            ? (currentTask ?? new()) with { ForceUpdate = currentTask?.ForceUpdate, ContainerSpec = mergedContainer }
+            : (currentTask is null ? incomingTask : incomingTask with
+            {
+                PluginSpec = incomingTask.PluginSpec ?? currentTask.PluginSpec,
+                NetworkAttachmentSpec = incomingTask.NetworkAttachmentSpec ?? currentTask.NetworkAttachmentSpec,
+                Resources = incomingTask.Resources ?? currentTask.Resources,
+                RestartPolicy = incomingTask.RestartPolicy ?? currentTask.RestartPolicy,
+                Placement = incomingTask.Placement ?? currentTask.Placement,
+                Runtime = incomingTask.Runtime ?? currentTask.Runtime,
+                Networks = incomingTask.Networks ?? currentTask.Networks,
+                LogDriver = incomingTask.LogDriver ?? currentTask.LogDriver,
+            }) with
+            {
+                ForceUpdate = currentTask?.ForceUpdate,
+                ContainerSpec = mergedContainer,
+            };
+
+        return incoming with
+        {
+            Name = current.Name,
+            Mode = ReplicatedMode(incoming.Mode ?? current.Mode),
+            Labels = StampLabels(incoming.Labels ?? current.Labels, current.Name!, current.Labels![KindLabel], swarm,
+                current.Labels[IntentLabel]),
+            TaskTemplate = mergedTask,
+            UpdateConfig = incoming.UpdateConfig ?? current.UpdateConfig,
+            RollbackConfig = incoming.RollbackConfig ?? current.RollbackConfig,
+            Networks = incoming.Networks ?? current.Networks,
+            EndpointSpec = incoming.EndpointSpec ?? current.EndpointSpec,
+        };
+    }
 
     private static void RejectUnsupportedMounts(DockerServiceSpec spec)
     {

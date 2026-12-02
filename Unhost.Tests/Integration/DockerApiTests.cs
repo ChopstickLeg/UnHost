@@ -320,7 +320,21 @@ public sealed class DockerApiTests
         await SignInAsync(client);
         await ImportAsync(client);
 
-        using var create = await client.PostAsJsonAsync(CreateUrl, new { name = "web", image = $"{ImageRepository}@{ImageDigest}" });
+        using var create = await client.PostAsJsonAsync(CreateUrl, new
+        {
+            name = "web",
+            taskTemplate = new
+            {
+                containerSpec = new
+                {
+                    image = $"{ImageRepository}@{ImageDigest}",
+                    env = new[] { "APP_ENV=production" },
+                    mounts = new[] { new { type = "tmpfs", target = "/cache" } },
+                },
+                resources = new { memorySwappiness = 0 },
+            },
+            updateConfig = new { order = "start-first" },
+        });
         Assert.Equal(HttpStatusCode.OK, create.StatusCode);
         Assert.Equal(0, engine.DistributionCount);
 
@@ -328,8 +342,13 @@ public sealed class DockerApiTests
             new { taskTemplate = new { containerSpec = new { image = $"{ImageRepository}:stable" } } });
         Assert.Equal(HttpStatusCode.OK, retag.StatusCode);
         Assert.Equal(1, engine.DistributionCount);
-        Assert.Equal($"{ImageRepository}@{ImageDigest}",
-            engine.UpdatedSpec.GetProperty("TaskTemplate").GetProperty("ContainerSpec").GetProperty("Image").GetString());
+        var updatedTask = engine.UpdatedSpec.GetProperty("TaskTemplate");
+        var updatedContainer = updatedTask.GetProperty("ContainerSpec");
+        Assert.Equal($"{ImageRepository}@{ImageDigest}", updatedContainer.GetProperty("Image").GetString());
+        Assert.Equal("APP_ENV=production", updatedContainer.GetProperty("Env")[0].GetString());
+        Assert.Equal("/cache", updatedContainer.GetProperty("Mounts")[0].GetProperty("Target").GetString());
+        Assert.Equal(0, updatedTask.GetProperty("Resources").GetProperty("MemorySwappiness").GetInt32());
+        Assert.Equal("start-first", engine.UpdatedSpec.GetProperty("UpdateConfig").GetProperty("Order").GetString());
 
         engine.FailAfterUpdate = true;
         using var failedScale = await client.PostAsJsonAsync(ServiceUrl + "/scale" + Scope, new { replicas = 0 });

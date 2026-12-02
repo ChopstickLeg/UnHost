@@ -12,7 +12,18 @@ for (const action of ['initialize', 'import'] as const) {
     if (!dockerEngine) throw new Error('This test requires an isolated Docker Engine.')
     if (action === 'import') await dockerEngine.initialize()
 
-    await page.goto('/')
+    // Initializing a nested Swarm can briefly churn host network interfaces.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await page.goto('/')
+        break
+      } catch (error) {
+        if (attempt >= 2 || !(error instanceof Error) || !error.message.includes('ERR_NETWORK_CHANGED')) {
+          throw error
+        }
+        await page.waitForTimeout(250)
+      }
+    }
     await page.getByLabel('Email', { exact: true }).fill('cluster@example.com')
     await page.getByLabel('Password', { exact: true }).fill('Cluster-Test123!')
     await page.getByLabel('Setup key', { exact: true }).fill(installation.bootstrapSecret)
