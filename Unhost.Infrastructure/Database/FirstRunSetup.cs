@@ -16,7 +16,7 @@ public sealed class FirstRunSetup(UnhostDbContext context, UserManager<OperatorU
         var connection = (SqliteConnection)database.Database.GetDbConnection();
         using var sqliteTransaction = connection.BeginTransaction(deferred: false);
         await using var transaction = await database.Database.UseTransactionAsync(sqliteTransaction, cancellationToken);
-        if (await database.Set<InstallationSetup>().AnyAsync(cancellation) ||
+        if (await database.InstallationSetups.AnyAsync(cancellation) ||
             await database.Operators.AnyAsync(cancellation))
         {
             return null;

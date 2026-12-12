@@ -18,5 +18,16 @@ namespace Unhost.Infrastructure.Docker.Models;
 [JsonSerializable(typeof(DockerSwarmTask[]))]
 [JsonSerializable(typeof(DockerErrorResponse))]
 [JsonSerializable(typeof(DockerServiceListItem))]
+[JsonSerializable(typeof(DockerNetwork))]
+[JsonSerializable(typeof(DockerNetworkCreateRequest))]
+[JsonSerializable(typeof(DockerNetworkCreateResponse))]
+[JsonSerializable(typeof(DockerVolume))]
+[JsonSerializable(typeof(DockerVolumeCreateRequest))]
 [JsonSerializable(typeof(string))]
 internal sealed partial class DockerJsonContext : JsonSerializerContext;
+
+internal sealed record DockerNetwork(string Id, string Name, string Driver, string Scope, Dictionary<string, string>? Labels);
+internal sealed record DockerNetworkCreateRequest(string Name, string Driver, string Scope, Dictionary<string, string> Labels);
+internal sealed record DockerNetworkCreateResponse(string Id);
+internal sealed record DockerVolume(string Name, string? Driver, Dictionary<string, string>? Labels);
+internal sealed record DockerVolumeCreateRequest(string Name, Dictionary<string, string> Labels);

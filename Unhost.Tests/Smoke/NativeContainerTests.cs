@@ -62,7 +62,9 @@ public sealed class NativeContainerTests(ITestOutputHelper output)
         Assert.Equal(email, (await client.GetFromJsonAsync<WhoAmIResponse>("/api/auth/me"))!.Email);
         Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/auth/setup", new
         {
-            email = "replacement@example.com", password, bootstrapSecret = container.BootstrapSecret
+            email = "replacement@example.com",
+            password,
+            bootstrapSecret = container.BootstrapSecret
         })).StatusCode);
         var logout = await client.PostAsync("/api/auth/logout", null);
         Assert.Equal(HttpStatusCode.OK, logout.StatusCode);

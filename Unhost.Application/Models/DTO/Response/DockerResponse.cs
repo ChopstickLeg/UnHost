@@ -1,6 +1,8 @@
 namespace Unhost.Application.Models.DTO.Response;
 
-public sealed record LocalClusterResponse(string State, string? EngineVersion, string? SwarmId, bool Imported, ClusterNodeResponse[] Nodes);
+public sealed record LocalClusterResponse(
+    string State, string? EngineVersion, string? SwarmId, bool Imported, ClusterNodeResponse[] Nodes,
+    bool? IngressReady = null, string? IngressError = null);
 
 public sealed record ClusterNodeResponse(string Id, string Hostname, string Role, string Readiness, string Availability);
 

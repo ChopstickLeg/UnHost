@@ -189,6 +189,7 @@ services:
       UnHost__BootstrapSecretFile: /run/secrets/bootstrap
     volumes:
       - unhost-data:/data
+      - unhost-caddy-admin:/run/unhost-caddy
       - type: bind
         source: $socket
         target: $socket
@@ -198,6 +199,10 @@ services:
       - bootstrap
 volumes:
   unhost-data:
+  unhost-caddy-admin:
+    name: unhost-caddy-admin
+    labels:
+      unhost.ingress.admin: "true"
 secrets:
   bootstrap:
     file: ./bootstrap.txt

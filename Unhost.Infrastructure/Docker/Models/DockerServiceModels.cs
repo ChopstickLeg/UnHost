@@ -28,7 +28,8 @@ public sealed record DockerSwarmTask(
     ulong Slot,
     DateTimeOffset? CreatedAt,
     DateTimeOffset? UpdatedAt,
-    DockerServiceTaskTemplate? Spec);
+    DockerServiceTaskTemplate? Spec,
+    [property: JsonPropertyName("NodeID")] string? NodeId = null);
 
 public sealed record DockerTaskStatus(string? State, string? Message, string? Err);
 

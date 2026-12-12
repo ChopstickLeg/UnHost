@@ -3,9 +3,11 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Unhost.Application.Models.Database;
 using Unhost.Application.Models.Docker;
 using Unhost.Application.Models.DTO.Request;
 using Unhost.Application.Models.DTO.Response;
+using Unhost.Infrastructure.Caddy;
 using Unhost.Infrastructure.Database;
 using Unhost.Infrastructure.Docker;
 using Unhost.Infrastructure.Docker.Models;
@@ -13,12 +15,15 @@ using Unhost.Infrastructure.Docker.Models;
 namespace Unhost.API.Endpoints;
 
 internal sealed partial class SwarmApplications(
-    DockerService docker, LocalSwarmStore clusters, SwarmApplicationStore store, ApplicationMutationGate gate)
+    DockerService docker, LocalSwarmStore clusters, SwarmApplicationStore store, ApplicationMutationGate gate,
+    CaddyService caddy)
 {
     private const string ApplicationLabel = "unhost.application";
     private const string KindLabel = "unhost.kind";
     private const string SwarmLabel = "unhost.swarm";
     private const string IntentLabel = "unhost.intent";
+    private const string RoutePublishedLabel = "unhost.ingress.published";
+    private const string AttachmentOwnershipLabel = "unhost.ingress.attachment";
     private static readonly AppJsonSerializerContext Json = AppJsonSerializerContext.Default;
 
     public async Task<string> CheckClusterAsync(string? selected, CancellationToken cancellation)
@@ -90,7 +95,10 @@ internal sealed partial class SwarmApplications(
             await CheckClusterAsync(swarm, cancellation);
             application = new()
             {
-                SwarmId = swarm, Name = name, IntentId = intentId, RequestHash = requestHash,
+                SwarmId = swarm,
+                Name = name,
+                IntentId = intentId,
+                RequestHash = requestHash,
                 PinnedSpec = JsonSerializer.Serialize(spec, Json.DockerServiceSpec)
             };
             store.Add(application);
@@ -228,6 +236,10 @@ internal sealed partial class SwarmApplications(
             foreach (var service in services)
             {
                 liveNames.Add(service.Spec.Name!);
+                if (service.Spec.Name == Docker.IngressName &&
+                    service.Spec.Labels?.GetValueOrDefault(Docker.IngressOwnership) == swarm)
+                    continue;
+
                 SwarmApplication? owned = null;
                 if (applications.TryGetValue(service.Spec.Name!, out var candidate) && IsOwned(candidate, service))
                 {
@@ -336,10 +348,46 @@ internal sealed partial class SwarmApplications(
                 throw new ApplicationProblem(400, "An application name cannot be changed.");
 
             spec = MergeSpec(current, spec, swarm);
+            var ingress = IngressAttachment(service);
+            if (ingress is not null)
+                spec = AttachIngress(spec, ingress);
             RejectUnsupportedMounts(spec);
             spec = await PinImageAsync(spec, registryAuth, cancellation);
             await CheckClusterAsync(swarm, cancellation);
             var result = await docker.UpdateServiceAsync(id, version, spec, registryAuthFrom, rollback, registryAuth, cancellation);
+            if (rollback == "previous")
+            {
+                // SwarmKit's rollback=previous restores PreviousSpec, which may disagree with current publication state.
+                // SwarmKit also bumps the service version asynchronously to record rollback status, so retry on sequence conflicts.
+                for (var attempt = 1; ; attempt++)
+                {
+                    var rolledBack = await InspectIfPresentAsync(service.Id, cancellation);
+                    if (rolledBack?.Version is null)
+                        break;
+
+                    try
+                    {
+                        if (ingress is not null && IngressAttachment(rolledBack) is null)
+                        {
+                            await docker.UpdateServiceAsync(rolledBack.Id, rolledBack.Version.Index,
+                                AttachIngress(rolledBack.Spec, ingress), registryAuthFrom: "spec", cancellationToken: cancellation);
+                        }
+                        else if (ingress is null && IngressAttachment(rolledBack) is { } restoredIngress &&
+                            !await IsRoutePublishedAsync(swarm, service.Spec.Name!, cancellation))
+                        {
+                            var removeEmpty = await IsIngressAttachmentOwnedAsync(swarm, service.Spec.Name!, cancellation);
+                            await RemoveIngressAliasAsync(rolledBack.Id, restoredIngress.Target, removeEmpty, cancellation);
+                        }
+                        break;
+                    }
+                    catch (HttpRequestException error) when (attempt < 5 &&
+                        (error.StatusCode == HttpStatusCode.Conflict ||
+                         error.Message.Contains("update out of sequence", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        await Task.Delay(100 * attempt, cancellation);
+                    }
+                }
+            }
             return new(result.Warnings);
         }
         finally
@@ -483,6 +531,35 @@ internal sealed partial class SwarmApplications(
         if (target is not null && IsOwned(application, target))
         {
             application.ServiceId = target.Id;
+            await store.SaveAsync(cancellation);
+        }
+
+        var pinnedSpec = JsonSerializer.Deserialize(application.PinnedSpec, Json.DockerServiceSpec);
+        var kind = (target is not null && IsOwned(application, target)
+            ? target.Spec.Labels?.GetValueOrDefault(KindLabel)
+            : null) ?? pinnedSpec?.Labels?.GetValueOrDefault(KindLabel);
+
+        if (kind == "web" && application.ServiceId is { } routeServiceId)
+        {
+            var hasPersistedRoute = pinnedSpec?.Labels?.GetValueOrDefault(RoutePublishedLabel) == "true";
+            var liveOwned = target is not null && IsOwned(application, target);
+            var hasIngressAttachment = liveOwned && IngressAttachment(target!) is not null;
+            if (hasPersistedRoute || hasIngressAttachment)
+            {
+                if (await HasOwnedIngressAsync(application.SwarmId, cancellation))
+                {
+                    await caddy.DeleteIngressRouteIfPresentAsync(Caddy.RouteId(routeServiceId), cancellation);
+                }
+                else
+                {
+                    throw new ApplicationProblem(503,
+                        "Caddy ingress is unavailable. Restore ingress before completing web application removal so its route is not orphaned.");
+                }
+            }
+        }
+
+        if (target is not null && IsOwned(application, target))
+        {
             try
             {
                 await docker.RemoveServiceAsync(target.Id, cancellation);
@@ -558,6 +635,181 @@ internal sealed partial class SwarmApplications(
             : throw new JsonException("Docker returned a managed service without its version.");
     }
 
+    public async Task<DockerServiceListItem> GetIngressApplicationAsync(
+        string swarm, string name, CancellationToken cancellation, string? expectedServiceId = null)
+    {
+        var service = await InspectByExactNameAsync(name, cancellation)
+            ?? throw new ApplicationProblem(404, "The application was not found in this Swarm cluster.");
+        service = await GetManagedAsync(swarm, service.Id, cancellation);
+        if (service.Spec.Labels?.GetValueOrDefault(KindLabel) != "web")
+            throw new ApplicationProblem(409, "Only web applications can have public routes.");
+        if (!string.IsNullOrEmpty(expectedServiceId) && service.Id != expectedServiceId)
+            throw new ApplicationProblem(409, "The application was replaced. Refresh before modifying its public route.");
+
+        return service;
+    }
+
+    public async Task<string> GetIngressRouteServiceIdAsync(
+        string swarm, string name, CancellationToken cancellation, string? expectedServiceId = null)
+    {
+        try
+        {
+            return (await GetIngressApplicationAsync(swarm, name, cancellation, expectedServiceId)).Id;
+        }
+        catch (ApplicationProblem error) when (error.StatusCode == 404)
+        {
+            var application = await store.FindAsync(swarm, name, cancellation)
+                ?? throw new ApplicationProblem(404, "The application was not found in this Swarm cluster.");
+            var spec = JsonSerializer.Deserialize(application.PinnedSpec, Json.DockerServiceSpec);
+            if (spec?.Labels?.GetValueOrDefault(KindLabel) != "web")
+                throw new ApplicationProblem(409, "Only web applications can have public routes.");
+            if (application.ServiceId is null)
+                throw new ApplicationProblem(404, "The application has no deployed service ID.");
+            if (!string.IsNullOrEmpty(expectedServiceId) && application.ServiceId != expectedServiceId)
+                throw new ApplicationProblem(409, "The application was replaced. Refresh before modifying its public route.");
+
+            return application.ServiceId;
+        }
+    }
+
+    public readonly record struct IngressAttachmentRollback(bool Changed, bool CreatedNewAttachment);
+
+    public async Task<IngressAttachmentRollback> AttachIngressAsync(DockerServiceListItem service, string network, CancellationToken cancellation)
+    {
+        var alias = Caddy.RouteId(service.Id);
+        if (IngressAttachment(service)?.Target == network)
+            return new(false, false);
+
+        var existing = (service.Spec.TaskTemplate?.Networks ?? service.Spec.Networks)?
+            .FirstOrDefault(item => item.Target == network);
+        var ingress = (existing ?? new() { Target = network }) with
+        {
+            Aliases = [.. (existing?.Aliases ?? []).Where(value => value != alias), alias]
+        };
+        await docker.UpdateServiceAsync(service.Id, service.Version!.Index, AttachIngress(service.Spec, ingress),
+            registryAuthFrom: "spec", cancellationToken: cancellation);
+        return new(true, existing is null);
+    }
+
+    public static bool HasNetworkAttachment(DockerServiceListItem service, string network) =>
+        (service.Spec.TaskTemplate?.Networks ?? service.Spec.Networks)?.Any(item => item.Target == network) == true;
+
+    public async Task<bool> IsRoutePublishedAsync(string swarm, string name, CancellationToken cancellation)
+    {
+        var application = await store.FindAsync(swarm, name, cancellation);
+        if (application is null)
+            return false;
+
+        var spec = JsonSerializer.Deserialize(application.PinnedSpec, Json.DockerServiceSpec);
+        return spec?.Labels?.GetValueOrDefault(RoutePublishedLabel) == "true";
+    }
+
+    public async Task<bool> IsIngressAttachmentOwnedAsync(string swarm, string name, CancellationToken cancellation)
+    {
+        var application = await store.FindAsync(swarm, name, cancellation);
+        if (application is null)
+            return false;
+
+        var spec = JsonSerializer.Deserialize(application.PinnedSpec, Json.DockerServiceSpec);
+        return spec?.Labels?.GetValueOrDefault(AttachmentOwnershipLabel) == "owned";
+    }
+
+    public async Task<bool> MarkRoutePublishedAsync(
+        string swarm, string name, bool? attachmentOwned, CancellationToken cancellation)
+    {
+        var application = await store.FindAsync(swarm, name, cancellation);
+        if (application is null)
+            return false;
+
+        var spec = JsonSerializer.Deserialize(application.PinnedSpec, Json.DockerServiceSpec) ?? new();
+        var labels = new Dictionary<string, string>(spec.Labels ?? [], StringComparer.Ordinal);
+        var wasPublished = labels.GetValueOrDefault(RoutePublishedLabel) == "true";
+        labels[RoutePublishedLabel] = "true";
+        if (attachmentOwned.HasValue && !labels.ContainsKey(AttachmentOwnershipLabel))
+            labels[AttachmentOwnershipLabel] = attachmentOwned.Value ? "owned" : "existing";
+
+        application.PinnedSpec = JsonSerializer.Serialize(spec with { Labels = labels }, Json.DockerServiceSpec);
+        await store.SaveAsync(cancellation);
+        return wasPublished;
+    }
+
+    public async Task<bool> ClearRoutePublishedAsync(string swarm, string name, CancellationToken cancellation)
+    {
+        var application = await store.FindAsync(swarm, name, cancellation);
+        if (application is null)
+            return true;
+
+        var spec = JsonSerializer.Deserialize(application.PinnedSpec, Json.DockerServiceSpec) ?? new();
+        var labels = new Dictionary<string, string>(spec.Labels ?? [], StringComparer.Ordinal);
+        var attachmentOwned = labels.GetValueOrDefault(AttachmentOwnershipLabel) != "existing";
+        labels.Remove(RoutePublishedLabel);
+        labels.Remove(AttachmentOwnershipLabel);
+        application.PinnedSpec = JsonSerializer.Serialize(spec with { Labels = labels }, Json.DockerServiceSpec);
+        await store.SaveAsync(cancellation);
+        return attachmentOwned;
+    }
+
+    public async Task RemoveIngressAliasAsync(
+        string serviceId, string? network, bool removeEmptyAttachment, CancellationToken cancellation)
+    {
+        var service = await InspectIfPresentAsync(serviceId, cancellation);
+        if (service?.Version is null)
+            return;
+
+        var alias = Caddy.RouteId(service.Id);
+        var current = service.Spec.TaskTemplate?.Networks ?? service.Spec.Networks;
+        if (current is null)
+            return;
+
+        var updated = new List<DockerNetworkAttachmentConfig>(current.Length);
+        var changed = false;
+        foreach (var item in current)
+        {
+            if (item.Aliases?.Contains(alias) != true || (network is not null && item.Target != network))
+            {
+                updated.Add(item);
+                continue;
+            }
+
+            changed = true;
+            var remainingAliases = item.Aliases.Where(value => value != alias).ToArray();
+            if (!removeEmptyAttachment || remainingAliases.Length > 0 || item.DriverOpts is { Count: > 0 })
+                updated.Add(item with { Aliases = remainingAliases.Length > 0 ? remainingAliases : null });
+        }
+
+        if (!changed)
+            return;
+
+        await docker.UpdateServiceAsync(service.Id, service.Version.Index, service.Spec with
+        {
+            Networks = null,
+            TaskTemplate = (service.Spec.TaskTemplate ?? new()) with
+            {
+                Networks = updated.Count > 0 ? updated.ToArray() : null
+            }
+        }, registryAuthFrom: "spec", cancellationToken: cancellation);
+    }
+
+    private async Task<bool> HasOwnedIngressAsync(string swarm, CancellationToken cancellation)
+    {
+        var ingress = await InspectIfPresentAsync(Docker.IngressName, cancellation);
+        return ingress?.Spec.Labels?.GetValueOrDefault(Docker.IngressOwnership) == swarm;
+    }
+
+    private static DockerNetworkAttachmentConfig? IngressAttachment(DockerServiceListItem service) =>
+        (service.Spec.TaskTemplate?.Networks ?? service.Spec.Networks)?
+            .FirstOrDefault(item => item.Aliases?.Contains(Caddy.RouteId(service.Id)) == true);
+
+    private static DockerServiceSpec AttachIngress(DockerServiceSpec spec, DockerNetworkAttachmentConfig ingress) =>
+        spec with
+        {
+            Networks = null,
+            TaskTemplate = (spec.TaskTemplate ?? new()) with
+            {
+                Networks = [.. (spec.TaskTemplate?.Networks ?? spec.Networks ?? []).Where(item => item.Target != ingress.Target), ingress]
+            }
+        };
+
     private async Task<DockerServiceListItem?> InspectByExactNameAsync(string name, CancellationToken cancellation)
     {
         var services = await docker.ListServicesByNameAsync(name, cancellation);
@@ -594,7 +846,10 @@ internal sealed partial class SwarmApplications(
         Dictionary<string, string>? labels, string name, string kind, string swarm, string intent) =>
         new Dictionary<string, string>(labels ?? [], StringComparer.Ordinal)
         {
-            [ApplicationLabel] = name, [KindLabel] = kind, [SwarmLabel] = swarm, [IntentLabel] = intent
+            [ApplicationLabel] = name,
+            [KindLabel] = kind,
+            [SwarmLabel] = swarm,
+            [IntentLabel] = intent
         };
 
     private static DockerServiceSpec MergeSpec(DockerServiceSpec current, DockerServiceSpec incoming, string swarm)

@@ -16,6 +16,8 @@ export interface LocalCluster {
   swarmId: string | null
   imported: boolean
   nodes: ClusterNode[]
+  ingressReady?: boolean | null
+  ingressError?: string | null
 }
 
 export interface JoinCommands {
@@ -53,7 +55,9 @@ export async function getCluster(): Promise<LocalCluster> {
   if (!isObject(value) || !isState(value.state) ||
     (value.engineVersion !== null && typeof value.engineVersion !== 'string') ||
     (value.swarmId !== null && typeof value.swarmId !== 'string') ||
-    typeof value.imported !== 'boolean' || !Array.isArray(value.nodes) || !value.nodes.every(isNode)) {
+    typeof value.imported !== 'boolean' || !Array.isArray(value.nodes) || !value.nodes.every(isNode) ||
+    (value.ingressReady !== undefined && value.ingressReady !== null && typeof value.ingressReady !== 'boolean') ||
+    (value.ingressError !== undefined && value.ingressError !== null && typeof value.ingressError !== 'string')) {
     throw new Error('UnHost returned an unexpected cluster response.')
   }
   return {
@@ -62,6 +66,8 @@ export async function getCluster(): Promise<LocalCluster> {
     swarmId: value.swarmId,
     imported: value.imported,
     nodes: value.nodes,
+    ingressReady: value.ingressReady ?? null,
+    ingressError: value.ingressError ?? null,
   }
 }
 

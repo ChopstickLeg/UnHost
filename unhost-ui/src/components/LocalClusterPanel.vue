@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Check, Copy } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -10,6 +10,7 @@ import type { JoinCommands, LocalCluster } from '@/lib/cluster'
 
 type JoinRole = keyof JoinCommands
 
+const props = defineProps<{ hiddenPanel?: boolean }>()
 const emit = defineEmits<{ cluster: [LocalCluster | null] }>()
 
 const cluster = ref<LocalCluster | null>(null)
@@ -94,9 +95,18 @@ function toggleJoinCommands() {
     joins.value = null
     return
   }
-  return run(async () => { joins.value = await getJoinCommands() })
+  return run(async () => {
+    const commands = await getJoinCommands()
+    if (!props.hiddenPanel) joins.value = commands
+  })
 }
 
+watch(() => props.hiddenPanel, hidden => {
+  if (hidden) {
+    clearCopiedState()
+    joins.value = null
+  }
+})
 onMounted(refresh)
 onBeforeUnmount(clearCopiedState)
 </script>
@@ -104,7 +114,7 @@ onBeforeUnmount(clearCopiedState)
 <template>
   <section aria-labelledby="cluster-heading" :aria-busy="pending" class="space-y-6">
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <h2 id="cluster-heading" class="text-xl font-semibold">Local cluster</h2>
+      <h2 id="cluster-heading" class="text-3xl font-semibold tracking-tight">Local cluster</h2>
       <Button variant="outline" :disabled="pending" @click="refresh">Refresh</Button>
     </div>
 
@@ -114,7 +124,7 @@ onBeforeUnmount(clearCopiedState)
     </p>
 
     <template v-if="cluster">
-      <div class="space-y-4 rounded-xl border border-border bg-card p-5">
+      <div class="grid items-center gap-4 rounded-xl border border-border bg-card p-5 md:grid-cols-[minmax(12rem,1fr)_minmax(0,2fr)_auto]">
         <div>
           <p class="font-medium">{{ connectionLabels[cluster.state] }}</p>
           <p v-if="cluster.engineVersion" class="text-sm text-muted-foreground">
@@ -144,9 +154,19 @@ onBeforeUnmount(clearCopiedState)
           <Button type="submit" :disabled="pending || !advertiseAddress.trim()">Initialize Swarm</Button>
         </form>
         <template v-else>
-          <p class="break-all text-sm text-muted-foreground">Swarm ID {{ cluster.swarmId }}</p>
+          <div class="space-y-1">
+            <p class="break-all text-sm text-muted-foreground">Swarm ID {{ cluster.swarmId }}</p>
+            <p v-if="cluster.imported && cluster.ingressReady === false" class="text-sm text-amber-300">
+              {{ cluster.ingressError || 'Cluster ingress is not ready.' }}
+            </p>
+          </div>
           <Button v-if="!cluster.imported" :disabled="pending" @click="importSwarm">Import Swarm</Button>
-          <p v-else class="text-sm">Imported into UnHost</p>
+          <div v-else class="flex flex-wrap items-center gap-3">
+            <p class="flex items-center gap-2 text-sm"><span class="size-2 rounded-full bg-emerald-400" />Imported into UnHost</p>
+            <Button v-if="cluster.ingressReady === false" variant="outline" size="sm" :disabled="pending" @click="importSwarm">
+              Set up ingress
+            </Button>
+          </div>
         </template>
       </div>
 

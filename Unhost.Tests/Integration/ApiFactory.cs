@@ -10,6 +10,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
     private readonly bool ownsDirectory;
     public string DataDirectory { get; }
     public string? DockerSocketPath { get; init; }
+    public string? CaddyAdminSocketPath { get; init; }
     public const string BootstrapSecret = "test-only-bootstrap-secret-with-enough-entropy";
 
     public ApiFactory(string? dataDirectory = null)
@@ -29,6 +30,8 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         builder.UseSetting("UnHost:DataDirectory", DataDirectory);
         builder.UseSetting("UnHost:BootstrapSecretFile", Path.Combine(DataDirectory, "bootstrap.txt"));
         if (DockerSocketPath is not null) builder.UseSetting("UnHost:DockerSocketPath", DockerSocketPath);
+        if ((CaddyAdminSocketPath ?? DockerSocketPath) is { } caddySocket)
+            builder.UseSetting("UnHost:CaddyAdminSocket", caddySocket);
     }
 
     public HttpClient NewClient() => CreateClient(new WebApplicationFactoryClientOptions

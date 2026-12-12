@@ -73,6 +73,9 @@ export const test = base.extend<{
         await expect(async () => {
           expect(await engine('info', '--format', '{{.ServerVersion}}')).not.toBe('')
         }).toPass({ timeout: 30_000, intervals: [250, 500, 1_000] })
+        await docker('exec', name, 'sh', '-c', 'mkdir -p /engine/caddy-admin && chmod 777 /engine/caddy-admin')
+        await engine('volume', 'create', '--driver', 'local', '--label', 'unhost.ingress.admin=true',
+          '--opt', 'type=none', '--opt', 'o=bind', '--opt', 'device=/engine/caddy-admin', 'unhost-caddy-admin')
         const address = await docker('inspect', '--format', '{{.NetworkSettings.Networks.bridge.IPAddress}}', name)
         const socketGid = await docker('exec', name, 'stat', '-c', '%g', socket)
         await use({
@@ -130,6 +133,7 @@ export const test = base.extend<{
       ...(dockerEngine ? [
         '--group-add', dockerEngine.socketGid,
         '--env', 'UnHost__DockerSocketPath=/engine/docker.sock',
+        '--env', 'UnHost__CaddyAdminSocket=/engine/caddy-admin/admin.sock',
         '--mount', `type=volume,source=${dockerEngine.socketVolume},target=/engine`,
       ] : []),
       image,

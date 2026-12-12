@@ -45,7 +45,7 @@ Playwright starts a fresh container and volume for each test and drives headless
 
 Use the **Debug** configuration and the **http** launch profile for `Unhost.API`. Press **F5** to use managed breakpoints. The profile uses `http://localhost:5189` and saves SQLite data and session keys in `.secrets/debug-data`.
 
-On a fresh checkout, create `.secrets/bootstrap.txt` using the PowerShell snippet below. Run the Vue dev server from the repository root for hot reload.
+On a fresh checkout, create `.secrets/bootstrap.txt` using the PowerShell snippet under [Run locally with Docker Compose](#run-locally-with-docker-compose). Both Visual Studio profiles read this file. Run `.\scripts\show-setup-key.ps1` to display the saved setup key. Run the Vue dev server from the repository root for hot reload.
 
 ```powershell
 npm.cmd ci --prefix unhost-ui
@@ -60,7 +60,15 @@ For Docker and Swarm breakpoints, start the isolated throwaway Docker engine (`d
 .\scripts\debug-engine.ps1 start
 ```
 
-Visual Studio needs the **.NET Debugging with WSL** component, and Ubuntu needs .NET 11 on `PATH`. The profile uses the same API port and bootstrap key as the Windows profile, its own database in `.secrets/wsl-debug-data`, and the throwaway engine socket at `/tmp/unhost-debug-engine/docker.sock`. Use `eth0` (or the container IP printed by the script) as the advertise address when initializing Swarm. Use `.\scripts\debug-engine.ps1 reset` to wipe and recreate a fresh standalone engine, or `.\scripts\debug-engine.ps1 stop` to remove it.
+The start script needs a working host Docker engine from Ubuntu. If you use Docker Desktop, start it and enable WSL integration for Ubuntu. The **Ubuntu (WSL)** profile connects to the throwaway engine socket at `/tmp/unhost-debug-engine/docker.sock`.
+
+Run the start script before initializing or importing the Swarm. It prepares the `unhost-caddy-admin` volume so Caddy can share `/tmp/unhost-debug-engine/caddy-admin/admin.sock` with the **Ubuntu (WSL)** profile. The socket appears when Caddy starts. Restart an existing debug session after changing the launch profile. The admin API stays off the network.
+
+Visual Studio needs the **.NET Debugging with WSL** component, and Ubuntu needs .NET 11 on `PATH`. The profile uses the same API port and bootstrap key as the Windows profile and stores its database in `.secrets/wsl-debug-data`. Use `eth0` (or the container IP printed by the script) as the advertise address when initializing Swarm.
+
+Run `.\scripts\reset-debug-engine.ps1` to delete the throwaway engine and its Docker data and start a fresh standalone engine. The app database is stored separately. Run `.\scripts\debug-engine.ps1 status` to check the engine or `.\scripts\debug-engine.ps1 stop` to remove it.
+
+To wipe the WSL debug app database, stop the app and run `.\scripts\wipe-app-db.ps1`. The app creates a fresh database on its next launch. Use `-WhatIf` to preview which files the script will delete.
 
 Use the Compose path for Linux Native AOT checks.
 
@@ -116,6 +124,18 @@ CI exercises the installer on separate Ubuntu VMs with Docker removed, Docker st
 Mount a persistent volume at `/data`. UnHost applies the SQLite schema at startup and stores the database and cookie keys on that volume.
 
 Before setup, generate a random bootstrap secret and save it outside the checkout. Mount it as a read-only file that the container user can read. Set `UnHost__BootstrapSecretFile` to the path inside the container. Send the secret as `bootstrapSecret` alongside `email` and `password` in a JSON request to `POST /api/auth/setup` over HTTPS. After setup succeeds, remove the secret mount and its configuration.
+
+## Publish a web application
+
+Initialize or import the Swarm to create its Caddy service and ingress network. Caddy publishes TCP 80 and TCP/UDP 443 in host mode on the pinned Swarm manager, so point the application's DNS A or AAAA records at that manager's public address (or a load balancer forwarding those ports to that manager) and allow inbound TCP 80 and TCP/UDP 443. Other Swarm nodes do not automatically accept ingress traffic. If those ports are already reserved by another reverse proxy or Swarm service, free them before retrying setup. On an upgraded Compose installation, recreate the UnHost container with the new admin volume and select **Set up ingress** on the **Local cluster** page (or call `POST /api/docker/import`) to provision or repair the Caddy service.
+
+With an authenticated operator session, use the following API calls with the selected Swarm ID:
+
+- `POST /api/caddy?swarmId=<id>` with `{"name":"web","hostname":"app.example.com","port":8080}` creates or replaces the web application's route. The application must listen on that internal port on its container network interface.
+- `GET /api/caddy/web?swarmId=<id>` reports the configured route, DNS lookup, HTTPS reachability, and certificate errors. The HTTPS probe connects to the connected Swarm manager. Use the Caddy service logs for the full ACME history.
+- `DELETE /api/caddy/web?swarmId=<id>` removes the route. Removing the application also removes its route.
+
+Caddy stores certificates and routes on its pinned manager. Back up the `unhost-caddy-data-<swarm-id>` and `unhost-caddy-config-<swarm-id>` volumes to preserve that state if the manager is lost.
 
 ## Add a database migration
 

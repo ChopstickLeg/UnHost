@@ -67,8 +67,10 @@ internal sealed class NativeContainer(ITestOutputHelper output) : IAsyncDisposab
     {
         var info = new ProcessStartInfo("docker")
         {
-            RedirectStandardOutput = true, RedirectStandardError = true,
-            UseShellExecute = false, CreateNoWindow = true
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
         };
         foreach (var argument in arguments) info.ArgumentList.Add(argument);
         using var process = Process.Start(info) ?? throw new InvalidOperationException("Docker failed to start.");

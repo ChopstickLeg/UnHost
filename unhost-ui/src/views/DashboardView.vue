@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef } from 'vue'
-import { RouterLink, useRouter } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
+import { Boxes, Network, Waypoints, LogOut } from '@lucide/vue'
+import PublicRoutes from '@/components/PublicRoutes.vue'
 import BrandMark from '@/components/BrandMark.vue'
 import ApplicationsPanel from '@/components/ApplicationsPanel.vue'
 import LocalClusterPanel from '@/components/LocalClusterPanel.vue'
@@ -9,6 +11,12 @@ import { logout } from '@/lib/auth'
 import { session } from '@/lib/session'
 import type { LocalCluster } from '@/lib/cluster'
 
+const route = useRoute()
+const navigation = [
+  { name: 'dashboard', label: 'Applications', icon: Boxes },
+  { name: 'routes', label: 'Public routes', icon: Waypoints },
+  { name: 'cluster', label: 'Local cluster', icon: Network },
+]
 const router = useRouter()
 const pending = ref(false)
 const error = ref('')
@@ -35,33 +43,42 @@ async function signOut() {
 
 <template>
   <div v-if="session.kind === 'signed-in'" class="min-h-svh">
-    <header class="border-b border-border">
-      <div class="mx-auto flex max-w-6xl items-center justify-between gap-4 px-6 py-4">
+    <header class="border-b bg-card">
+      <div class="flex flex-wrap items-center gap-x-8 px-4 sm:px-7 xl:px-10">
         <RouterLink
           :to="{ name: 'dashboard' }"
-          class="inline-flex rounded-md outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+          class="inline-flex h-16 items-center rounded-md outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
         >
           <BrandMark />
         </RouterLink>
-        <div class="flex min-w-0 items-center gap-4">
+        <nav aria-label="Workspace" class="order-last flex w-full justify-between gap-2 md:order-none md:w-auto md:gap-6">
+          <RouterLink v-for="item in navigation" :key="item.name" :to="{ name: item.name }"
+            class="flex h-12 items-center gap-2 border-b-2 text-xs font-medium hover:text-foreground sm:text-sm md:h-16"
+            :class="route.name === item.name ? 'border-foreground' : 'border-transparent text-muted-foreground'">
+            <component :is="item.icon" class="hidden size-4 sm:block" aria-hidden="true" />
+            {{ item.label }}
+          </RouterLink>
+        </nav>
+        <div class="ml-auto flex min-w-0 flex-1 justify-end items-center gap-3">
           <span class="truncate text-sm text-muted-foreground">{{ session.operator.email }}</span>
           <Button variant="ghost" class="shrink-0" :disabled="pending" @click="signOut">
-            {{ pending ? 'Signing out…' : 'Sign out' }}
+            <LogOut aria-hidden="true" /> {{ pending ? 'Signing out…' : 'Sign out' }}
           </Button>
         </div>
       </div>
     </header>
-    <main class="mx-auto max-w-6xl space-y-10 px-6 py-10">
+    <main class="space-y-6 px-4 py-6 sm:px-7 xl:px-10 xl:py-9">
       <p v-if="error" role="alert" class="text-sm text-red-300">{{ error }}</p>
       <h1 class="sr-only">Dashboard</h1>
-      <ApplicationsPanel v-if="swarmId" :key="swarmId" :swarm-id="swarmId" :cluster="cluster" />
-      <section v-else aria-labelledby="applications-heading" class="space-y-3">
-        <h2 id="applications-heading" class="text-2xl font-semibold">Applications</h2>
+      <PublicRoutes v-if="swarmId && route.name === 'routes'" :key="swarmId + ':' + route.fullPath" :swarm-id="swarmId" />
+      <ApplicationsPanel v-else-if="swarmId && route.name === 'dashboard'" :key="swarmId" :swarm-id="swarmId" :cluster="cluster" />
+      <section v-else-if="cluster && !swarmId && route.name !== 'cluster'" aria-labelledby="applications-heading" class="space-y-3">
+        <h2 id="applications-heading" class="text-2xl font-semibold">{{ route.name === 'routes' ? 'Public routes' : 'Applications' }}</h2>
         <p class="text-sm text-muted-foreground">
-          Initialize or import the local Swarm cluster below to manage applications.
+          Initialize or import the local Swarm cluster below to manage applications and public routes.
         </p>
       </section>
-      <LocalClusterPanel @cluster="cluster = $event" />
+      <LocalClusterPanel :hidden-panel="!!swarmId && route.name !== 'cluster'" v-show="!swarmId || route.name === 'cluster'" @cluster="cluster = $event" />
     </main>
   </div>
 </template>

@@ -27,6 +27,336 @@ public sealed class DockerApiTests
     private const string ImageDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     [Fact]
+    public async Task Ingress_PublishesOwnedWebServiceAndRemovesItsRouteWithTheService()
+    {
+        await using var engine = await Engine.StartAsync("active", manager: true);
+        using var factory = new ApiFactory { DockerSocketPath = engine.SocketPath, CaddyAdminSocketPath = engine.SocketPath };
+        using var client = factory.NewClient();
+        await SignInAsync(client);
+        await ImportAsync(client);
+
+        const string routeUrl = "/api/caddy" + Scope;
+        using var external = await client.PostAsJsonAsync(routeUrl, new { name = "external", port = 8080, hostname = "app.example.com" });
+        Assert.Equal(HttpStatusCode.Forbidden, external.StatusCode);
+        using var create = await client.PostAsJsonAsync(CreateUrl, new { name = "web", image = $"{ImageRepository}@{ImageDigest}" });
+        Assert.Equal(HttpStatusCode.OK, create.StatusCode);
+        using var publish = await client.PostAsJsonAsync(routeUrl, new { name = "web", port = 8080, hostname = "APP.example.com." });
+        Assert.Equal(HttpStatusCode.NoContent, publish.StatusCode);
+
+        var route = engine.IngressRoute!.Value;
+        var id = route.GetProperty("@id").GetString();
+        Assert.Equal("app.example.com", route.GetProperty("match")[0].GetProperty("host")[0].GetString());
+        Assert.Equal($"{id}:8080", route.GetProperty("handle")[0].GetProperty("upstreams")[0].GetProperty("dial").GetString());
+        var attachment = engine.UpdatedSpec.GetProperty("TaskTemplate").GetProperty("Networks")[0];
+        Assert.Equal("ingress-network", attachment.GetProperty("Target").GetString());
+        Assert.Equal(id, attachment.GetProperty("Aliases")[0].GetString());
+
+        // Rollback restoring pre-publication spec must re-attach ingress automatically,
+        // even when SwarmKit transiently returns "update out of sequence" on the first post-rollback update.
+        engine.OutOfSequenceCount = 1;
+        using var rolledBack = await client.PostAsJsonAsync(ServiceUrl + "/update" + Scope + "&version=43&rollback=previous", new { });
+        Assert.Equal(HttpStatusCode.OK, rolledBack.StatusCode);
+        Assert.Equal(0, engine.OutOfSequenceCount);
+        var restoredAttachment = engine.UpdatedSpec.GetProperty("TaskTemplate").GetProperty("Networks")[0];
+        Assert.Equal("ingress-network", restoredAttachment.GetProperty("Target").GetString());
+        Assert.Equal(id, restoredAttachment.GetProperty("Aliases")[0].GetString());
+
+        // Explicit route removal deletes the route and detaches the ingress alias.
+        using var unpublish = await client.DeleteAsync(routeUrl.Replace("?", "/web?"));
+        Assert.Equal(HttpStatusCode.NoContent, unpublish.StatusCode);
+        Assert.Null(engine.IngressRoute);
+        Assert.False(engine.UpdatedSpec.GetProperty("TaskTemplate").TryGetProperty("Networks", out _));
+
+        using var removed = await client.DeleteAsync(ServiceUrl + Scope);
+        Assert.Equal(HttpStatusCode.NoContent, removed.StatusCode);
+        Assert.Null(engine.IngressRoute);
+    }
+
+    [Fact]
+    public async Task Ingress_RejectsConflictingHostnameWithoutMutatingServiceAndCleansUpMissingServiceRoute()
+    {
+        await using var engine = await Engine.StartAsync("active", manager: true);
+        using var factory = new ApiFactory { DockerSocketPath = engine.SocketPath, CaddyAdminSocketPath = engine.SocketPath };
+        using var client = factory.NewClient();
+        await SignInAsync(client);
+        await ImportAsync(client);
+
+        using var create = await client.PostAsJsonAsync(CreateUrl, new { name = "web", image = $"{ImageRepository}@{ImageDigest}" });
+        Assert.Equal(HttpStatusCode.OK, create.StatusCode);
+
+        // Pre-occupy the hostname with another Caddy route.
+        engine.ExtraRoutes.Add(JsonDocument.Parse(
+            """{"@id":"other-route","match":[{"host":["taken.example.com"]}],"handle":[{"handler":"static_response"}]}""").RootElement.Clone());
+        const string routeUrl = "/api/caddy" + Scope;
+        using var conflict = await client.PostAsJsonAsync(routeUrl, new { name = "web", port = 8080, hostname = "taken.example.com" });
+        Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+        Assert.Equal(0, engine.UpdateCount);
+
+        // Stale serviceId must be rejected with 409.
+        using var stalePublish = await client.PostAsJsonAsync(routeUrl,
+            new { name = "web", port = 8080, hostname = "free.example.com", serviceId = "old-service-id" });
+        Assert.Equal(HttpStatusCode.Conflict, stalePublish.StatusCode);
+
+        // Pre-occupy with a catch-all route and confirm conflict without mutating Docker.
+        engine.ExtraRoutes.Add(JsonDocument.Parse(
+            """{"@id":"catch-all","handle":[{"handler":"static_response"}]}""").RootElement.Clone());
+        using var catchAllConflict = await client.PostAsJsonAsync(routeUrl, new { name = "web", port = 8080, hostname = "free.example.com" });
+        Assert.Equal(HttpStatusCode.Conflict, catchAllConflict.StatusCode);
+        Assert.Equal(0, engine.UpdateCount);
+        engine.ExtraRoutes.Clear();
+
+        // Publish a valid route, then remove the Docker service directly (out-of-band).
+        using var publish = await client.PostAsJsonAsync(routeUrl, new { name = "web", port = 8080, hostname = "free.example.com" });
+        Assert.Equal(HttpStatusCode.NoContent, publish.StatusCode);
+        Assert.True(engine.IngressRoute.HasValue);
+
+        engine.DropServiceOutOfBand();
+        using var removeMissing = await client.DeleteAsync(ServiceUrl + Scope);
+        Assert.Equal(HttpStatusCode.NoContent, removeMissing.StatusCode);
+        Assert.Null(engine.IngressRoute);
+    }
+
+    [Fact]
+    public async Task Import_RejectsDrainedManagerConflictingVolumeAndFailedIngressTask()
+    {
+        await using var engine = await Engine.StartAsync("active", manager: true);
+        using var factory = new ApiFactory { DockerSocketPath = engine.SocketPath, CaddyAdminSocketPath = engine.SocketPath };
+        using var client = factory.NewClient();
+        await SignInAsync(client);
+
+        engine.ManagerAvailability = "drain";
+        using var drained = await client.PostAsync("/api/docker/import", null);
+        Assert.Equal(HttpStatusCode.Conflict, drained.StatusCode);
+        Assert.Equal(0, engine.CaddyCreateCount);
+
+        engine.ManagerAvailability = "active";
+        engine.Volumes["unhost-caddy-data-swarm-test"] = new() { ["unhost.ingress.swarm"] = "other-swarm" };
+        using var badVolume = await client.PostAsync("/api/docker/import", null);
+        Assert.Equal(HttpStatusCode.Conflict, badVolume.StatusCode);
+        Assert.Equal(0, engine.CaddyCreateCount);
+
+        engine.Volumes.Remove("unhost-caddy-data-swarm-test");
+        engine.Volumes["unhost-caddy-admin"] = new() { ["com.docker.compose.volume"] = "unhost-caddy-admin" };
+        using var badAdminVolume = await client.PostAsync("/api/docker/import", null);
+        Assert.Equal(HttpStatusCode.Conflict, badAdminVolume.StatusCode);
+        Assert.Equal(0, engine.CaddyCreateCount);
+        engine.Volumes.Remove("unhost-caddy-admin");
+
+        engine.IngressTaskState = "rejected";
+        engine.IngressTaskErr = "port '443' is already in use";
+        using var rejected = await client.PostAsync("/api/docker/import", null);
+        Assert.Equal(HttpStatusCode.Conflict, rejected.StatusCode);
+        Assert.Contains("port '443' is already in use", await rejected.Content.ReadAsStringAsync());
+
+        // Once healthy, re-importing succeeds and reconciles the existing service.
+        engine.IngressTaskState = "running";
+        engine.IngressTaskErr = null;
+        using var ok = await client.PostAsync("/api/docker/import", null);
+        Assert.Equal(HttpStatusCode.NoContent, ok.StatusCode);
+
+        // Route lookup by service ID prefix must not match the application.
+        using var prefixLookup = await client.PostAsJsonAsync("/api/caddy" + Scope,
+            new { name = "service-t", port = 8080, hostname = "prefix.example.com" });
+        Assert.Equal(HttpStatusCode.NotFound, prefixLookup.StatusCode);
+
+        // Re-importing from a different manager rejects moving pinned ingress state.
+        engine.ConnectedNodeId = "other-manager";
+        using var wrongManager = await client.PostAsync("/api/docker/import", null);
+        Assert.Equal(HttpStatusCode.Conflict, wrongManager.StatusCode);
+        Assert.Contains("manager-node", await wrongManager.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task Import_RepairPreservesUnrelatedPortsAndWorkerRemovalIgnoresCaddyOutage()
+    {
+        await using var engine = await Engine.StartAsync("active", manager: true);
+        using var factory = new ApiFactory { DockerSocketPath = engine.SocketPath, CaddyAdminSocketPath = engine.SocketPath };
+        using var client = factory.NewClient();
+        await SignInAsync(client);
+        await ImportAsync(client);
+
+        // Simulate missing port 443 and an extra operator-configured port 8443 on unhost-caddy.
+        engine.CaddySpec = JsonDocument.Parse("""
+            {
+              "Name": "unhost-caddy",
+              "Labels": { "unhost.ingress.swarm": "swarm-test" },
+              "Mode": { "Replicated": { "Replicas": 1 } },
+              "UpdateConfig": { "Order": "stop-first" },
+              "TaskTemplate": {
+                "Placement": { "Constraints": ["node.id==manager-node"] },
+                "Networks": [{ "Target": "ingress-network" }],
+                "ContainerSpec": {
+                  "Image": "caddy:2-alpine",
+                  "Args": ["caddy", "run", "--resume"],
+                  "Env": ["CADDY_ADMIN=unix//run/unhost-caddy/admin.sock|0666"],
+                  "Mounts": [
+                    { "Type": "volume", "Source": "unhost-caddy-data-swarm-test", "Target": "/data" },
+                    { "Type": "volume", "Source": "unhost-caddy-config-swarm-test", "Target": "/config" },
+                    { "Type": "volume", "Source": "unhost-caddy-admin", "Target": "/run/unhost-caddy" }
+                  ]
+                }
+              },
+              "EndpointSpec": {
+                "Ports": [
+                  { "Protocol": "tcp", "PublishedPort": 80, "TargetPort": 80 },
+                  { "Protocol": "tcp", "PublishedPort": 8443, "TargetPort": 8443 }
+                ]
+              }
+            }
+            """).RootElement.Clone();
+
+        var beforeRepair = await client.GetFromJsonAsync<LocalClusterResponse>("/api/docker/cluster");
+        Assert.False(beforeRepair!.IngressReady);
+        Assert.Contains("ports", beforeRepair.IngressError!, StringComparison.OrdinalIgnoreCase);
+
+        using var repaired = await client.PostAsync("/api/docker/import", null);
+        Assert.Equal(HttpStatusCode.NoContent, repaired.StatusCode);
+        var ports = engine.CaddySpec!.Value.GetProperty("EndpointSpec").GetProperty("Ports").EnumerateArray()
+            .Select(p => (p.GetProperty("Protocol").GetString(), p.GetProperty("PublishedPort").GetInt32(), p.GetProperty("TargetPort").GetInt32()))
+            .ToArray();
+        Assert.Contains(("tcp", 8443, 8443), ports);
+        Assert.Contains(("tcp", 443, 443), ports);
+        Assert.Contains(("udp", 443, 443), ports);
+
+        // Worker removal must succeed even when Caddy is unreachable.
+        using var createWorker = await client.PostAsJsonAsync(CreateUrl,
+            new { name = "web", kind = "worker", image = $"{ImageRepository}@{ImageDigest}" });
+        Assert.Equal(HttpStatusCode.OK, createWorker.StatusCode);
+        engine.FailCaddy = true;
+        using var removeWorker = await client.DeleteAsync(ServiceUrl + Scope);
+        Assert.Equal(HttpStatusCode.NoContent, removeWorker.StatusCode);
+
+        // Unpublished web application removal must also succeed when Caddy is unreachable.
+        using var createWeb = await client.PostAsJsonAsync(CreateUrl,
+            new { name = "web", kind = "web", image = $"{ImageRepository}@{ImageDigest}" });
+        Assert.Equal(HttpStatusCode.OK, createWeb.StatusCode);
+        using var removeWeb = await client.DeleteAsync(ServiceUrl + Scope);
+        Assert.Equal(HttpStatusCode.NoContent, removeWeb.StatusCode);
+    }
+
+    [Fact]
+    public async Task RouteStatus_ReportsCaddyIssuanceErrorAndIgnoresSupersededErrors()
+    {
+        await using var engine = await Engine.StartAsync("active", manager: true);
+        using var factory = new ApiFactory { DockerSocketPath = engine.SocketPath, CaddyAdminSocketPath = engine.SocketPath };
+        using var client = factory.NewClient();
+        await SignInAsync(client);
+        await ImportAsync(client);
+
+        using var create = await client.PostAsJsonAsync(CreateUrl, new { name = "web", image = $"{ImageRepository}@{ImageDigest}" });
+        Assert.Equal(HttpStatusCode.OK, create.StatusCode);
+        using var publish = await client.PostAsJsonAsync("/api/caddy" + Scope,
+            new { name = "web", port = 8080, hostname = "fail.example.invalid" });
+        Assert.Equal(HttpStatusCode.NoContent, publish.StatusCode);
+
+        engine.CaddyLogs =
+            """{"level":"error","logger":"tls.obtain","identifier":"fail.example.invalid","error":"acme: NXDOMAIN looking up A"}""" + "\n";
+        using var failedStatus = await client.GetAsync("/api/caddy/web" + Scope);
+        Assert.Equal(HttpStatusCode.OK, failedStatus.StatusCode);
+        using var failedDoc = await JsonDocument.ParseAsync(await failedStatus.Content.ReadAsStreamAsync());
+        Assert.True(failedDoc.RootElement.GetProperty("configured").GetBoolean());
+        Assert.Equal("fail.example.invalid", failedDoc.RootElement.GetProperty("hostname").GetString());
+        Assert.Equal(8080, failedDoc.RootElement.GetProperty("port").GetInt32());
+        Assert.Equal("acme: NXDOMAIN looking up A", failedDoc.RootElement.GetProperty("certificateError").GetString());
+
+        // A newer successful obtain log supersedes the older issuance error.
+        engine.CaddyLogs +=
+            """{"level":"info","logger":"tls.obtain","identifier":"fail.example.invalid","msg":"certificate obtained successfully"}""" + "\n";
+        using var clearedStatus = await client.GetAsync("/api/caddy/web" + Scope);
+        Assert.Equal(HttpStatusCode.OK, clearedStatus.StatusCode);
+        using var clearedDoc = await JsonDocument.ParseAsync(await clearedStatus.Content.ReadAsStreamAsync());
+        Assert.NotEqual("acme: NXDOMAIN looking up A", clearedDoc.RootElement.GetProperty("certificateError").GetString());
+    }
+
+    [Fact]
+    public async Task Import_RejectsDockerSocketMountOnExistingIngressAndRecoversPausedUpdatePreservingConstraints()
+    {
+        await using var engine = await Engine.StartAsync("active", manager: true);
+        using var factory = new ApiFactory { DockerSocketPath = engine.SocketPath, CaddyAdminSocketPath = engine.SocketPath };
+        using var client = factory.NewClient();
+        await SignInAsync(client);
+        await ImportAsync(client);
+
+        // Existing unhost-caddy with a Docker socket mount must be rejected by both cluster status and import.
+        engine.CaddySpec = JsonDocument.Parse("""
+            {
+              "Name": "unhost-caddy",
+              "Labels": { "unhost.ingress.swarm": "swarm-test" },
+              "Mode": { "Replicated": { "Replicas": 1 } },
+              "UpdateConfig": { "Order": "stop-first", "FailureAction": "pause" },
+              "TaskTemplate": {
+                "Placement": { "Constraints": ["node.role==manager", "node.id==manager-node"] },
+                "Networks": [{ "Target": "ingress-network" }],
+                "ContainerSpec": {
+                  "Image": "caddy:2-alpine",
+                  "Args": ["caddy", "run", "--resume"],
+                  "Env": ["CADDY_ADMIN=unix//run/unhost-caddy/admin.sock|0666"],
+                  "Mounts": [
+                    { "Type": "volume", "Source": "unhost-caddy-data-swarm-test", "Target": "/data" },
+                    { "Type": "volume", "Source": "unhost-caddy-config-swarm-test", "Target": "/config" },
+                    { "Type": "volume", "Source": "unhost-caddy-admin", "Target": "/run/unhost-caddy" },
+                    { "Type": "bind", "Source": "/var/run/docker.sock", "Target": "/var/run/docker.sock" }
+                  ]
+                }
+              },
+              "EndpointSpec": {
+                "Ports": [
+                  { "Protocol": "tcp", "PublishedPort": 80, "TargetPort": 80, "PublishMode": "host" },
+                  { "Protocol": "tcp", "PublishedPort": 443, "TargetPort": 443, "PublishMode": "host" },
+                  { "Protocol": "udp", "PublishedPort": 443, "TargetPort": 443, "PublishMode": "host" }
+                ]
+              }
+            }
+            """).RootElement.Clone();
+        var withSocket = await client.GetFromJsonAsync<LocalClusterResponse>("/api/docker/cluster");
+        Assert.False(withSocket!.IngressReady);
+        Assert.Contains("Docker socket", withSocket.IngressError!, StringComparison.OrdinalIgnoreCase);
+        using var socketImport = await client.PostAsync("/api/docker/import", null);
+        Assert.Equal(HttpStatusCode.Conflict, socketImport.StatusCode);
+
+        // Paused update on valid spec must trigger ForceUpdate recovery while preserving extra constraints and UpdateConfig.
+        engine.CaddySpec = JsonDocument.Parse("""
+            {
+              "Name": "unhost-caddy",
+              "Labels": { "unhost.ingress.swarm": "swarm-test" },
+              "Mode": { "Replicated": { "Replicas": 1 } },
+              "UpdateConfig": { "Order": "stop-first", "FailureAction": "pause" },
+              "TaskTemplate": {
+                "ForceUpdate": 2,
+                "Placement": { "Constraints": ["node.role==manager", "node.id==manager-node"] },
+                "Networks": [{ "Target": "ingress-network" }],
+                "ContainerSpec": {
+                  "Image": "caddy:2-alpine",
+                  "Args": ["caddy", "run", "--resume"],
+                  "Env": ["CADDY_ADMIN=unix//run/unhost-caddy/admin.sock|0666"],
+                  "Mounts": [
+                    { "Type": "volume", "Source": "unhost-caddy-data-swarm-test", "Target": "/data" },
+                    { "Type": "volume", "Source": "unhost-caddy-config-swarm-test", "Target": "/config" },
+                    { "Type": "volume", "Source": "unhost-caddy-admin", "Target": "/run/unhost-caddy" }
+                  ]
+                }
+              },
+              "EndpointSpec": {
+                "Ports": [
+                  { "Protocol": "tcp", "PublishedPort": 80, "TargetPort": 80, "PublishMode": "host" },
+                  { "Protocol": "tcp", "PublishedPort": 443, "TargetPort": 443, "PublishMode": "host" },
+                  { "Protocol": "udp", "PublishedPort": 443, "TargetPort": 443, "PublishMode": "host" }
+                ]
+              }
+            }
+            """).RootElement.Clone();
+        engine.IngressUpdateState = "paused";
+        using var recovered = await client.PostAsync("/api/docker/import", null);
+        Assert.Equal(HttpStatusCode.NoContent, recovered.StatusCode);
+        Assert.Equal(3UL, engine.CaddySpec!.Value.GetProperty("TaskTemplate").GetProperty("ForceUpdate").GetUInt64());
+        Assert.Equal("pause", engine.CaddySpec!.Value.GetProperty("UpdateConfig").GetProperty("FailureAction").GetString());
+        var constraints = engine.CaddySpec!.Value.GetProperty("TaskTemplate").GetProperty("Placement").GetProperty("Constraints")
+            .EnumerateArray().Select(c => c.GetString()).ToArray();
+        Assert.Contains("node.role==manager", constraints);
+        Assert.Contains("node.id==manager-node", constraints);
+    }
+
+    [Fact]
     public async Task ListServices_RequiresAuthenticationAndReturnsServiceDetails()
     {
         await using var engine = await Engine.StartAsync("active", manager: true);
@@ -177,6 +507,29 @@ public sealed class DockerApiTests
         Assert.Equal("swarm-test", cluster.SwarmId);
         Assert.True(cluster.Imported);
         Assert.Equal(2, engine.InitCount);
+        Assert.Equal(1, engine.CaddyCreateCount);
+        var spec = engine.CaddySpec!.Value;
+        var task = spec.GetProperty("TaskTemplate");
+        var container = task.GetProperty("ContainerSpec");
+        Assert.Equal("caddy:2-alpine", container.GetProperty("Image").GetString());
+        Assert.Equal("node.id==manager-node",
+            Assert.Single(task.GetProperty("Placement").GetProperty("Constraints").EnumerateArray()).GetString());
+        Assert.Equal(new[] { "caddy", "run", "--resume" },
+            container.GetProperty("Args").EnumerateArray().Select(arg => arg.GetString()));
+        Assert.Equal(new (string?, string?, string?)[]
+            {
+                ("volume", "unhost-caddy-data-swarm-test", "/data"), ("volume", "unhost-caddy-config-swarm-test", "/config"),
+                ("volume", "unhost-caddy-admin", "/run/unhost-caddy")
+            },
+            container.GetProperty("Mounts").EnumerateArray().Select(mount =>
+                (mount.GetProperty("Type").GetString(), mount.GetProperty("Source").GetString(), mount.GetProperty("Target").GetString())));
+        Assert.Equal(new (string?, int, int, string?)[]
+            {
+                ("tcp", 80, 80, "host"), ("tcp", 443, 443, "host"), ("udp", 443, 443, "host")
+            },
+            spec.GetProperty("EndpointSpec").GetProperty("Ports").EnumerateArray().Select(port =>
+                (port.GetProperty("Protocol").GetString(), port.GetProperty("PublishedPort").GetInt32(),
+                    port.GetProperty("TargetPort").GetInt32(), port.GetProperty("PublishMode").GetString())));
         Assert.Equal("eth0", engine.AdvertiseAddress);
         Assert.True(engine.VersionRequests > 1);
     }
@@ -276,7 +629,9 @@ public sealed class DockerApiTests
 
         var request = new
         {
-            name = "web", kind = "worker", image = $"{ImageRepository}:stable",
+            name = "web",
+            kind = "worker",
+            image = $"{ImageRepository}:stable",
             mode = new { replicated = new { replicas = 2 } },
         };
         var replies = await Task.WhenAll(client.PostAsJsonAsync(CreateUrl, request), client.PostAsJsonAsync(CreateUrl, request));
@@ -419,7 +774,9 @@ public sealed class DockerApiTests
         await ImportAsync(client);
         using var created = await client.PostAsJsonAsync(CreateUrl, new
         {
-            name = "web", image = $"{ImageRepository}@{ImageDigest}", mode = new { replicated = new { replicas = 3 } },
+            name = "web",
+            image = $"{ImageRepository}@{ImageDigest}",
+            mode = new { replicated = new { replicas = 3 } },
         });
         Assert.Equal(HttpStatusCode.OK, created.StatusCode);
         engine.CustomTaskHistory = true;
@@ -552,6 +909,17 @@ public sealed class DockerApiTests
         public int VersionRequests => Volatile.Read(ref _versionRequests);
         public string? AdvertiseAddress { get; private set; }
         public bool OmitReadiness { get; set; }
+        public string ManagerAvailability { get; set; } = "active";
+        public string ConnectedNodeId { get; set; } = "manager-node";
+        public bool FailCaddy { get; set; }
+        public string IngressTaskState { get; set; } = "running";
+        public string? IngressTaskErr { get; set; }
+        public string? IngressUpdateState { get; set; }
+        public int OutOfSequenceCount { get; set; }
+        public string? CaddyLogs { get; set; }
+        public Dictionary<string, Dictionary<string, string>> Volumes { get; } = new(StringComparer.Ordinal);
+        public List<JsonElement> ExtraRoutes { get; } = [];
+        public void DropServiceOutOfBand() => _service = null;
         public JsonElement CreatedSpec { get; private set; }
         public JsonElement UpdatedSpec { get; private set; }
         public string? CreateRegistryAuth { get; private set; }
@@ -560,8 +928,13 @@ public sealed class DockerApiTests
         public string? UpdateRollback { get; private set; }
 
         private JsonElement? _service;
+        private JsonElement? _previousService;
         private ulong _serviceVersion = 42;
         public int CreateCount { get; private set; }
+        public int CaddyCreateCount { get; private set; }
+        public JsonElement? CaddySpec { get; set; }
+        public JsonElement? IngressRoute { get; private set; }
+        private bool _ingressNetworkExists;
         public int UpdateCount { get; private set; }
         public int RemoveCount { get; private set; }
         public int DistributionCount { get; private set; }
@@ -581,7 +954,9 @@ public sealed class DockerApiTests
             Version = new { Index = id == "service-test" ? _serviceVersion : 42UL },
             Spec = spec,
             ServiceStatus = includeStatus && !CustomTaskHistory ? new { RunningTasks = 1, DesiredTasks = 2 } : null,
-            UpdateStatus = CustomTaskHistory ? null : new { State = "paused", Message = "update paused" },
+            UpdateStatus = id == "ingress-test"
+                ? (IngressUpdateState is null ? null : new { State = IngressUpdateState, Message = "ingress paused" })
+                : (CustomTaskHistory ? null : new { State = "paused", Message = "update paused" }),
         };
 
         private object ExternalService(bool includeStatus) =>
@@ -597,6 +972,35 @@ public sealed class DockerApiTests
             var app = builder.Build();
             var engine = new Engine(app, socketPath, nodeState, manager);
             var api = app.MapGroup($"/v{apiVersion}");
+            app.MapGet("/config", (HttpResponse response) =>
+            {
+                if (engine.FailCaddy) return Results.StatusCode(503);
+                response.Headers.ETag = "\"/config/ test\"";
+                var routes = new List<JsonElement>(engine.ExtraRoutes);
+                if (engine.IngressRoute is { } route) routes.Add(route);
+                return Results.Json(new
+                {
+                    apps = new { http = new { servers = new { unhost = new
+                    {
+                        listen = new[] { ":443" },
+                        routes
+                    } } } }
+                });
+            });
+            app.MapPost("/config/apps/http/servers/unhost/routes", async (HttpRequest request) =>
+            {
+                using var body = await JsonDocument.ParseAsync(request.Body, cancellationToken: request.HttpContext.RequestAborted);
+                engine.IngressRoute = body.RootElement.Clone();
+                return Results.Ok();
+            });
+            app.MapGet("/id/unhost-route-service-test", IResult () =>
+                engine.IngressRoute is { } route ? Results.Json(route) : Results.NotFound());
+            app.MapDelete("/id/unhost-route-service-test", IResult () =>
+            {
+                if (!engine.IngressRoute.HasValue) return Results.NotFound();
+                engine.IngressRoute = null;
+                return Results.Ok();
+            });
             app.MapGet("/version", () =>
             {
                 Interlocked.Increment(ref engine._versionRequests);
@@ -605,7 +1009,7 @@ public sealed class DockerApiTests
             api.MapGet("/info", () => new
             {
                 ServerVersion = "29.10.0",
-                Swarm = new { LocalNodeState = engine._nodeState, ControlAvailable = engine._manager, NodeID = "manager-node" },
+                Swarm = new { LocalNodeState = engine._nodeState, ControlAvailable = engine._manager, NodeID = engine.ConnectedNodeId },
             });
             api.MapPost("/swarm/init", async Task<IResult> (HttpRequest request) =>
             {
@@ -622,10 +1026,41 @@ public sealed class DockerApiTests
                 ID = "swarm-test",
                 JoinTokens = new { Worker = "SWMTKN-1-test-worker", Manager = "SWMTKN-1-test-manager" },
             });
-            api.MapGet("/nodes", () => new[]
+            api.MapGet("/nodes", () =>
             {
-                Node("manager-node", "Zulu", "manager", engine.OmitReadiness ? null : "ready", "[2001:db8::1]:2377"),
-                Node("worker-node", "Alpha", "worker", "ready", null),
+                var nodes = new List<object>
+                {
+                    Node("manager-node", "Zulu", "manager", engine.OmitReadiness ? null : "ready", "[2001:db8::1]:2377", engine.ManagerAvailability),
+                    Node("worker-node", "Alpha", "worker", "ready", null, "active"),
+                };
+                if (engine.ConnectedNodeId != "manager-node")
+                    nodes.Add(Node(engine.ConnectedNodeId, "Yankee", "manager", "ready", "[2001:db8::2]:2377", "active"));
+                return nodes;
+            });
+            api.MapGet("/volumes/{name}", IResult (string name) => engine.Volumes.TryGetValue(name, out var labels)
+                ? Results.Json(new { Name = name, Driver = "local", Labels = labels })
+                : Results.NotFound());
+            api.MapPost("/volumes/create", async Task<IResult> (HttpRequest request) =>
+            {
+                using var body = await JsonDocument.ParseAsync(request.Body, cancellationToken: request.HttpContext.RequestAborted);
+                var name = body.RootElement.GetProperty("Name").GetString()!;
+                var labels = body.RootElement.TryGetProperty("Labels", out var l)
+                    ? l.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetString() ?? "")
+                    : new Dictionary<string, string>();
+                engine.Volumes[name] = labels;
+                return Results.Json(new { Name = name, Driver = "local", Labels = labels }, statusCode: 201);
+            });
+            api.MapGet("/networks/unhost-ingress", IResult () => engine._ingressNetworkExists
+                ? Results.Json(new
+                {
+                    Id = "ingress-network", Name = "unhost-ingress", Driver = "overlay", Scope = "swarm",
+                    Labels = new Dictionary<string, string> { ["unhost.ingress.swarm"] = "swarm-test" }
+                })
+                : Results.NotFound());
+            api.MapPost("/networks/create", () =>
+            {
+                engine._ingressNetworkExists = true;
+                return Results.Json(new { Id = "ingress-network" }, statusCode: 201);
             });
             api.MapGet("/distribution/{**path}", async Task<IResult> (string path, CancellationToken cancellation) =>
             {
@@ -641,6 +1076,16 @@ public sealed class DockerApiTests
             });
             api.MapPost("/services/create", async Task<IResult> (HttpRequest request) =>
             {
+                using var body = await JsonDocument.ParseAsync(request.Body, cancellationToken: request.HttpContext.RequestAborted);
+                var spec = body.RootElement;
+                if (spec.GetProperty("Name").GetString() == "unhost-caddy")
+                {
+                    engine.CaddyCreateCount++;
+                    if (engine.CaddySpec.HasValue) return Results.Conflict();
+                    engine.CaddySpec = spec.Clone();
+                    return Results.Json(new { ID = "ingress-test" }, statusCode: 201);
+                }
+
                 engine.CreateCount++;
                 if (engine.FailBeforeCreate)
                 {
@@ -648,25 +1093,45 @@ public sealed class DockerApiTests
                     return Results.StatusCode(500);
                 }
                 if (engine._service.HasValue) return Results.Conflict();
-                using var body = await JsonDocument.ParseAsync(request.Body, cancellationToken: request.HttpContext.RequestAborted);
-                var spec = body.RootElement;
                 var image = spec.GetProperty("TaskTemplate").GetProperty("ContainerSpec").GetProperty("Image").GetString();
                 var label = spec.GetProperty("Labels").GetProperty("unhost.application").GetString();
                 if (spec.GetProperty("Name").GetString() != "web" || image != $"{ImageRepository}@{ImageDigest}" ||
                     label != "web") return Results.BadRequest();
-                engine._service = engine.CreatedSpec = spec.Clone();
+                var cloned = spec.Clone();
+                engine._service = cloned;
+                engine.CreatedSpec = cloned;
+                engine._previousService = cloned;
                 engine.CreateRegistryAuth = request.Headers["X-Registry-Auth"].ToString();
                 if (engine.FailAfterCreate) return Results.StatusCode(500);
                 return Results.Json(new { ID = "service-test", Warnings = new[] { "example warning" } }, statusCode: 201);
             });
+            api.MapPost("/services/ingress-test/update", async Task<IResult> (HttpRequest request) =>
+            {
+                using var body = await JsonDocument.ParseAsync(request.Body, cancellationToken: request.HttpContext.RequestAborted);
+                engine.CaddySpec = body.RootElement.Clone();
+                engine.IngressUpdateState = null;
+                return Results.Json(new { Warnings = Array.Empty<string>() });
+            });
             api.MapPost("/services/service-test/update", async Task<IResult> (HttpRequest request) =>
             {
                 if (request.Query["version"] != engine._serviceVersion.ToString()) return Results.Conflict();
+                if (string.IsNullOrEmpty(request.Query["rollback"]) && engine.OutOfSequenceCount > 0)
+                {
+                    engine.OutOfSequenceCount--;
+                    engine._serviceVersion++;
+                    return Results.Json(new { message = "rpc error: code = Unknown desc = update out of sequence" }, statusCode: 500);
+                }
                 using var body = await JsonDocument.ParseAsync(request.Body, cancellationToken: request.HttpContext.RequestAborted);
-                engine._service = engine.UpdatedSpec = body.RootElement.Clone();
+                var rollback = request.Query["rollback"].ToString();
+                var before = engine._service;
+                // Simulate SwarmKit restoring PreviousSpec (which predated ingress attachment) on rollback=previous.
+                engine._service = engine.UpdatedSpec = rollback == "previous" && engine._previousService is { } prev
+                    ? prev
+                    : body.RootElement.Clone();
+                engine._previousService = before;
                 engine.UpdateRegistryAuth = request.Headers["X-Registry-Auth"].ToString();
                 engine.UpdateRegistryAuthFrom = request.Query["registryAuthFrom"].ToString();
-                engine.UpdateRollback = request.Query["rollback"].ToString();
+                engine.UpdateRollback = rollback;
                 engine.UpdateCount++;
                 engine._serviceVersion++;
                 if (engine.FailAfterUpdate)
@@ -685,16 +1150,27 @@ public sealed class DockerApiTests
             });
             api.MapGet("/services", IResult (HttpRequest request) =>
             {
-                if (request.Query["status"] != "true") return Results.BadRequest();
+                if (request.Query["status"] != "true" && string.IsNullOrEmpty(request.Query["filters"])) return Results.BadRequest();
                 var services = new List<object> { engine.ExternalService(true) };
+                if (engine.CaddySpec is { } ingress) services.Add(engine.Service("ingress-test", ingress, true));
                 if (engine._service is { } spec) services.Add(engine.Service("service-test", spec, true));
                 return Results.Json(services);
             });
             api.MapGet("/services/{id}", IResult (string id) => id switch
             {
+                "unhost-caddy" when engine.CaddySpec is { } ingress => Results.Json(engine.Service("ingress-test", ingress, false)),
                 "external-test" or "external" => Results.Json(engine.ExternalService(false)),
                 "service-test" or "web" when engine._service is { } spec => Results.Json(engine.Service("service-test", spec, false)),
                 _ => Results.NotFound(new { message = "no such service" }),
+            });
+            api.MapGet("/services/ingress-test/logs", IResult () =>
+            {
+                var payload = System.Text.Encoding.UTF8.GetBytes(engine.CaddyLogs ?? "");
+                var frame = new byte[8 + payload.Length];
+                frame[0] = 1;
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(frame.AsSpan(4, 4), payload.Length);
+                payload.CopyTo(frame, 8);
+                return Results.Bytes(frame, "application/vnd.docker.raw-stream");
             });
             api.MapGet("/services/service-test/logs", IResult () => engine.LogFailureStatus switch
             {
@@ -707,6 +1183,19 @@ public sealed class DockerApiTests
                 engine.TaskRequests++;
                 var filters = request.Query["filters"].ToString();
                 if (filters == """{"service":["external-test"]}""") return Results.Json(Array.Empty<object>());
+                if (filters == """{"service":["ingress-test"]}""")
+                {
+                    return Results.Json(new[]
+                    {
+                        new
+                        {
+                            ID = "ingress-task-1",
+                            ServiceID = "ingress-test",
+                            DesiredState = engine.IngressTaskState == "running" ? "running" : "shutdown",
+                            Status = new { State = engine.IngressTaskState, Message = "", Err = engine.IngressTaskErr ?? "" }
+                        }
+                    });
+                }
                 if (filters.Length > 0 && filters != """{"service":["service-test"]}""") return Results.BadRequest();
                 if (engine.CustomTaskHistory)
                 {
@@ -744,17 +1233,20 @@ public sealed class DockerApiTests
 
         private static object SwarmTask(string id, int slot, string state, string desired, int created, int updated) => new
         {
-            ID = id, ServiceID = "service-test", Slot = slot, DesiredState = desired,
+            ID = id,
+            ServiceID = "service-test",
+            Slot = slot,
+            DesiredState = desired,
             CreatedAt = new DateTimeOffset(2026, 11, 30, 12, created, 0, TimeSpan.Zero),
             UpdatedAt = new DateTimeOffset(2026, 11, 30, 12, updated, 0, TimeSpan.Zero),
             Status = new { State = state },
         };
 
-        private static object Node(string id, string hostname, string role, string? readiness, string? address) => new
+        private static object Node(string id, string hostname, string role, string? readiness, string? address, string availability = "active") => new
         {
             ID = id,
             Description = new { Hostname = hostname },
-            Spec = new { Role = role, Availability = "active" },
+            Spec = new { Role = role, Availability = availability },
             Status = new { State = readiness },
             ManagerStatus = address is null ? null : new { Addr = address },
         };
