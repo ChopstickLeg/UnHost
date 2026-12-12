@@ -20,7 +20,8 @@
         "ASPNETCORE_URLS": "http://localhost:5189",
         "UnHost__DataDirectory": "../.secrets/wsl-debug-data",
         "UnHost__BootstrapSecretFile": "../.secrets/bootstrap.txt",
-        "UnHost__DockerSocketPath": "/tmp/unhost-debug-engine/docker.sock"
+        "UnHost__DockerSocketPath": "/tmp/unhost-debug-engine/docker.sock",
+        "UnHost__CaddyAdminSocket": "/tmp/unhost-debug-engine/caddy-admin/admin.sock"
       },
       "applicationUrl": "http://localhost:5189",
       "distributionName": "Ubuntu"

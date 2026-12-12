@@ -83,7 +83,7 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.ToTable("AspNetUsers");
             });
 
-        modelBuilder.Entity("Unhost.Infrastructure.Database.InstallationSetup", b =>
+        modelBuilder.Entity("Unhost.Application.Models.Database.InstallationSetup", b =>
             {
                 b.Property<int>("Id")
                     .HasColumnType("INTEGER");
@@ -96,7 +96,7 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                     });
             });
 
-        modelBuilder.Entity("Unhost.Infrastructure.Database.LocalSwarm", b =>
+        modelBuilder.Entity("Unhost.Application.Models.Database.LocalSwarm", b =>
             {
                 b.Property<string>("Id")
                     .HasColumnType("TEXT");
@@ -106,7 +106,7 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.ToTable("LocalSwarms");
             });
 
-        modelBuilder.Entity("Unhost.Infrastructure.Database.SwarmApplication", b =>
+        modelBuilder.Entity("Unhost.Application.Models.Database.SwarmApplication", b =>
             {
                 b.Property<string>("SwarmId")
                     .HasColumnType("TEXT");
@@ -137,7 +137,7 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.ToTable("SwarmApplications");
             });
 
-        modelBuilder.Entity("Unhost.Infrastructure.Database.SwarmRestart", b =>
+        modelBuilder.Entity("Unhost.Application.Models.Database.SwarmRestart", b =>
             {
                 b.Property<string>("SwarmId")
                     .HasColumnType("TEXT");
@@ -157,9 +157,9 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.ToTable("SwarmRestarts");
             });
 
-        modelBuilder.Entity("Unhost.Infrastructure.Database.SwarmApplication", b =>
+        modelBuilder.Entity("Unhost.Application.Models.Database.SwarmApplication", b =>
             {
-                b.HasOne("Unhost.Infrastructure.Database.LocalSwarm", null)
+                b.HasOne("Unhost.Application.Models.Database.LocalSwarm", null)
                     .WithMany()
                     .HasForeignKey("SwarmId")
                     .OnDelete(DeleteBehavior.NoAction)

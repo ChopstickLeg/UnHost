@@ -60,6 +60,134 @@ public sealed class DockerService : IDisposable
     public Task<DockerInfoResponse> GetInfoAsync(CancellationToken cancellationToken = default) =>
         GetAsync("/info", Json.DockerInfoResponse, cancellationToken);
 
+    public async Task<string> EnsureIngressNetworkAsync(string swarmId, CancellationToken cancellationToken)
+    {
+        var network = await FindIngressNetworkAsync(swarmId, cancellationToken);
+        if (network is not null)
+            return network;
+
+        using var message = new HttpRequestMessage(HttpMethod.Post, "/networks/create")
+        {
+            Content = JsonContent.Create(new DockerNetworkCreateRequest("unhost-ingress", "overlay", "swarm",
+                new() { ["unhost.ingress.swarm"] = swarmId }), Json.DockerNetworkCreateRequest)
+        };
+        var created = await SendAsync(message, Json.DockerNetworkCreateResponse, cancellationToken);
+        return !string.IsNullOrWhiteSpace(created.Id)
+            ? created.Id
+            : throw new JsonException("Docker created an ingress network without returning its ID.");
+    }
+
+    public async Task<string?> FindIngressNetworkAsync(string swarmId, CancellationToken cancellationToken)
+    {
+        DockerNetwork network;
+        try
+        {
+            network = await GetAsync("/networks/unhost-ingress", Json.DockerNetwork, cancellationToken);
+        }
+        catch (HttpRequestException error) when (error.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        if (network is not { Name: "unhost-ingress", Driver: "overlay", Scope: "swarm" } ||
+            network.Labels?.GetValueOrDefault("unhost.ingress.swarm") != swarmId)
+            throw new HttpRequestException("A network named 'unhost-ingress' is already in use. Resolve the name conflict before setting up ingress.",
+                null, System.Net.HttpStatusCode.Conflict);
+
+        return !string.IsNullOrWhiteSpace(network.Id)
+            ? network.Id
+            : throw new JsonException("Docker returned an ingress network without an ID.");
+    }
+
+    public async Task CheckIngressVolumeAsync(string name, string swarmId, CancellationToken cancellationToken)
+    {
+        DockerVolume? volume = null;
+        try
+        {
+            volume = await GetAsync($"/volumes/{Uri.EscapeDataString(name)}", Json.DockerVolume, cancellationToken);
+        }
+        catch (HttpRequestException error) when (error.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            return;
+        }
+
+        if (volume.Labels?.GetValueOrDefault("unhost.ingress.swarm") != swarmId)
+            throw new HttpRequestException(
+                $"A volume named '{name}' is already in use. Resolve the name conflict before setting up ingress.",
+                null, System.Net.HttpStatusCode.Conflict);
+    }
+
+    public async Task EnsureIngressVolumeAsync(string name, string swarmId, CancellationToken cancellationToken)
+    {
+        if (await VolumeExistsAsync(name, cancellationToken))
+        {
+            await CheckIngressVolumeAsync(name, swarmId, cancellationToken);
+            return;
+        }
+
+        using var message = new HttpRequestMessage(HttpMethod.Post, "/volumes/create")
+        {
+            Content = JsonContent.Create(new DockerVolumeCreateRequest(name, new() { ["unhost.ingress.swarm"] = swarmId }),
+                Json.DockerVolumeCreateRequest)
+        };
+        var created = await SendAsync(message, Json.DockerVolume, cancellationToken);
+        if (created.Labels?.GetValueOrDefault("unhost.ingress.swarm") != swarmId)
+            throw new HttpRequestException(
+                $"A volume named '{name}' is already in use. Resolve the name conflict before setting up ingress.",
+                null, System.Net.HttpStatusCode.Conflict);
+    }
+
+    public async Task CheckAdminVolumeAsync(string name, CancellationToken cancellationToken)
+    {
+        DockerVolume? volume = null;
+        try
+        {
+            volume = await GetAsync($"/volumes/{Uri.EscapeDataString(name)}", Json.DockerVolume, cancellationToken);
+        }
+        catch (HttpRequestException error) when (error.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            return;
+        }
+
+        if (volume.Labels?.GetValueOrDefault("unhost.ingress.admin") != "true")
+            throw new HttpRequestException(
+                $"A volume named '{name}' already exists without UnHost admin ownership metadata (unhost.ingress.admin=true). Resolve the name conflict before setting up ingress.",
+                null, System.Net.HttpStatusCode.Conflict);
+    }
+
+    public async Task EnsureAdminVolumeAsync(string name, CancellationToken cancellationToken)
+    {
+        if (await VolumeExistsAsync(name, cancellationToken))
+        {
+            await CheckAdminVolumeAsync(name, cancellationToken);
+            return;
+        }
+
+        using var message = new HttpRequestMessage(HttpMethod.Post, "/volumes/create")
+        {
+            Content = JsonContent.Create(new DockerVolumeCreateRequest(name, new() { ["unhost.ingress.admin"] = "true" }),
+                Json.DockerVolumeCreateRequest)
+        };
+        var created = await SendAsync(message, Json.DockerVolume, cancellationToken);
+        if (created.Labels?.GetValueOrDefault("unhost.ingress.admin") != "true")
+            throw new HttpRequestException(
+                $"A volume named '{name}' already exists without UnHost admin ownership metadata (unhost.ingress.admin=true). Resolve the name conflict before setting up ingress.",
+                null, System.Net.HttpStatusCode.Conflict);
+    }
+
+    public async Task<bool> VolumeExistsAsync(string name, CancellationToken cancellationToken)
+    {
+        try
+        {
+            _ = await GetAsync($"/volumes/{Uri.EscapeDataString(name)}", Json.DockerVolume, cancellationToken);
+            return true;
+        }
+        catch (HttpRequestException error) when (error.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+    }
+
     public async Task<DockerSwarmResponse> GetSwarmAsync(CancellationToken cancellationToken = default)
     {
         var swarm = await GetAsync("/swarm", Json.DockerSwarmResponse, cancellationToken);
@@ -204,11 +332,11 @@ public sealed class DockerService : IDisposable
     }
 
     public async Task<HttpResponseMessage> OpenServiceLogsAsync(
-        string id, int tail, CancellationToken cancellationToken)
+        string id, int tail, CancellationToken cancellationToken, bool follow = true)
     {
         var prefix = await GetApiPrefixAsync(cancellationToken);
         var path = FormattableString.Invariant(
-            $"{prefix}/services/{Uri.EscapeDataString(id)}/logs?stdout=true&stderr=true&follow=true&tail={tail}");
+            $"{prefix}/services/{Uri.EscapeDataString(id)}/logs?stdout=true&stderr=true&follow={(follow ? "true" : "false")}&tail={tail}");
         try
         {
             return await _http.GetAsync(path, HttpCompletionOption.ResponseHeadersRead, cancellationToken);

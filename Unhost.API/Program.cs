@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Data.Sqlite;
 using Unhost.API.Endpoints;
 using Unhost.Application.Models.Database;
+using Unhost.Infrastructure.Caddy;
 using Unhost.Infrastructure.Database;
 using Unhost.Infrastructure.Docker;
 
@@ -58,6 +59,10 @@ var dockerSocketPath = builder.Configuration["UnHost:DockerSocketPath"];
 builder.Services.AddSingleton(_ => string.IsNullOrWhiteSpace(dockerSocketPath)
     ? new DockerService()
     : new DockerService(dockerSocketPath));
+var caddyAdminAddress = builder.Configuration["UnHost:CaddyAdminAddress"];
+builder.Services.AddSingleton(_ => string.IsNullOrWhiteSpace(caddyAdminAddress)
+    ? CaddyService.ConnectToSocket(builder.Configuration["UnHost:CaddyAdminSocket"] ?? CaddyService.AdminSocket)
+    : new CaddyService(caddyAdminAddress));
 builder.Services.AddSingleton<SwarmInitialization>();
 builder.Services.AddSingleton<ServiceLogStreams>();
 builder.Services.AddScoped<SwarmApplicationStore>();
@@ -82,6 +87,7 @@ var apiEndpoints = app.MapGroup("/api")
 apiEndpoints.MapIdentityEndpoints();
 apiEndpoints.MapStatusEndpoints();
 apiEndpoints.MapDockerEndpoints();
+apiEndpoints.MapCaddyEndpoints();
 
 app.MapFallback("/api/{**path}", () => Results.NotFound());
 app.MapFallbackToFile("index.html");

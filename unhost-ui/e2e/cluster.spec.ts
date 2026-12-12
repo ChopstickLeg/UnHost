@@ -42,6 +42,7 @@ for (const action of ['initialize', 'import'] as const) {
       await page.getByRole('button', { name: 'Import Swarm' }).click()
     }
 
+    await page.getByRole('link', { name: 'Local cluster' }).click()
     const imported = page.getByText('Imported into UnHost', { exact: true })
     const identity = page.getByText(/^Swarm ID \S+$/)
     await expect(imported).toBeVisible()

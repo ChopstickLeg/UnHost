@@ -8,6 +8,10 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
     public const string DefaultConnectionString = "Data Source=unhost.db;Foreign Keys=True";
 
     public DbSet<OperatorUser> Operators => Set<OperatorUser>();
+    public DbSet<InstallationSetup> InstallationSetups => Set<InstallationSetup>();
+    public DbSet<LocalSwarm> LocalSwarms => Set<LocalSwarm>();
+    public DbSet<SwarmApplication> SwarmApplications => Set<SwarmApplication>();
+    public DbSet<SwarmRestart> SwarmRestarts => Set<SwarmRestart>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -47,9 +51,4 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
             setup.Property(x => x.Id).ValueGeneratedNever();
         });
     }
-}
-
-internal sealed class InstallationSetup
-{
-    public int Id { get; set; }
 }

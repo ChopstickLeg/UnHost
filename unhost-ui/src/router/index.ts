@@ -16,7 +16,8 @@ export function createAppRouter(
       { path: '/setup', name: 'setup', component: SetupView },
       { path: '/login', name: 'login', component: LoginView },
       { path: '/dashboard', redirect: { name: 'dashboard' } },
-      { path: '/cluster', redirect: { name: 'dashboard' } },
+      { path: '/cluster', name: 'cluster', component: DashboardView },
+      { path: '/routes', name: 'routes', component: DashboardView },
       { path: '/unavailable', name: 'unavailable', component: ConnectionErrorView },
       { path: '/:pathMatch(.*)*', name: 'not-found', component: NotFoundView },
     ],
@@ -35,6 +36,7 @@ export function createAppRouter(
         destination = 'login'
         break
       case 'signed-in':
+        if (to.name === 'cluster' || to.name === 'routes') return true
         destination = 'dashboard'
         break
       default:

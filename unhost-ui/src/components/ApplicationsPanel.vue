@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { Check, Copy, RefreshCw } from '@lucide/vue'
+import { Check, Copy, RefreshCw, Plus, Waypoints } from '@lucide/vue'
 import ApplicationLogs from './ApplicationLogs.vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -300,14 +300,14 @@ function statusColor(status: string | null) {
 <template>
   <section aria-labelledby="applications-heading" class="space-y-5">
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <h2 id="applications-heading" class="text-2xl font-semibold">Applications</h2>
+      <h2 id="applications-heading" class="text-3xl font-semibold tracking-tight">Applications</h2>
       <div class="flex flex-wrap items-center gap-2">
         <Button variant="outline" :disabled="loading || inspecting || busy" @click="refresh()">
           <RefreshCw aria-hidden="true" /> Refresh applications
         </Button>
         <Button aria-controls="deploy-application" :aria-expanded="deployOpen"
           :disabled="deploying" @click="deployOpen = !deployOpen">
-          {{ deployOpen ? 'Hide deploy form' : 'Deploy application' }}
+          <Plus v-if="!deployOpen" aria-hidden="true" /> {{ deployOpen ? 'Hide deploy form' : 'Deploy application' }}
         </Button>
       </div>
     </div>
@@ -349,12 +349,12 @@ function statusColor(status: string | null) {
     <p v-if="loading && !applications.length" role="status" class="text-sm text-muted-foreground">Loading applications…</p>
     <p v-else-if="!applications.length && !listError" class="text-sm text-muted-foreground">No applications or external services in this Swarm cluster.</p>
 
-    <div class="grid items-start gap-5 lg:grid-cols-[minmax(16rem,1fr)_minmax(0,2fr)]">
+    <div class="grid items-start gap-5 lg:grid-cols-[clamp(18rem,25vw,28rem)_minmax(0,1fr)]">
       <ul v-if="applications.length" aria-label="Applications and external services"
         class="min-w-0 divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
         <li v-for="application in applications" :key="application.id">
           <button type="button" :aria-pressed="selectedId === application.id" :disabled="busy"
-            class="grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 px-4 py-3 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:-outline-offset-2 aria-pressed:bg-muted disabled:opacity-60"
+            class="grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 border-l-2 border-transparent aria-pressed:border-foreground px-4 py-4 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:-outline-offset-2 aria-pressed:bg-muted disabled:opacity-60"
             @click="inspect(application.id)">
             <span class="truncate font-medium">{{ application.name }}</span>
             <span class="tabular-nums">{{ application.runningReplicas ?? '—' }} / {{ application.desiredReplicas ?? '—' }}</span>
@@ -388,7 +388,7 @@ function statusColor(status: string | null) {
             </div>
           </header>
 
-          <dl class="space-y-2 text-sm">
+          <dl class="grid gap-4 border-t pt-4 text-sm xl:grid-cols-2">
             <div class="min-w-0">
               <dt class="text-muted-foreground">Image</dt>
               <dd class="truncate font-mono text-xs" :title="selected.image ?? undefined">{{ selected.image?.split('@')[0] ?? 'Unavailable' }}</dd>
@@ -429,6 +429,11 @@ function statusColor(status: string | null) {
               </form>
               <Button v-if="hasLiveService" variant="outline" :disabled="busy || inspecting" @click="mutate('restart')">
                 {{ retryingRestart ? 'Retry restart' : 'Restart' }}
+              </Button>
+              <Button v-if="hasLiveService && selected.kind === 'web'" variant="outline" as-child>
+                <RouterLink :to="{ name: 'routes', query: { app: selected.name } }">
+                  <Waypoints aria-hidden="true" /> Public route
+                </RouterLink>
               </Button>
               <Button v-if="!confirming" id="remove-application" variant="ghost" class="text-red-300 sm:ml-auto" :disabled="busy || inspecting"
                 @click="openRemoveConfirmation">Remove</Button>

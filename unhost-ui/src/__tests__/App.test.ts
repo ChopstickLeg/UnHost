@@ -39,6 +39,91 @@ async function mountAt(path = '/') {
 }
 
 describe('operator UI integration', () => {
+  it('publishes a web route, shows probe errors and confirms removal', async () => {
+    const web = {
+      id: 'app', name: 'site', managed: true, kind: 'web', image: 'nginx', digest: null,
+      desiredReplicas: 1, runningReplicas: 1, rolloutStatus: 'running', rolloutMessage: null, taskErrors: [],
+    }
+    const empty = { configured: false, dnsAddresses: [], hostname: null, port: null }
+    fetchMock.mockResolvedValueOnce(json({ setupComplete: true }))
+      .mockResolvedValueOnce(json({ email }))
+      .mockResolvedValueOnce(json({ ...disconnectedCluster, state: 'manager', imported: true, swarmId: 'swarm' }))
+      .mockResolvedValueOnce(json([{ ...web, name: 'worker', kind: 'worker' }, web]))
+      .mockResolvedValueOnce(json(empty))
+    const { wrapper } = await mountAt('/routes')
+    expect(fetchMock).toHaveBeenLastCalledWith('/api/caddy/site?swarmId=swarm', expect.anything())
+    await wrapper.get('#hostname').setValue('site.example.com')
+    await wrapper.get('#port').setValue('8080')
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(json({
+        configured: true, hostname: 'site.example.com', port: 8080, dnsAddresses: ['192.0.2.1'],
+        httpStatus: 502, portError: 'Check the internal port.',
+      }))
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(fetchMock).toHaveBeenCalledWith('/api/caddy?swarmId=swarm', expect.objectContaining({
+      method: 'POST', body: JSON.stringify({ name: 'site', hostname: 'site.example.com', port: 8080, serviceId: 'app' }),
+    }))
+    expect(wrapper.text()).toContain('HTTP 502')
+    expect(wrapper.text()).toContain('Check the internal port.')
+    const button = (label: string) => wrapper.findAll('button').find(item => item.text() === label)!
+    await button('Remove route').trigger('click')
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 })).mockResolvedValueOnce(json(empty))
+    await button('Confirm removal').trigger('click')
+    await flushPromises()
+    expect(fetchMock).toHaveBeenCalledWith('/api/caddy/site?swarmId=swarm&serviceId=app', expect.objectContaining({ method: 'DELETE' }))
+    expect(wrapper.text()).toContain('No public hostname')
+  })
+
+  it('offers Set up ingress on an imported cluster when ingress is not ready', async () => {
+    const importedNoIngress = {
+      ...disconnectedCluster, state: 'manager', imported: true, swarmId: 'swarm',
+      ingressReady: false, ingressError: 'Caddy ingress service is not provisioned yet.',
+    }
+    const importedReady = { ...importedNoIngress, ingressReady: true, ingressError: null }
+    fetchMock.mockResolvedValueOnce(json({ setupComplete: true }))
+      .mockResolvedValueOnce(json({ email }))
+      .mockResolvedValueOnce(json(importedNoIngress))
+    const { wrapper } = await mountAt('/cluster')
+    expect(wrapper.text()).toContain('Caddy ingress service is not provisioned yet.')
+    const setupButton = wrapper.findAll('button').find(item => item.text() === 'Set up ingress')
+    expect(setupButton).toBeDefined()
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(json(importedReady))
+    await setupButton!.trigger('click')
+    await flushPromises()
+    expect(fetchMock).toHaveBeenCalledWith('/api/docker/import', expect.objectContaining({ method: 'POST' }))
+    expect(wrapper.text()).not.toContain('Set up ingress')
+  })
+
+  it('clears stale route details when refresh switches the selected web application', async () => {
+    const appA = {
+      id: 'app-a', name: 'alpha', managed: true, kind: 'web', image: 'nginx', digest: null,
+      desiredReplicas: 1, runningReplicas: 1, rolloutStatus: 'running', rolloutMessage: null, taskErrors: [],
+    }
+    const appB = { ...appA, id: 'app-b', name: 'beta' }
+    fetchMock.mockResolvedValueOnce(json({ setupComplete: true }))
+      .mockResolvedValueOnce(json({ email }))
+      .mockResolvedValueOnce(json({ ...disconnectedCluster, state: 'manager', imported: true, swarmId: 'swarm' }))
+      .mockResolvedValueOnce(json([appA, appB]))
+      .mockResolvedValueOnce(json({
+        configured: true, hostname: 'alpha.example.com', port: 8080, dnsAddresses: ['192.0.2.1'], httpStatus: 200,
+      }))
+    const { wrapper } = await mountAt('/routes')
+    expect(wrapper.text()).toContain('alpha.example.com')
+
+    // On refresh, alpha is gone and beta's route check fails; alpha's hostname must not leak onto beta.
+    fetchMock.mockResolvedValueOnce(json([appB]))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ detail: 'Caddy unreachable' }), {
+        status: 502, headers: { 'Content-Type': 'application/json' },
+      }))
+    const refreshButton = wrapper.findAll('button').find(item => item.text().includes('Refresh'))!
+    await refreshButton.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('alpha.example.com')
+    expect(wrapper.text()).toContain('Caddy unreachable')
+  })
+
   it('loads applications after importing a Swarm and refreshes the list with the cluster', async () => {
     const manager = {
       state: 'manager', engineVersion: '28.5.0', swarmId: 'swarm', imported: false, nodes: [],
@@ -268,7 +353,7 @@ describe('operator UI integration', () => {
       path: '/cluster',
       setupComplete: true,
       signedIn: true,
-      destination: '/',
+      destination: '/cluster',
       heading: 'Dashboard',
     },
   ])('redirects $name', async ({ path, setupComplete, signedIn, destination, heading }) => {

@@ -74,8 +74,11 @@ public sealed class DatabaseTests : IDisposable
         var store = new EfOperatorStore(first, new IdentityErrorDescriber());
         Assert.True((await store.CreateAsync(new OperatorUser
         {
-            Id = "operator", NormalizedUserName = "OPERATOR", NormalizedEmail = "OPERATOR@EXAMPLE.COM",
-            PasswordHash = "old-hash", ConcurrencyStamp = "initial"
+            Id = "operator",
+            NormalizedUserName = "OPERATOR",
+            NormalizedEmail = "OPERATOR@EXAMPLE.COM",
+            PasswordHash = "old-hash",
+            ConcurrencyStamp = "initial"
         }, default)).Succeeded);
         await using var second = NewContext();
         var staleStore = new EfOperatorStore(second, new IdentityErrorDescriber());
