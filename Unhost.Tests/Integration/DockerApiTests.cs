@@ -5,9 +5,9 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
-using Unhost.Application.Models.Docker;
+using Unhost.Docker.Models;
 using Unhost.Application.Models.DTO.Response;
-using Unhost.Infrastructure.Docker;
+using Unhost.Docker;
 using Microsoft.Data.Sqlite;
 
 namespace Unhost.Tests.Integration;

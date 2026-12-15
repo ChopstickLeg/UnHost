@@ -139,17 +139,17 @@ Caddy stores certificates and routes on its pinned manager. Back up the `unhost-
 
 ## Add a database migration
 
-From the repository root, restore the pinned EF Core CLI and scaffold a migration after changing the Infrastructure model:
+From the repository root, restore the pinned EF Core CLI and scaffold a migration after changing the Unhost.Database model:
 
 ```powershell
 dotnet tool restore
-dotnet tool run dotnet-ef migrations add AddClusters --project Unhost.Infrastructure --startup-project Unhost.Infrastructure --output-dir Database/Migrations
+dotnet tool run dotnet-ef migrations add AddClusters --project Unhost.Database --startup-project Unhost.Database --output-dir Migrations
 ```
 
 Export the SQL for that single step. Replace `InitialCreate` with the previous migration name and `<migration-id>` with the full generated filename stem, including its timestamp.
 
 ```powershell
-dotnet tool run dotnet-ef migrations script InitialCreate AddClusters --no-transactions --project Unhost.Infrastructure --startup-project Unhost.Infrastructure --output "Unhost.Infrastructure/Database/Migrations/Sql/<migration-id>.sql"
+dotnet tool run dotnet-ef migrations script InitialCreate AddClusters --no-transactions --project Unhost.Database --startup-project Unhost.Database --output "Unhost.Database/Migrations/Sql/<migration-id>.sql"
 ```
 
 Review and check in the migration, model snapshot, and SQL together. The native app embeds the SQL, applies it inside a transaction, and uses EF's migration history to resume at the next pending migration. Use `0` as the starting migration when exporting the initial script.

@@ -1,21 +1,17 @@
 using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Identity;
-using Microsoft.EntityFrameworkCore;
-using Microsoft.Data.Sqlite;
+using Unhost.Application;
 using Unhost.API.Endpoints;
 using Unhost.Application.Models.Database;
-using Unhost.Infrastructure.Caddy;
-using Unhost.Infrastructure.Database;
-using Unhost.Infrastructure.Docker;
+using Unhost.Caddy;
+using Unhost.Database;
+using Unhost.Docker;
 
 var builder = WebApplication.CreateSlimBuilder(args);
 var dataDirectory = Path.GetFullPath(builder.Configuration["UnHost:DataDirectory"] ?? ".");
 Directory.CreateDirectory(dataDirectory);
-var connectionString = new SqliteConnectionStringBuilder(UnhostDbContext.DefaultConnectionString)
-{
-    DataSource = Path.Combine(dataDirectory, "unhost.db")
-}.ToString();
+var connectionString = builder.Services.AddUnhostDatabase(dataDirectory);
 
 builder.Services.ConfigureHttpJsonOptions(options =>
 {
@@ -49,12 +45,6 @@ builder.Services.AddDataProtection()
     .SetApplicationName("UnHost")
     .PersistKeysToFileSystem(new DirectoryInfo(Path.Combine(dataDirectory, "DataProtection-Keys")));
 
-builder.Services.AddDbContext<UnhostDbContext>(options =>
-    options.UseSqlite(connectionString));
-
-builder.Services.AddScoped<FirstRunSetup>();
-builder.Services.AddScoped<EfOperatorStore>();
-builder.Services.AddScoped<LocalSwarmStore>();
 var dockerSocketPath = builder.Configuration["UnHost:DockerSocketPath"];
 builder.Services.AddSingleton(_ => string.IsNullOrWhiteSpace(dockerSocketPath)
     ? new DockerService()
@@ -65,7 +55,8 @@ builder.Services.AddSingleton(_ => string.IsNullOrWhiteSpace(caddyAdminAddress)
     : new CaddyService(caddyAdminAddress));
 builder.Services.AddSingleton<SwarmInitialization>();
 builder.Services.AddSingleton<ServiceLogStreams>();
-builder.Services.AddScoped<SwarmApplicationStore>();
+builder.Services.AddScoped<ClusterOperations>();
+builder.Services.AddScoped<IngressRoutes>();
 builder.Services.AddScoped<SwarmApplications>();
 builder.Services.AddSingleton<ApplicationMutationGate>();
 builder.Services.AddHostedService<SwarmApplicationReconciler>();

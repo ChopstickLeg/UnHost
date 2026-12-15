@@ -1,3 +1,3 @@
-# Connect directly to Swarm managers
+# Manage remote Swarm managers with a gRPC agent
 
-The first release connects to the local Docker socket or reaches remote Docker managers over SSH on a private network. Verify the SSH host key and let remote Docker keep its local socket. This keeps remote management independent of a separate agent, relay, or network-facing Docker daemon. Docker over mutual TLS can follow after the first release.
+The control plane connects to the local Docker and Caddy sockets directly and manages remote Swarm managers through a lightweight Native AOT gRPC agent running on each remote manager. The agent dials out to the control plane, enrolls with a short-lived single-use join token against a pinned control-plane CA fingerprint, and authenticates ongoing traffic over mutual TLS with automatic certificate renewal. Remote Docker and Caddy keep their local sockets without exposing a network-facing daemon, and the same agent hosts future cluster-local capabilities such as metrics collection and scale-to-zero wake handling.

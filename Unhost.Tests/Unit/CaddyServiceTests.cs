@@ -1,8 +1,8 @@
 using System.Net;
 using System.Text;
 using System.Text.Json.Nodes;
-using Unhost.Infrastructure.Caddy;
-using Unhost.Infrastructure.Caddy.Models;
+using Unhost.Caddy;
+using Unhost.Caddy.Models;
 
 namespace Unhost.Tests.Unit;
 

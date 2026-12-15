@@ -2,7 +2,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Unhost.Application.Models.Database;
-using Unhost.Infrastructure.Database;
+using Unhost.Database;
 
 namespace Unhost.Tests.Integration;
 
@@ -24,7 +24,7 @@ public sealed class DatabaseTests : IDisposable
             legacyConnection.Open();
             using var initializeSchema = legacyConnection.CreateCommand();
             using var originalSchema = typeof(SqliteMigrations).Assembly.GetManifestResourceStream(
-                "Unhost.Infrastructure.Database.Migrations.Sql.20261118021924_InitialCreate.sql")!;
+                "Unhost.Database.Migrations.Sql.20261118021924_InitialCreate.sql")!;
             using var reader = new StreamReader(originalSchema);
             initializeSchema.CommandText = await reader.ReadToEndAsync();
             await initializeSchema.ExecuteNonQueryAsync();

@@ -14,6 +14,9 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../Unhost.API/Unhost.API.csproj" />
+    <ProjectReference Include="../Unhost.Caddy/Unhost.Caddy.csproj" />
+    <ProjectReference Include="../Unhost.Database/Unhost.Database.csproj" />
+    <ProjectReference Include="../Unhost.Docker/Unhost.Docker.csproj" />
     <Using Include="Xunit" />
   </ItemGroup>
 </Project>

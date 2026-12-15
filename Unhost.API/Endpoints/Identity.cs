@@ -2,11 +2,10 @@
 using Microsoft.AspNetCore.Mvc;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json.Serialization;
 using Unhost.Application.Models.Database;
 using Unhost.Application.Models.DTO.Request;
 using Unhost.Application.Models.DTO.Response;
-using Unhost.Infrastructure.Database;
+using Unhost.Database;
 
 namespace Unhost.API.Endpoints;
 
@@ -100,13 +99,4 @@ public static class Identity
         await signInManager.SignOutAsync();
         return TypedResults.Ok();
     }
-}
-
-[JsonSerializable(typeof(WhoAmIResponse))]
-[JsonSerializable(typeof(SetupRequest))]
-[JsonSerializable(typeof(LoginRequest))]
-[JsonSerializable(typeof(IEnumerable<IdentityError>))]
-internal partial class AppJsonSerializerContext : JsonSerializerContext
-{
-
 }
