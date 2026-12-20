@@ -1,5 +1,7 @@
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 
 namespace Unhost.Caddy;
@@ -62,10 +64,20 @@ public static class IngressDiagnostics
     public static async Task<(string? PortError, string? CertificateError, int? HttpStatus)> ProbeAsync(
         string hostname, IPAddress manager, CancellationToken cancellation)
     {
+        string? certificateError = null;
         using var client = new HttpClient(new SocketsHttpHandler
         {
             UseProxy = false,
             AllowAutoRedirect = false,
+            SslOptions = new SslClientAuthenticationOptions
+            {
+                RemoteCertificateValidationCallback = (_, _, chain, errors) =>
+                {
+                    if (errors == SslPolicyErrors.None) return true;
+                    certificateError = DescribeCertificateError(hostname, errors, chain);
+                    return false;
+                }
+            },
             ConnectCallback = async (_, token) =>
             {
                 // Use the connected Swarm's address. DNS records are diagnostic only.
@@ -94,7 +106,7 @@ public static class IngressDiagnostics
         }
         catch (HttpRequestException error) when (error.HttpRequestError == HttpRequestError.SecureConnectionError)
         {
-            return (null, error.InnerException?.Message ?? error.Message, null);
+            return (null, certificateError ?? $"TLS handshake failed for {hostname}: {error.GetBaseException().Message}", null);
         }
         catch (HttpRequestException error)
         {
@@ -104,5 +116,29 @@ public static class IngressDiagnostics
         {
             return ("The HTTPS probe on port 443 timed out.", null, null);
         }
+    }
+
+    private static string DescribeCertificateError(string hostname, SslPolicyErrors errors, X509Chain? chain)
+    {
+        if (errors.HasFlag(SslPolicyErrors.RemoteCertificateNotAvailable))
+            return "The ingress manager did not present a TLS certificate.";
+        if (errors.HasFlag(SslPolicyErrors.RemoteCertificateNameMismatch))
+            return $"The TLS certificate does not cover {hostname}. Check the route hostname and the certificate served by the manager.";
+
+        var flags = X509ChainStatusFlags.NoError;
+        foreach (var status in chain?.ChainStatus ?? [])
+            flags |= status.Status;
+
+        if (flags.HasFlag(X509ChainStatusFlags.Revoked))
+            return "A certificate in the TLS chain has been revoked. Replace the affected certificate.";
+        if (flags.HasFlag(X509ChainStatusFlags.NotTimeValid))
+            return "A certificate in the TLS chain has expired or is not yet valid. Check the certificate dates and system clock.";
+        if (flags.HasFlag(X509ChainStatusFlags.PartialChain))
+            return "The HTTPS probe could not build a chain to a trusted root CA. Check for missing intermediate certificates or an untrusted private CA.";
+        if (flags.HasFlag(X509ChainStatusFlags.UntrustedRoot))
+            return "The HTTPS probe found an untrusted root CA. Use a publicly trusted certificate or configure the probe to trust your private CA.";
+
+        var reason = flags == X509ChainStatusFlags.NoError ? errors.ToString() : flags.ToString();
+        return $"TLS certificate validation failed for {hostname} ({reason}).";
     }
 }

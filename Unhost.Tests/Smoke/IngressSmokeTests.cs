@@ -166,7 +166,11 @@ public sealed class IngressSmokeTests(ITestOutputHelper output)
             });
             Assert.True(publish.StatusCode == HttpStatusCode.NoContent, await publish.Content.ReadAsStringAsync());
 
-            // Verify route status endpoint returns the configured route details.
+            using var rootCa = await WaitForCaddyRootCaAsync(dindName, TimeSpan.FromSeconds(45));
+            await WaitUntilAsync(() => ProbeHttpsAsync(httpsPort, hostname, rootCa, "hello-unhost"),
+                TimeSpan.FromSeconds(45), "Caddy did not serve verified HTTPS traffic for hello.localhost.");
+
+            // Only the test client trusts Caddy's private CA. The API or agent should explain its rejection.
             using var statusResponse = await client.GetAsync($"{api}/caddy/hello?swarmId={Uri.EscapeDataString(swarmId)}");
             Assert.Equal(HttpStatusCode.OK, statusResponse.StatusCode);
             using var statusJson = await System.Text.Json.JsonDocument.ParseAsync(await statusResponse.Content.ReadAsStreamAsync());
@@ -174,11 +178,7 @@ public sealed class IngressSmokeTests(ITestOutputHelper output)
             Assert.Equal(hostname, statusJson.RootElement.GetProperty("hostname").GetString());
             Assert.Equal(8080, statusJson.RootElement.GetProperty("port").GetInt32());
 
-            using var rootCa = await WaitForCaddyRootCaAsync(dindName, TimeSpan.FromSeconds(45));
-
-            // Verify HTTPS traffic through Caddy on port 443 with strict TLS validation against Caddy's local CA.
-            await WaitUntilAsync(() => ProbeHttpsAsync(httpsPort, hostname, rootCa, "hello-unhost"),
-                TimeSpan.FromSeconds(45), "Caddy did not serve verified HTTPS traffic for hello.localhost.");
+            Assert.Contains("root CA", statusJson.RootElement.GetProperty("certificateError").GetString());
 
             if (agentImage is not null)
             {

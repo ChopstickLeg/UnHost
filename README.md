@@ -148,6 +148,19 @@ With an authenticated operator session, use the following API calls with the sel
 
 Caddy stores certificates and routes on its pinned manager. Back up the `unhost-caddy-data-<swarm-id>` and `unhost-caddy-config-<swarm-id>` volumes to preserve that state if the manager is lost.
 
+### HTTPS probes and private certificates
+
+The remote agent checks HTTPS on the ingress manager using the route hostname. For a local swarm, the API runs the same check. [Caddy issues local certificates](https://caddyserver.com/docs/automatic-https#local-https) for names such as `east.localhost`. Its private root CA is usually absent from the probe container's trust store, so a working route can show a certificate error. The agent's enrollment CA authenticates the control plane separately.
+
+For a private deployment, verify the CA fingerprint independently and add its **public root certificate** to a PEM bundle containing the standard roots you want to keep. Never copy the CA private key. On Linux, add these options before the image name in the agent's Docker command, preserving its existing volumes when recreating it.
+
+```sh
+--mount type=bind,src=/etc/unhost/ca-bundle.pem,dst=/run/unhost-ca.pem,readonly \
+-e SSL_CERT_FILE=/run/unhost-ca.pem
+```
+
+The file must be readable by the container user. This changes [system trust for the process](https://learn.microsoft.com/en-us/dotnet/standard/security/cross-platform-cryptography#x509store) across all routes it probes. Browsers and other clients still need their own trust configuration. For public routes, use a publicly trusted certificate.
+
 ## Add a database migration
 
 From the repository root, restore the pinned EF Core CLI and scaffold a migration after changing the Unhost.Database model:
