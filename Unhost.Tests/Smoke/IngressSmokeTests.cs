@@ -19,9 +19,11 @@ public sealed class IngressSmokeTests(ITestOutputHelper output)
         var image = Environment.GetEnvironmentVariable("UNHOST_SMOKE_IMAGE")
             ?? throw new InvalidOperationException("Set UNHOST_SMOKE_IMAGE to the locally built Native AOT image. Use Category!=Smoke for tests without Docker.");
 
+        var agentImage = Environment.GetEnvironmentVariable("UNHOST_SMOKE_AGENT_IMAGE");
         var suffix = Guid.NewGuid().ToString("N")[..12];
         var dindName = $"unhost-dind-{suffix}";
         var appName = $"unhost-app-{suffix}";
+        var agentName = $"unhost-agent-{suffix}";
         var socketVolume = $"{dindName}-engine";
         var dataVolume = $"{appName}-data";
         var secretDir = Path.Combine(Path.GetTempPath(), "unhost-ingress-smoke", suffix);
@@ -68,7 +70,7 @@ public sealed class IngressSmokeTests(ITestOutputHelper output)
             await Docker("run", "--detach", "--name", appName, "--publish", "127.0.0.1::8080",
                 "--group-add", socketGid,
                 "--env", "UnHost__BootstrapSecretFile=/run/secrets/bootstrap",
-                "--env", "UnHost__DockerSocketPath=/engine/docker.sock",
+                "--env", agentImage is null ? "UnHost__DockerSocketPath=/engine/docker.sock" : "UnHost__DockerSocketPath=/unused.sock",
                 "--env", "UnHost__CaddyAdminSocket=/engine/caddy-admin/admin.sock",
                 "--mount", $"type=volume,source={dataVolume},target=/data",
                 "--mount", $"type=volume,source={socketVolume},target=/engine",
@@ -97,11 +99,35 @@ public sealed class IngressSmokeTests(ITestOutputHelper output)
             var cookie = Assert.Single(login.Headers.GetValues("Set-Cookie")).Split(';')[0];
             client.DefaultRequestHeaders.Add("Cookie", cookie);
 
-            // Initialize Swarm via UnHost, which provisions real caddy:2-alpine.
-            var init = await client.PostAsJsonAsync("/api/docker/init", new { advertiseAddress = dindIp });
-            Assert.Equal(HttpStatusCode.NoContent, init.StatusCode);
+            var api = "/api";
+            if (agentImage is not null)
+            {
+                using var issue = await client.PostAsJsonAsync("/api/agents/tokens", new { label = "smoke" });
+                issue.EnsureSuccessStatusCode();
+                var token = await issue.Content.ReadFromJsonAsync<Unhost.API.Endpoints.AgentJoinTokenResponse>()
+                    ?? throw new InvalidOperationException("Missing agent token");
+                api += $"/agents/{token.ClusterId}";
+                await Docker("run", "--detach", "--name", agentName, "--network", $"container:{appName}",
+                    "--group-add", socketGid,
+                    "--env", "UNHOST_CONTROL_PLANE_URL=https://127.0.0.1:8443",
+                    "--env", $"UNHOST_JOIN_TOKEN={token.Token}",
+                    "--env", $"UNHOST_CA_CERTIFICATE={token.CaCertificateBase64}",
+                    "--env", $"UNHOST_CA_FINGERPRINT={token.CaFingerprintSha256}",
+                    "--env", "UNHOST_DOCKER_SOCKET=/engine/docker.sock",
+                    "--mount", $"type=volume,source={socketVolume},volume-subpath=caddy-admin,target=/run/unhost-caddy",
+                    "--mount", $"type=volume,source={socketVolume},target=/engine", agentImage);
+                await WaitUntilAsync(async () =>
+                {
+                    using var ping = await client.PostAsync(api + "/ping", null);
+                    return ping.IsSuccessStatusCode;
+                }, TimeSpan.FromSeconds(30), "Remote agent did not connect.");
+            }
 
-            var cluster = await client.GetFromJsonAsync<LocalClusterResponse>("/api/docker/cluster");
+            // Initialize Swarm via UnHost, which provisions real caddy:2-alpine.
+            var init = await client.PostAsJsonAsync(api + (agentImage is null ? "/docker/init" : "/swarm/init"), new { advertiseAddress = dindIp });
+            Assert.True(init.IsSuccessStatusCode, await init.Content.ReadAsStringAsync());
+
+            var cluster = await client.GetFromJsonAsync<LocalClusterResponse>(api + (agentImage is null ? "/docker/cluster" : "/cluster"));
             Assert.NotNull(cluster);
             Assert.True(cluster!.Imported);
             Assert.True(cluster.IngressReady);
@@ -115,7 +141,7 @@ public sealed class IngressSmokeTests(ITestOutputHelper output)
             Assert.Contains($"unhost-caddy-config-{swarmId}", caddyMounts, StringComparison.Ordinal);
 
             // Deploy a real web application on port 8080 using caddy:2-alpine as a lightweight HTTP responder.
-            var createApp = await client.PostAsJsonAsync($"/api/docker/service?swarmId={Uri.EscapeDataString(swarmId)}", new
+            var createApp = await client.PostAsJsonAsync($"{api}/docker/service?swarmId={Uri.EscapeDataString(swarmId)}", new
             {
                 name = "hello",
                 kind = "web",
@@ -128,31 +154,49 @@ public sealed class IngressSmokeTests(ITestOutputHelper output)
                     }
                 }
             });
-            Assert.Equal(HttpStatusCode.OK, createApp.StatusCode);
+            Assert.True(createApp.IsSuccessStatusCode, await createApp.Content.ReadAsStringAsync());
 
             // Publish the web app on an internal hostname so Caddy issues a real TLS certificate via its internal CA.
             const string hostname = "hello.localhost";
-            var publish = await client.PostAsJsonAsync($"/api/caddy?swarmId={Uri.EscapeDataString(swarmId)}", new
+            var publish = await client.PostAsJsonAsync($"{api}/caddy?swarmId={Uri.EscapeDataString(swarmId)}", new
             {
                 name = "hello",
                 port = 8080,
                 hostname
             });
-            Assert.Equal(HttpStatusCode.NoContent, publish.StatusCode);
+            Assert.True(publish.StatusCode == HttpStatusCode.NoContent, await publish.Content.ReadAsStringAsync());
 
-            // Verify route status endpoint returns the configured route details.
-            using var statusResponse = await client.GetAsync($"/api/caddy/hello?swarmId={Uri.EscapeDataString(swarmId)}");
+            using var rootCa = await WaitForCaddyRootCaAsync(dindName, TimeSpan.FromSeconds(45));
+            await WaitUntilAsync(() => ProbeHttpsAsync(httpsPort, hostname, rootCa, "hello-unhost"),
+                TimeSpan.FromSeconds(45), "Caddy did not serve verified HTTPS traffic for hello.localhost.");
+
+            // Only the test client trusts Caddy's private CA. The API or agent should explain its rejection.
+            using var statusResponse = await client.GetAsync($"{api}/caddy/hello?swarmId={Uri.EscapeDataString(swarmId)}");
             Assert.Equal(HttpStatusCode.OK, statusResponse.StatusCode);
             using var statusJson = await System.Text.Json.JsonDocument.ParseAsync(await statusResponse.Content.ReadAsStreamAsync());
             Assert.True(statusJson.RootElement.GetProperty("configured").GetBoolean());
             Assert.Equal(hostname, statusJson.RootElement.GetProperty("hostname").GetString());
             Assert.Equal(8080, statusJson.RootElement.GetProperty("port").GetInt32());
 
-            using var rootCa = await WaitForCaddyRootCaAsync(dindName, TimeSpan.FromSeconds(45));
+            Assert.Contains("root CA", statusJson.RootElement.GetProperty("certificateError").GetString());
 
-            // Verify HTTPS traffic through Caddy on port 443 with strict TLS validation against Caddy's local CA.
-            await WaitUntilAsync(() => ProbeHttpsAsync(httpsPort, hostname, rootCa, "hello-unhost"),
-                TimeSpan.FromSeconds(45), "Caddy did not serve verified HTTPS traffic for hello.localhost.");
+            if (agentImage is not null)
+            {
+                // Write after the SSE handshake so a snapshot cannot satisfy this check.
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                using var logs = await client.GetAsync($"{api}/docker/service/hello/logs?swarmId={swarmId}&tail=0",
+                    HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+                logs.EnsureSuccessStatusCode();
+                using var reader = new StreamReader(await logs.Content.ReadAsStreamAsync(timeout.Token));
+                Assert.Equal("event: ready", await reader.ReadLineAsync(timeout.Token));
+                var task = (await Dind(dindName, "ps", "--filter", "label=com.docker.swarm.service.name=hello",
+                    "--format", "{{.ID}}")).Trim();
+                await Dind(dindName, "exec", task, "sh", "-c", "echo remote-stream-ready > /proc/1/fd/1");
+                string? line;
+                do { line = await reader.ReadLineAsync(timeout.Token); }
+                while (line is not null && !line.Contains("remote-stream-ready"));
+                Assert.NotNull(line);
+            }
 
             // Stop the UnHost control plane and verify Caddy keeps serving established routes and certificates.
             await Docker("stop", appName);
@@ -163,8 +207,22 @@ public sealed class IngressSmokeTests(ITestOutputHelper output)
             await WaitUntilAsync(() => ProbeHttpsAsync(httpsPort, hostname, rootCa, "hello-unhost"),
                 TimeSpan.FromSeconds(45), "Caddy did not resume verified HTTPS serving after restart while UnHost was stopped.");
         }
+        catch when (agentImage is not null)
+        {
+            foreach (var name in new[] { agentName, appName })
+            {
+                try { output.WriteLine(await Docker("logs", "--tail", "35", name)); }
+                catch (Exception error) { output.WriteLine(error.Message); }
+            }
+            throw;
+        }
         finally
         {
+            if (agentImage is not null)
+            {
+                try { await Docker("rm", "--force", agentName); }
+                catch (Exception error) { output.WriteLine(error.Message); }
+            }
             foreach (var args in new[]
             {
                 new[] { "rm", "--force", appName },

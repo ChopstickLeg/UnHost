@@ -366,3 +366,7 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+
+# UnHost agent PKI and local identity directories
+agent-pki/
+agent-data/

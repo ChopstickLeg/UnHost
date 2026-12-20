@@ -98,6 +98,7 @@ jobs:
       packages: write
     env:
       UNHOST_SMOKE_IMAGE: unhost-ci:${{ github.sha }}
+      UNHOST_SMOKE_AGENT_IMAGE_TAG: unhost-agent-ci:${{ github.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -117,14 +118,33 @@ jobs:
           load: true
           tags: ${{ env.UNHOST_SMOKE_IMAGE }}
           labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - name: Smoke-test the published container
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api
+      - name: Publish Linux Native AOT agent container locally
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.agent
+          platforms: linux/amd64
+          load: true
+          tags: ${{ env.UNHOST_SMOKE_AGENT_IMAGE_TAG }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=agent
+          cache-to: type=gha,mode=max,scope=agent
+      - name: Smoke-test the published container (local Swarm)
         run: >-
           dotnet test UnHost.slnx --configuration Release
           -p:ShouldRunNpmInstall=false -p:ShouldRunBuildScript=false
           --filter "Category=Smoke"
           --logger "trx;LogFileName=smoke.trx" --results-directory TestResults
+      - name: Smoke-test the published container (remote gRPC agent)
+        env:
+          UNHOST_SMOKE_AGENT_IMAGE: ${{ env.UNHOST_SMOKE_AGENT_IMAGE_TAG }}
+        run: >-
+          dotnet test UnHost.slnx --configuration Release
+          -p:ShouldRunNpmInstall=false -p:ShouldRunBuildScript=false
+          --filter "Category=Smoke"
+          --logger "trx;LogFileName=smoke-remote.trx" --results-directory TestResults
       - name: Install browser test dependencies
         run: npm ci --prefix unhost-ui
       - name: Install Chromium

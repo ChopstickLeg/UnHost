@@ -9,6 +9,9 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.Identity.Stores" Version="11.0.1" />
     <PackageReference Include="Microsoft.Extensions.Validation" Version="11.0.1" />
+
+    <ProjectReference Include="../Unhost.Docker/Unhost.Docker.csproj" />
+    <ProjectReference Include="../Unhost.Caddy/Unhost.Caddy.csproj" />
   </ItemGroup>
 
 </Project>

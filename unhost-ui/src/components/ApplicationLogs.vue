@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { type SwarmTarget } from '@/lib/target'
 import { onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { ArrowDown, RefreshCw, Terminal } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
@@ -7,7 +8,7 @@ import { Label } from '@/components/ui/label'
 import { ApplicationRequestError, followApplicationLogs, maximumLogTail } from '@/lib/applications'
 import type { LogEvent } from '@/lib/applications'
 
-const props = defineProps<{ swarmId: string; id: string }>()
+const props = defineProps<{ swarmId: SwarmTarget; id: string }>()
 const tail = ref<string | number>(100)
 const entries = shallowRef<Extract<LogEvent, { kind: 'log' }>[]>([])
 const status = ref<'connecting' | 'live' | 'ended' | 'unsupported' | 'error'>('connecting')

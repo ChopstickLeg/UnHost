@@ -125,6 +125,17 @@ Mount a persistent volume at `/data`. UnHost applies the SQLite schema at startu
 
 Before setup, generate a random bootstrap secret and save it outside the checkout. Mount it as a read-only file that the container user can read. Set `UnHost__BootstrapSecretFile` to the path inside the container. Send the secret as `bootstrapSecret` alongside `email` and `password` in a JSON request to `POST /api/auth/setup` over HTTPS. After setup succeeds, remove the secret mount and its configuration.
 
+## Deploy to a remote swarm
+
+1. Publish the API's agent gRPC port on an address reachable by the remote manager. The API image listens on TCP 8443 by default. The development Compose file publishes only the dashboard port. Add a mapping for 8443 on your private network and allow connections from the manager.
+2. Open **Remote swarms → Add remote swarm**. Enter the reachable HTTPS address (for example `https://10.0.0.10:8443` or `https://unhost.internal:8443`) and follow the generated instructions on the remote Linux host. UnHost automatically adds that host or IP to the control plane's gRPC TLS certificate without a restart. For headless or pre-configured deployments, you can also seed extra certificate SANs with `UnHost__AgentGrpcHostnames` (comma-separated DNS names or IPs, for example `UnHost__AgentGrpcHostnames=10.0.0.10,unhost.internal`). The agent needs Docker socket access. Keep the single-use token private.
+3. Select the connected manager. Choose **Initialize Swarm** for a standalone engine or **Set up ingress** if an existing swarm needs it.
+4. Open **Applications** on that manager to deploy a web app or worker. Open **Public routes** to publish a managed web app. Point DNS at the remote ingress manager. The workspace URL includes both the agent and swarm IDs. Open an application to stream its logs. Set **Tail** to 0 and select **Reconnect** to see only new output.
+
+Build the API and agent from the same revision. When upgrading the agent, recreate it with its existing `/data` volume, Docker socket and Caddy admin volume. The agent's `/data` volume stores only its mTLS identity; application ownership records, deployment history, and the control-plane CA live in the control plane's `/data` volume and should be backed up there. Run one managing agent per swarm.
+
+To test remote ingress, run `docker build -f Dockerfile.agent -t unhost-agent:local .` and set `$env:UNHOST_SMOKE_AGENT_IMAGE = 'unhost-agent:local'` alongside `UNHOST_SMOKE_IMAGE` before running the smoke tests. Leave the agent variable unset to test local ingress.
+
 ## Publish a web application
 
 Initialize or import the Swarm to create its Caddy service and ingress network. Caddy publishes TCP 80 and TCP/UDP 443 in host mode on the pinned Swarm manager, so point the application's DNS A or AAAA records at that manager's public address (or a load balancer forwarding those ports to that manager) and allow inbound TCP 80 and TCP/UDP 443. Other Swarm nodes do not automatically accept ingress traffic. If those ports are already reserved by another reverse proxy or Swarm service, free them before retrying setup. On an upgraded Compose installation, recreate the UnHost container with the new admin volume and select **Set up ingress** on the **Local cluster** page (or call `POST /api/docker/import`) to provision or repair the Caddy service.
@@ -137,19 +148,32 @@ With an authenticated operator session, use the following API calls with the sel
 
 Caddy stores certificates and routes on its pinned manager. Back up the `unhost-caddy-data-<swarm-id>` and `unhost-caddy-config-<swarm-id>` volumes to preserve that state if the manager is lost.
 
+### HTTPS probes and private certificates
+
+The remote agent checks HTTPS on the ingress manager using the route hostname. For a local swarm, the API runs the same check. [Caddy issues local certificates](https://caddyserver.com/docs/automatic-https#local-https) for names such as `east.localhost`. Its private root CA is usually absent from the probe container's trust store, so a working route can show a certificate error. The agent's enrollment CA authenticates the control plane separately.
+
+For a private deployment, verify the CA fingerprint independently and add its **public root certificate** to a PEM bundle containing the standard roots you want to keep. Never copy the CA private key. On Linux, add these options before the image name in the agent's Docker command, preserving its existing volumes when recreating it.
+
+```sh
+--mount type=bind,src=/etc/unhost/ca-bundle.pem,dst=/run/unhost-ca.pem,readonly \
+-e SSL_CERT_FILE=/run/unhost-ca.pem
+```
+
+The file must be readable by the container user. This changes [system trust for the process](https://learn.microsoft.com/en-us/dotnet/standard/security/cross-platform-cryptography#x509store) across all routes it probes. Browsers and other clients still need their own trust configuration. For public routes, use a publicly trusted certificate.
+
 ## Add a database migration
 
-From the repository root, restore the pinned EF Core CLI and scaffold a migration after changing the Infrastructure model:
+From the repository root, restore the pinned EF Core CLI and scaffold a migration after changing the Unhost.Database model:
 
 ```powershell
 dotnet tool restore
-dotnet tool run dotnet-ef migrations add AddClusters --project Unhost.Infrastructure --startup-project Unhost.Infrastructure --output-dir Database/Migrations
+dotnet tool run dotnet-ef migrations add AddClusters --project Unhost.Database --startup-project Unhost.Database --output-dir Migrations
 ```
 
 Export the SQL for that single step. Replace `InitialCreate` with the previous migration name and `<migration-id>` with the full generated filename stem, including its timestamp.
 
 ```powershell
-dotnet tool run dotnet-ef migrations script InitialCreate AddClusters --no-transactions --project Unhost.Infrastructure --startup-project Unhost.Infrastructure --output "Unhost.Infrastructure/Database/Migrations/Sql/<migration-id>.sql"
+dotnet tool run dotnet-ef migrations script InitialCreate AddClusters --no-transactions --project Unhost.Database --startup-project Unhost.Database --output "Unhost.Database/Migrations/Sql/<migration-id>.sql"
 ```
 
 Review and check in the migration, model snapshot, and SQL together. The native app embeds the SQL, applies it inside a transaction, and uses EF's migration history to resume at the next pending migration. Use `0` as the starting migration when exporting the initial script.

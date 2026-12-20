@@ -1,16 +1,19 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { RouterLink } from 'vue-router'
+import { workspaceLink } from '@/lib/target'
 import { Check, Copy } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { copyText } from '@/lib/clipboard'
+import { setupIngress } from '@/lib/agents'
 import { getCluster, getJoinCommands, importCluster, initializeCluster } from '@/lib/cluster'
 import type { JoinCommands, LocalCluster } from '@/lib/cluster'
 
 type JoinRole = keyof JoinCommands
 
-const props = defineProps<{ hiddenPanel?: boolean }>()
+const props = defineProps<{ hiddenPanel?: boolean, remoteId?: string, remoteName?: string }>()
 const emit = defineEmits<{ cluster: [LocalCluster | null] }>()
 
 const cluster = ref<LocalCluster | null>(null)
@@ -67,7 +70,7 @@ async function run(action: () => Promise<void>) {
 async function loadCluster() {
   clearCopiedState()
   joins.value = null
-  cluster.value = await getCluster()
+  cluster.value = await getCluster(props.remoteId)
   emit('cluster', cluster.value)
 }
 
@@ -77,14 +80,15 @@ function refresh() {
 
 function initialize() {
   return run(async () => {
-    await initializeCluster(advertiseAddress.value.trim())
+    await initializeCluster(advertiseAddress.value.trim(), props.remoteId)
     await loadCluster()
   })
 }
 
 function importSwarm() {
   return run(async () => {
-    await importCluster()
+    if (props.remoteId) await setupIngress(props.remoteId, cluster.value?.swarmId)
+    else await importCluster()
     await loadCluster()
   })
 }
@@ -96,7 +100,7 @@ function toggleJoinCommands() {
     return
   }
   return run(async () => {
-    const commands = await getJoinCommands()
+    const commands = await getJoinCommands(props.remoteId, cluster.value?.swarmId)
     if (!props.hiddenPanel) joins.value = commands
   })
 }
@@ -114,7 +118,7 @@ onBeforeUnmount(clearCopiedState)
 <template>
   <section aria-labelledby="cluster-heading" :aria-busy="pending" class="space-y-6">
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <h2 id="cluster-heading" class="text-3xl font-semibold tracking-tight">Local cluster</h2>
+      <component :is="remoteId ? 'h3' : 'h2'" id="cluster-heading" class="text-3xl font-semibold tracking-tight">{{ remoteName || 'Local cluster' }}</component>
       <Button variant="outline" :disabled="pending" @click="refresh">Refresh</Button>
     </div>
 
@@ -132,11 +136,10 @@ onBeforeUnmount(clearCopiedState)
           </p>
         </div>
         <p v-if="cluster.state === 'disconnected'" class="text-sm text-muted-foreground">
-          UnHost cannot reach the local Docker Engine. Check that Docker is running and that the
-          UnHost container can access its socket.
+          {{ remoteId ? 'The agent cannot reach Docker. Check the remote Docker socket and its permissions.' : 'UnHost cannot reach the local Docker Engine. Check that Docker is running and that the UnHost container can access its socket.' }}
         </p>
         <p v-else-if="cluster.state === 'incompatible'" class="text-sm text-muted-foreground">
-          The local Docker Engine API version is outside the range UnHost supports.
+          {{ remoteId ? 'The remote Docker Engine API version is outside the range UnHost supports.' : 'The local Docker Engine API version is outside the range UnHost supports.' }}
         </p>
         <p v-else-if="cluster.state === 'unavailable'" class="text-sm text-muted-foreground">
           Docker is reachable. Check the node’s Swarm status and refresh when it is ready.
@@ -162,12 +165,21 @@ onBeforeUnmount(clearCopiedState)
           </div>
           <Button v-if="!cluster.imported" :disabled="pending" @click="importSwarm">Import Swarm</Button>
           <div v-else class="flex flex-wrap items-center gap-3">
-            <p class="flex items-center gap-2 text-sm"><span class="size-2 rounded-full bg-emerald-400" />Imported into UnHost</p>
+            <p class="flex items-center gap-2 text-sm"><span class="size-2 rounded-full bg-emerald-400" />{{ remoteId ? 'Remote manager' : 'Imported into UnHost' }}</p>
             <Button v-if="cluster.ingressReady === false" variant="outline" size="sm" :disabled="pending" @click="importSwarm">
               Set up ingress
             </Button>
           </div>
         </template>
+      </div>
+
+      <div v-if="remoteId && cluster.state === 'manager' && cluster.swarmId" class="flex flex-wrap gap-3">
+        <Button as-child>
+          <RouterLink :to="workspaceLink({ agent: remoteId, swarm: cluster.swarmId }, 'dashboard')">Applications</RouterLink>
+        </Button>
+        <Button as-child variant="outline">
+          <RouterLink :to="workspaceLink({ agent: remoteId, swarm: cluster.swarmId }, 'routes')">Public routes</RouterLink>
+        </Button>
       </div>
 
       <section v-if="cluster.state === 'manager'" aria-labelledby="nodes-heading" class="space-y-3">

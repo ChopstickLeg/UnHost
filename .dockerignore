@@ -9,6 +9,8 @@
 **/node_modules
 **/dist
 **/DataProtection-Keys
+**/agent-pki
+**/agent-data
 **/auth.db*
 **/.env*
 Unhost.API/wwwroot

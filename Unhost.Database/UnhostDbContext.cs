@@ -1,0 +1,75 @@
+using Microsoft.EntityFrameworkCore;
+using Unhost.Application.Models.Database;
+
+namespace Unhost.Database;
+
+public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) : DbContext(options)
+{
+    public const string DefaultConnectionString = "Data Source=unhost.db;Foreign Keys=True";
+
+    public DbSet<OperatorUser> Operators => Set<OperatorUser>();
+    public DbSet<InstallationSetup> InstallationSetups => Set<InstallationSetup>();
+    public DbSet<LocalSwarm> LocalSwarms => Set<LocalSwarm>();
+    public DbSet<SwarmApplication> SwarmApplications => Set<SwarmApplication>();
+    public DbSet<SwarmRestart> SwarmRestarts => Set<SwarmRestart>();
+    public DbSet<AgentJoinToken> AgentJoinTokens => Set<AgentJoinToken>();
+    public DbSet<RemoteAgent> RemoteAgents => Set<RemoteAgent>();
+
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        modelBuilder.Entity<LocalSwarm>(swarm =>
+        {
+            swarm.ToTable("LocalSwarms");
+            swarm.Property(x => x.Id).ValueGeneratedNever();
+            swarm.Property(x => x.IsRemote).HasDefaultValue(false);
+        });
+
+        modelBuilder.Entity<SwarmApplication>(application =>
+        {
+            application.ToTable("SwarmApplications");
+            application.HasKey(x => new { x.SwarmId, x.Name });
+            application.HasOne<LocalSwarm>().WithMany().HasForeignKey(x => x.SwarmId).OnDelete(DeleteBehavior.NoAction);
+        });
+
+        modelBuilder.Entity<SwarmRestart>(restart =>
+        {
+            restart.ToTable("SwarmRestarts");
+            restart.HasKey(x => new { x.SwarmId, x.ServiceId, x.RequestKey });
+            restart.Property(x => x.ForceUpdate).HasConversion<string>();
+        });
+
+        modelBuilder.Entity<OperatorUser>(user =>
+        {
+            user.ToTable("AspNetUsers");
+            // Public properties avoid invalid generated field accessor names for IdentityUser<string>.
+            user.UsePropertyAccessMode(PropertyAccessMode.Property);
+            user.HasIndex(x => x.NormalizedUserName).IsUnique().HasDatabaseName("UserNameIndex");
+            user.HasIndex(x => x.NormalizedEmail).IsUnique().HasDatabaseName("EmailIndex");
+            user.Property(x => x.ConcurrencyStamp).IsConcurrencyToken();
+        });
+
+        modelBuilder.Entity<InstallationSetup>(setup =>
+        {
+            setup.ToTable("InstallationSetup", table => table.HasCheckConstraint("CK_InstallationSetup_SingleRow", "Id = 1"));
+            setup.Property(x => x.Id).ValueGeneratedNever();
+        });
+
+        modelBuilder.Entity<AgentJoinToken>(token =>
+        {
+            token.ToTable("AgentJoinTokens");
+            token.HasKey(x => x.TokenHash);
+            token.Property(x => x.TokenHash).ValueGeneratedNever();
+            token.HasIndex(x => x.ClusterId);
+        });
+
+        modelBuilder.Entity<RemoteAgent>(agent =>
+        {
+            agent.ToTable("RemoteAgents");
+            agent.HasKey(x => x.ClusterId);
+            agent.Property(x => x.ClusterId).ValueGeneratedNever();
+            agent.HasIndex(x => x.SwarmId)
+                .IsUnique()
+                .HasFilter("\"SwarmId\" IS NOT NULL AND \"RevokedAt\" IS NULL");
+        });
+    }
+}

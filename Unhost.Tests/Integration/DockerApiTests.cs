@@ -5,9 +5,9 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
-using Unhost.Application.Models.Docker;
+using Unhost.Docker.Models;
 using Unhost.Application.Models.DTO.Response;
-using Unhost.Infrastructure.Docker;
+using Unhost.Docker;
 using Microsoft.Data.Sqlite;
 
 namespace Unhost.Tests.Integration;
@@ -24,7 +24,7 @@ public sealed class DockerApiTests
     private const string CreateUrl = "/api/docker/service" + Scope;
     private const string ServiceUrl = "/api/docker/service/service-test";
     private const string ImageRepository = "registry.example.com:5000/team/web";
-    private const string ImageDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    internal const string ImageDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     [Fact]
     public async Task Ingress_PublishesOwnedWebServiceAndRemovesItsRouteWithTheService()
@@ -880,7 +880,7 @@ public sealed class DockerApiTests
     private static async Task<LocalClusterResponse> ReadClusterAsync(HttpClient client) =>
         Assert.IsType<LocalClusterResponse>(await client.GetFromJsonAsync<LocalClusterResponse>(ClusterUrl));
 
-    private static async Task SignInAsync(HttpClient client)
+    internal static async Task SignInAsync(HttpClient client)
     {
         const string email = "operator@example.com";
         const string password = "Test-Password123!";
@@ -897,7 +897,7 @@ public sealed class DockerApiTests
         Assert.Equal(HttpStatusCode.OK, login.StatusCode);
     }
 
-    private sealed class Engine(WebApplication app, string socketPath, string nodeState, bool manager) : IAsyncDisposable
+    internal sealed class Engine(WebApplication app, string socketPath, string nodeState, bool manager) : IAsyncDisposable
     {
         private volatile string _nodeState = nodeState;
         private volatile bool _manager = manager;
@@ -946,6 +946,7 @@ public sealed class DockerApiTests
         public bool FailAfterCreate { get; set; }
         public bool FailAfterUpdate { get; set; }
         public bool FailAfterRemove { get; set; }
+        public Func<HttpContext, Task>? LiveLogs { get; set; }
         public int? LogFailureStatus { get; set; }
 
         private object Service(string id, object spec, bool includeStatus) => new
@@ -963,7 +964,7 @@ public sealed class DockerApiTests
             Service("external-test", new { Name = "external", Labels = new Dictionary<string, string> { ["unhost.application"] = "external" } }, includeStatus);
 
         public static async Task<Engine> StartAsync(
-            string nodeState, string minimumApi = "1.40", bool manager = false, string apiVersion = "1.57")
+            string nodeState, string minimumApi = "1.40", bool manager = false, string apiVersion = "1.57", string swarmId = "swarm-test")
         {
             var socketPath = Path.Combine(Path.GetTempPath(), $"unhost-{Guid.NewGuid():N}.sock");
             var builder = WebApplication.CreateSlimBuilder();
@@ -1023,7 +1024,7 @@ public sealed class DockerApiTests
             });
             api.MapGet("/swarm", () => new
             {
-                ID = "swarm-test",
+                ID = swarmId,
                 JoinTokens = new { Worker = "SWMTKN-1-test-worker", Manager = "SWMTKN-1-test-manager" },
             });
             api.MapGet("/nodes", () =>
@@ -1172,7 +1173,9 @@ public sealed class DockerApiTests
                 payload.CopyTo(frame, 8);
                 return Results.Bytes(frame, "application/vnd.docker.raw-stream");
             });
-            api.MapGet("/services/service-test/logs", IResult () => engine.LogFailureStatus switch
+            api.MapGet("/services/service-test/logs", IResult (HttpContext context) => engine.LiveLogs is { } live
+                ? Results.Stream(_ => live(context), "application/vnd.docker.raw-stream")
+                : engine.LogFailureStatus switch
             {
                 500 => Results.Json(new { message = "configured logging driver does not support reading" }, statusCode: 500),
                 501 => Results.StatusCode(501),

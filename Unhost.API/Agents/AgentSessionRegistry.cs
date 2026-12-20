@@ -1,0 +1,329 @@
+using System.Collections.Concurrent;
+using System.Threading.Channels;
+using Grpc.Core;
+using Unhost.Caddy;
+using Unhost.Docker;
+using Unhost.Agent.V1;
+
+namespace Unhost.API.Agents;
+
+public sealed class AgentSessionRegistry
+{
+    private readonly ConcurrentDictionary<string, AgentSession> _sessions = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _clusterLocks = new(StringComparer.Ordinal);
+
+    public SemaphoreSlim GetClusterLock(string clusterId) =>
+        _clusterLocks.GetOrAdd(clusterId, static _ => new SemaphoreSlim(1, 1));
+
+    public AgentSession Register(string clusterId, IServerStreamWriter<ControlMessage> streamWriter)
+    {
+        var session = new AgentSession(clusterId, streamWriter);
+        while (true)
+        {
+            if (_sessions.TryAdd(clusterId, session))
+            {
+                return session;
+            }
+
+            if (_sessions.TryGetValue(clusterId, out var existing) &&
+                _sessions.TryUpdate(clusterId, session, existing))
+            {
+                existing.ForceDisconnect("Superseded by a newer agent connection.");
+                return session;
+            }
+        }
+    }
+
+    public bool TryGet(string clusterId, out AgentSession? session) =>
+        _sessions.TryGetValue(clusterId, out session);
+
+    public void Unregister(string clusterId, AgentSession session)
+    {
+        if (_sessions.TryRemove(new KeyValuePair<string, AgentSession>(clusterId, session)))
+        {
+            session.FailPending("Agent disconnected.");
+        }
+    }
+
+    public void Disconnect(string clusterId, string reason)
+    {
+        if (_sessions.TryRemove(clusterId, out var session))
+        {
+            session.ForceDisconnect(reason);
+        }
+    }
+
+    public IReadOnlyCollection<AgentSession> ListConnected() => _sessions.Values.ToArray();
+}
+
+public sealed class AgentSession : IDisposable
+{
+    private readonly IServerStreamWriter<ControlMessage> _streamWriter;
+    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<AgentMessage>> _pending = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, LogSubscription> _logs = new();
+    private readonly CancellationTokenSource _disconnectCts = new();
+    private long _lastSeenUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    private int _disposed;
+
+    public AgentSession(string clusterId, IServerStreamWriter<ControlMessage> streamWriter)
+    {
+        ClusterId = clusterId;
+        _streamWriter = streamWriter;
+        Docker = new DockerService(new AgentHttpMessageHandler(this, "docker"));
+        Caddy = new CaddyService(new Uri("http://localhost"), new AgentHttpMessageHandler(this, "caddy"));
+    }
+
+    public string ClusterId { get; }
+    public DockerService Docker { get; }
+    public CaddyService Caddy { get; }
+    public CancellationToken DisconnectedToken => _disconnectCts.Token;
+    public DateTimeOffset ConnectedAt { get; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset LastSeenAt => DateTimeOffset.FromUnixTimeMilliseconds(Volatile.Read(ref _lastSeenUnixMs));
+    public string Hostname { get; private set; } = string.Empty;
+    public string AgentVersion { get; private set; } = string.Empty;
+    public string ImageDigest { get; private set; } = string.Empty;
+
+    public void ApplyHello(HelloNotice hello)
+    {
+        Hostname = hello.Hostname;
+        AgentVersion = hello.AgentVersion;
+        ImageDigest = hello.ImageDigest;
+        Touch();
+    }
+
+    public void Touch() => Volatile.Write(ref _lastSeenUnixMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+
+    public Task SendHelloAckAsync(CancellationToken cancellationToken) =>
+        WriteAsync(new ControlMessage { HelloAck = new HelloAck { ClusterId = ClusterId } }, TimeSpan.FromSeconds(10), cancellationToken);
+
+    public async Task<AgentMessage> SendCommandAsync(
+        ControlMessage command,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            throw new IOException("Agent session closed.");
+        }
+
+        var requestId = string.IsNullOrWhiteSpace(command.RequestId)
+            ? Guid.NewGuid().ToString("N")
+            : command.RequestId;
+        command.RequestId = requestId;
+
+        var tcs = new TaskCompletionSource<AgentMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_pending.TryAdd(requestId, tcs))
+        {
+            throw new InvalidOperationException($"Duplicate pending agent request ID '{requestId}'.");
+        }
+
+        CancellationTokenSource timeoutCts;
+        try
+        {
+            timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disconnectCts.Token);
+        }
+        catch (ObjectDisposedException)
+        {
+            _pending.TryRemove(requestId, out _);
+            throw new IOException("Agent session closed.");
+        }
+
+        using (timeoutCts)
+        {
+            timeoutCts.CancelAfter(timeout);
+
+            try
+            {
+                await WriteAsync(command, timeout, timeoutCts.Token);
+                return await tcs.Task.WaitAsync(timeoutCts.Token);
+            }
+            catch (OperationCanceledException) when (_disconnectCts.IsCancellationRequested)
+            {
+                throw new IOException("Agent session closed.");
+            }
+            catch (ObjectDisposedException)
+            {
+                throw new IOException("Agent session closed.");
+            }
+            finally
+            {
+                _pending.TryRemove(requestId, out _);
+            }
+        }
+    }
+
+    private async Task WriteAsync(ControlMessage command, TimeSpan timeout, CancellationToken cancellation)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            throw new IOException("Agent session closed.");
+        }
+
+        try
+        {
+            await _writeLock.WaitAsync(cancellation);
+        }
+        catch (ObjectDisposedException)
+        {
+            throw new IOException("Agent session closed.");
+        }
+
+        try
+        {
+            if (Volatile.Read(ref _disposed) != 0 || _disconnectCts.IsCancellationRequested)
+            {
+                throw new IOException("Agent session closed.");
+            }
+
+            // Once _streamWriter.WriteAsync starts, do not abandon it on an individual HTTP caller's
+            // cancellation token; only session disconnect or the write timeout may interrupt it so
+            // gRPC's single-pending-write invariant is never violated.
+            var writeTask = _streamWriter.WriteAsync(command);
+            try
+            {
+                await writeTask.WaitAsync(timeout, _disconnectCts.Token);
+            }
+            catch (TimeoutException)
+            {
+                ForceDisconnect("Agent stream write timed out.");
+                throw new TimeoutException("Agent stream write timed out.");
+            }
+            catch (OperationCanceledException) when (_disconnectCts.IsCancellationRequested)
+            {
+                throw new IOException("Agent session closed.");
+            }
+            catch (ObjectDisposedException)
+            {
+                throw new IOException("Agent session closed.");
+            }
+        }
+        finally
+        {
+            try { _writeLock.Release(); }
+            catch (ObjectDisposedException) { }
+        }
+    }
+
+    public LogSubscription SubscribeLogs()
+    {
+        var subscription = new LogSubscription(this);
+        _logs[subscription.Id] = subscription;
+        return subscription;
+    }
+
+    public sealed class LogSubscription(AgentSession session) : IAsyncDisposable
+    {
+        private readonly Channel<DockerLogEntry> _entries =
+            Channel.CreateBounded<DockerLogEntry>(ServiceLogStreams.MaximumTail + 64);
+        private string? _failure;
+
+        public string Id { get; } = Guid.NewGuid().ToString("N");
+        public ChannelReader<DockerLogEntry> Reader => _entries.Reader;
+        public string? Failure => Volatile.Read(ref _failure);
+
+        internal void Receive(AgentMessage message)
+        {
+            if (message.LogEntry is { } entry)
+            {
+                if (!_entries.Writer.TryWrite(new(entry.Stream, entry.Message)))
+                {
+                    Complete("Log output exceeded the viewer buffer. Reconnect to resume.");
+                    _ = DisposeAsync();
+                }
+            }
+            else
+            {
+                Complete(message.Error?.Message);
+            }
+        }
+
+        internal void Complete(string? reason)
+        {
+            if (reason is not null)
+            {
+                Interlocked.CompareExchange(ref _failure, reason, null);
+            }
+            _entries.Writer.TryComplete();
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (!session._logs.TryRemove(Id, out _)) return;
+            _entries.Writer.TryComplete();
+            if (Volatile.Read(ref session._disposed) != 0) return;
+            try
+            {
+                await session.WriteAsync(
+                    new ControlMessage { StopLogs = Id },
+                    TimeSpan.FromSeconds(5),
+                    session.DisconnectedToken);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or IOException or RpcException or InvalidOperationException or ObjectDisposedException)
+            {
+                // The connection also owns and cancels every subscription on disconnect.
+            }
+        }
+    }
+
+    public bool TryCompleteResponse(AgentMessage response)
+    {
+        Touch();
+        if (string.IsNullOrWhiteSpace(response.RequestId))
+        {
+            return false;
+        }
+
+        if (_pending.TryRemove(response.RequestId, out var tcs))
+        {
+            return tcs.TrySetResult(response);
+        }
+
+        if (_logs.TryGetValue(response.RequestId, out var subscription))
+        {
+            subscription.Receive(response);
+            return true;
+        }
+
+        return false;
+    }
+
+    public void FailPending(string reason)
+    {
+        foreach (var pair in _logs)
+        {
+            if (_logs.TryRemove(pair.Key, out var subscription))
+                subscription.Complete(reason);
+        }
+        foreach (var pair in _pending)
+        {
+            if (_pending.TryRemove(pair.Key, out var tcs))
+            {
+                tcs.TrySetException(new IOException(reason));
+            }
+        }
+    }
+
+    public void ForceDisconnect(string reason)
+    {
+        FailPending(reason);
+        try { _disconnectCts.Cancel(); }
+        catch (ObjectDisposedException) { }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        FailPending("Agent session closed.");
+        try { _disconnectCts.Cancel(); }
+        catch (ObjectDisposedException) { }
+        Docker.Dispose();
+        Caddy.Dispose();
+        _disconnectCts.Dispose();
+        _writeLock.Dispose();
+    }
+}

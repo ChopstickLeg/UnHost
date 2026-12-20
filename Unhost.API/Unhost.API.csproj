@@ -7,12 +7,13 @@
     <InvariantGlobalization>true</InvariantGlobalization>
     <!-- Debug runs under the managed debugger. Release publishes with EF's compiled model. -->
     <PublishAot Condition="'$(Configuration)' != 'Debug'">true</PublishAot>
-    <!-- Infrastructure owns EF generation. The API references a JavaScript project that Roslyn cannot load. -->
+    <!-- Unhost.Database owns EF generation. The API references a JavaScript project that Roslyn cannot load. -->
     <EFScaffoldModelStage>none</EFScaffoldModelStage>
     <EFPrecompileQueriesStage>none</EFPrecompileQueriesStage>
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="Grpc.AspNetCore" Version="2.85.0" />
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="11.0.1" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="11.0.1" PrivateAssets="all" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="11.0.1" />
@@ -20,8 +21,15 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Protobuf Include="..\Protos\agent.proto" GrpcServices="Server" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\unhost-ui\unhost-ui.esproj" ReferenceOutputAssembly="false" />
-    <ProjectReference Include="..\Unhost.Infrastructure\Unhost.Infrastructure.csproj" />
+    <ProjectReference Include="..\Unhost.Application\Unhost.Application.csproj" />
+    <ProjectReference Include="..\Unhost.Caddy\Unhost.Caddy.csproj" />
+    <ProjectReference Include="..\Unhost.Database\Unhost.Database.csproj" />
+    <ProjectReference Include="..\Unhost.Docker\Unhost.Docker.csproj" />
   </ItemGroup>
   
 </Project>

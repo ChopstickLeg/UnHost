@@ -1,4 +1,5 @@
 import { request } from './auth'
+import { swarmRequest, type SwarmTarget } from '@/lib/target'
 
 export interface RouteStatus {
   configured: boolean
@@ -11,8 +12,9 @@ export interface RouteStatus {
   httpStatus: number | null
 }
 
-async function send(swarmId: string, path: string, init: RequestInit) {
-  const response = await request('caddy' + path + '?' + new URLSearchParams({ swarmId }), init, 60_000)
+async function send(target: SwarmTarget, path: string, init: RequestInit) {
+  const { prefix, swarmId } = swarmRequest(target)
+  const response = await request(prefix + 'caddy' + path + '?' + new URLSearchParams({ swarmId }), init, 60_000)
   if (!response.ok) {
     const problem = await response.json().catch(() => null)
     throw new Error(response.status === 401 ? 'Your session expired. Sign in again.'
@@ -21,7 +23,7 @@ async function send(swarmId: string, path: string, init: RequestInit) {
   return response
 }
 
-export async function getRoute(swarmId: string, name: string, signal: AbortSignal): Promise<RouteStatus> {
+export async function getRoute(swarmId: SwarmTarget, name: string, signal: AbortSignal): Promise<RouteStatus> {
   const response = await send(swarmId, '/' + encodeURIComponent(name), { signal })
   const data = await response.json()
   if (typeof data?.configured !== 'boolean' || !Array.isArray(data.dnsAddresses) ||
@@ -31,17 +33,18 @@ export async function getRoute(swarmId: string, name: string, signal: AbortSigna
   return data
 }
 
-export function saveRoute(swarmId: string, name: string, hostname: string, port: number, serviceId?: string) {
+export function saveRoute(swarmId: SwarmTarget, name: string, hostname: string, port: number, serviceId?: string) {
   return send(swarmId, '', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name, hostname, port, ...(serviceId ? { serviceId } : {}) }),
   })
 }
 
-export function removeRoute(swarmId: string, name: string, serviceId?: string) {
+export function removeRoute(target: SwarmTarget, name: string, serviceId?: string) {
+  const { prefix, swarmId } = swarmRequest(target)
   const params = new URLSearchParams({ swarmId })
   if (serviceId) params.set('serviceId', serviceId)
-  return request('caddy/' + encodeURIComponent(name) + '?' + params, { method: 'DELETE' }, 60_000).then(async (response) => {
+  return request(prefix + 'caddy/' + encodeURIComponent(name) + '?' + params, { method: 'DELETE' }, 60_000).then(async (response) => {
     if (!response.ok) {
       const problem = await response.json().catch(() => null)
       throw new Error(response.status === 401 ? 'Your session expired. Sign in again.'

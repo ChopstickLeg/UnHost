@@ -1,0 +1,274 @@
+using System.Net;
+using System.Net.ServerSentEvents;
+using System.Runtime.CompilerServices;
+using System.Text.Json;
+using Microsoft.AspNetCore.Mvc;
+using Unhost.Agent.V1;
+using Unhost.API.Agents;
+using Unhost.Application;
+using Unhost.Application.Models.DTO.Request;
+using Unhost.Caddy;
+using Unhost.Docker;
+using DeployRequest = Unhost.Application.Models.DTO.Request.CreateServiceRequest;
+
+namespace Unhost.API.Endpoints;
+
+internal static partial class Agents
+{
+    public sealed record Target(
+        string ClusterId,
+        string SwarmId,
+        [property: FromServices] AgentSessionRegistry Sessions,
+        [property: FromServices] IAgentEnrollmentStore EnrollmentStore,
+        [property: FromServices] ILocalSwarmStore SwarmStore,
+        [property: FromServices] ISwarmApplicationStore ApplicationStore,
+        [property: FromServices] ApplicationMutationGate Gate,
+        [property: FromServices] ILogger<SwarmApplications> Logger,
+        CancellationToken Cancellation);
+
+    private static void MapApplications(RouteGroupBuilder group)
+    {
+        group.MapGet("/docker/services", ([AsParameters] Target target) =>
+            RunApps(target, async (apps, swarm, ct) =>
+            {
+                // Recover interrupted deployments and removals when the workspace is refreshed.
+                await apps.ReconcileAsync(target.Logger, ct, expectedSwarmId: swarm);
+                return TypedResults.Ok(await apps.ListAsync(swarm, ct));
+            }));
+
+        group.MapGet("/docker/service/{id}", ([AsParameters] Target target, string id) =>
+            RunApps(target, async (apps, swarm, ct) =>
+                TypedResults.Ok(await apps.InspectAsync(swarm, id, ct))));
+
+        group.MapPost("/docker/service", ([AsParameters] Target target, DeployRequest request,
+            [FromHeader(Name = "X-Registry-Auth")] string? auth) =>
+            RunApps(target, async (apps, swarm, ct) =>
+                TypedResults.Ok(await apps.CreateAsync(swarm, request, auth, ct))));
+
+        group.MapPost("/docker/service/{id}/update", ([AsParameters] Target target, string id,
+            [FromQuery] ulong version, [FromQuery] string? registryAuthFrom, [FromQuery] string? rollback,
+            [FromHeader(Name = "X-Registry-Auth")] string? auth, [FromBody] Unhost.Docker.Models.DockerServiceSpec spec) =>
+            RunApps(target, async (apps, swarm, ct) =>
+                TypedResults.Ok(await apps.UpdateAsync(swarm, id, version, spec, registryAuthFrom, rollback, auth, ct))));
+
+        group.MapPost("/docker/service/{id}/scale", ([AsParameters] Target target, string id,
+            ScaleApplicationRequest request) =>
+        {
+            if (request.Replicas is not { } replicas)
+                return Task.FromResult<IResult>(Results.Problem("Provide the desired number of replicas.", statusCode: 400));
+            return RunApps(target, async (apps, swarm, ct) =>
+            {
+                await apps.ChangeAsync(swarm, id, replicas, null, ct);
+                return TypedResults.NoContent();
+            });
+        });
+
+        group.MapPost("/docker/service/{id}/restart", ([AsParameters] Target target, string id,
+            [FromHeader(Name = "Idempotency-Key")] string? key) =>
+        {
+            if (string.IsNullOrWhiteSpace(key) || key.Length > 128)
+                return Task.FromResult<IResult>(Results.Problem("Provide an Idempotency-Key of up to 128 characters.", statusCode: 400));
+            return RunApps(target, async (apps, swarm, ct) =>
+            {
+                await apps.ChangeAsync(swarm, id, null, key, ct);
+                return TypedResults.NoContent();
+            });
+        });
+
+        group.MapDelete("/docker/service/{id}", ([AsParameters] Target target, string id) =>
+            RunApps(target, async (apps, swarm, ct) =>
+            {
+                await apps.RemoveAsync(swarm, id, ct);
+                return TypedResults.NoContent();
+            }));
+
+        group.MapGet("/docker/service/{id}/logs", Logs);
+
+        group.MapPost("/caddy", ([AsParameters] Target target, AddRouteRequest request) =>
+            RunRoutes(target, async (routes, swarm, ct) =>
+            {
+                await routes.SetConfigForService(request, swarm, ct);
+                return TypedResults.NoContent();
+            }));
+
+        group.MapGet("/caddy/{name}", ([AsParameters] Target target, string name) =>
+            RunRoutes(target, async (routes, swarm, ct) =>
+                TypedResults.Ok(await routes.GetStatus(name, swarm, ct))));
+
+        group.MapDelete("/caddy/{name}", ([AsParameters] Target target, string name, string? serviceId) =>
+            RunRoutes(target, async (routes, swarm, ct) =>
+            {
+                await routes.RemoveRoute(name, swarm, string.IsNullOrEmpty(serviceId) ? null : serviceId, ct);
+                return TypedResults.NoContent();
+            }));
+    }
+
+    private static Task<IResult> RunApps(
+        Target target,
+        Func<SwarmApplications, string, CancellationToken, Task<IResult>> action) =>
+        RunOnRemoteCluster(target, isCaddy: false, (apps, _, swarm, ct) => action(apps, swarm, ct));
+
+    private static Task<IResult> RunRoutes(
+        Target target,
+        Func<IngressRoutes, string, CancellationToken, Task<IResult>> action) =>
+        RunOnRemoteCluster(target, isCaddy: true, (_, routes, swarm, ct) => action(routes, swarm, ct));
+
+    private static async Task<IResult> RunOnRemoteCluster(
+        Target target,
+        bool isCaddy,
+        Func<SwarmApplications, IngressRoutes, string, CancellationToken, Task<IResult>> action)
+    {
+        if (!target.Sessions.TryGet(target.ClusterId, out var session) || session is null)
+            return Results.Problem("The remote agent is offline.", statusCode: 503);
+
+        var docker = session.Docker;
+        var caddy = session.Caddy;
+
+        try
+        {
+            // Verify live Swarm identity on the connected remote manager before claiming ownership,
+            // so an unverified query parameter can never mutate RemoteAgents or LocalSwarms.
+            var info = await docker.GetInfoAsync(target.Cancellation);
+            if (SwarmIngress.EngineState(info) != "manager" ||
+                (await docker.GetSwarmAsync(target.Cancellation)).Id != target.SwarmId)
+            {
+                return Results.Problem("The agent is no longer managing the selected swarm.", statusCode: 409);
+            }
+
+            if (!await target.EnrollmentStore.ClaimSwarmAsync(target.ClusterId, target.SwarmId, target.Cancellation))
+            {
+                return Results.Problem($"Swarm '{target.SwarmId}' is owned by a different cluster.", statusCode: 409);
+            }
+
+            var apps = new SwarmApplications(docker, target.SwarmStore, target.ApplicationStore, target.Gate, caddy, isRemote: true);
+            await apps.CheckClusterAsync(target.SwarmId, target.Cancellation);
+
+            var routes = new IngressRoutes(
+                apps,
+                target.Gate,
+                caddy,
+                docker,
+                remoteProbe: (swarm, hostname, ct) => ProbeRemoteIngressAsync(session, swarm, hostname, ct));
+
+            return await action(apps, routes, target.SwarmId, target.Cancellation);
+        }
+        catch (ApplicationProblem problem)
+        {
+            return Results.Problem(problem.Message, statusCode: problem.StatusCode);
+        }
+        catch (DockerOperationException operation)
+        {
+            return Results.Problem(operation.Message, statusCode: operation.StatusCode);
+        }
+        catch (HttpRequestException error)
+        {
+            var status = isCaddy
+                ? error.StatusCode switch
+                {
+                    HttpStatusCode.NotFound => 404,
+                    HttpStatusCode.Conflict or HttpStatusCode.PreconditionFailed => 409,
+                    HttpStatusCode.RequestEntityTooLarge => 413,
+                    HttpStatusCode.GatewayTimeout => 504,
+                    _ => 502
+                }
+                : error.StatusCode switch
+                {
+                    HttpStatusCode.Unauthorized => 422,
+                    HttpStatusCode.GatewayTimeout => 504,
+                    { } code when (int)code is >= 400 and < 500 or 501 => (int)code,
+                    _ => 502
+                };
+            return Results.Problem(error.Message, statusCode: status);
+        }
+        catch (TimeoutException error)
+        {
+            return Results.Problem(error.Message, statusCode: 504);
+        }
+        catch (Exception error) when (error is IOException or ObjectDisposedException)
+        {
+            return Results.Problem(error.Message, statusCode: 503);
+        }
+        catch (Exception error) when (error is JsonException or NotSupportedException or OperationCanceledException &&
+            !target.Cancellation.IsCancellationRequested)
+        {
+            var status = error is OperationCanceledException ? 504 : 502;
+            return Results.Problem(error.Message, statusCode: status);
+        }
+    }
+
+    private static async Task<IngressProbeResult> ProbeRemoteIngressAsync(
+        AgentSession session,
+        string swarmId,
+        string hostname,
+        CancellationToken cancellationToken)
+    {
+        var reply = await session.SendCommandAsync(
+            new ControlMessage
+            {
+                ProbeIngressRoute = new ProbeIngressRouteRequest
+                {
+                    SwarmId = swarmId,
+                    Hostname = hostname
+                }
+            },
+            TimeSpan.FromSeconds(15),
+            cancellationToken);
+
+        if (reply.PayloadCase == AgentMessage.PayloadOneofCase.Error)
+        {
+            var status = reply.Error.StatusCode is >= 400 and <= 599 ? reply.Error.StatusCode : 502;
+            throw new ApplicationProblem(status, reply.Error.Message);
+        }
+
+        if (reply.PayloadCase != AgentMessage.PayloadOneofCase.ProbeIngressRoute)
+        {
+            throw new ApplicationProblem(502, $"Agent returned unexpected ingress probe payload '{reply.PayloadCase}'.");
+        }
+
+        var probe = reply.ProbeIngressRoute;
+        return new IngressProbeResult(
+            probe.DnsAddresses.ToArray(),
+            string.IsNullOrWhiteSpace(probe.DnsError) ? null : probe.DnsError,
+            string.IsNullOrWhiteSpace(probe.PortError) ? null : probe.PortError,
+            string.IsNullOrWhiteSpace(probe.CertificateError) ? null : probe.CertificateError,
+            probe.HttpStatus > 0 ? probe.HttpStatus : null);
+    }
+
+    private static async Task<IResult> Logs([AsParameters] Target target, string id, int? tail, HttpContext context)
+    {
+        var count = tail ?? 100;
+        if (count is < 0 or > ServiceLogStreams.MaximumTail)
+            return Results.Problem($"Tail must be between 0 and {ServiceLogStreams.MaximumTail}.", statusCode: 400);
+        if (!target.Sessions.TryGet(target.ClusterId, out var session) || session is null)
+            return Results.Problem("The remote agent is offline.", statusCode: 503);
+        if (!await target.EnrollmentStore.OwnsSwarmAsync(target.ClusterId, target.SwarmId, target.Cancellation))
+            return Results.Problem($"Swarm '{target.SwarmId}' is not owned by this cluster.", statusCode: 409);
+
+        var subscription = session.SubscribeLogs();
+        context.Response.RegisterForDisposeAsync(subscription);
+        var command = new ControlMessage
+        {
+            RequestId = subscription.Id,
+            FollowLogs = new FollowLogsRequest { SwarmId = target.SwarmId, ServiceId = id, Tail = count }
+        };
+        var (reply, error) = await DispatchAsync(session, command, TimeSpan.FromSeconds(30), target.Cancellation);
+        if (error is not null || reply?.Empty is null)
+        {
+            await subscription.DisposeAsync();
+            return error ?? UnexpectedPayload(reply!);
+        }
+        context.Response.Headers.CacheControl = "no-store";
+        return TypedResults.ServerSentEvents(LogEvents(subscription, target.Cancellation));
+    }
+
+    private static async IAsyncEnumerable<SseItem<DockerLogEntry?>> LogEvents(
+        AgentSession.LogSubscription subscription, [EnumeratorCancellation] CancellationToken cancellation)
+    {
+        await using var lifetime = subscription;
+        yield return new(null, "ready");
+        await foreach (var entry in subscription.Reader.ReadAllAsync(cancellation))
+            yield return new(entry, entry.Stream == "error" ? "error" : "log");
+        if (subscription.Failure is { } reason)
+            yield return new(new DockerLogEntry("error", reason), "error");
+    }
+}

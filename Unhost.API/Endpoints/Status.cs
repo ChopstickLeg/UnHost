@@ -1,7 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
-using System.Text.Json.Serialization;
 using Unhost.Application.Models.DTO.Response;
-using Unhost.Infrastructure.Database;
+using Unhost.Database;
 
 namespace Unhost.API.Endpoints;
 
@@ -19,6 +18,3 @@ public static class Status
         return TypedResults.Ok(new StatusResponse(DateTimeOffset.UtcNow, setupComplete));
     }
 }
-
-[JsonSerializable(typeof(StatusResponse))]
-internal partial class AppJsonSerializerContext;

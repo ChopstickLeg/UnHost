@@ -1,4 +1,5 @@
 import { request } from './auth'
+import { swarmRequest, type SwarmTarget } from '@/lib/target'
 
 export type ApplicationKind = 'web' | 'worker'
 
@@ -70,11 +71,12 @@ export class ApplicationRequestError extends Error {
 }
 
 async function applicationRequest(
-  path: string, swarmId: string, init?: RequestInit, tail?: number,
+  path: string, target: SwarmTarget, init?: RequestInit, tail?: number,
 ): Promise<Response> {
+  const { prefix, swarmId } = swarmRequest(target)
   const query = new URLSearchParams({ swarmId })
   if (tail !== undefined) query.set('tail', String(tail))
-  const response = await request('docker/' + path + '?' + query, init, tail === undefined ? 60_000 : null)
+  const response = await request(prefix + 'docker/' + path + '?' + query, init, tail === undefined ? 60_000 : null)
   if (response.ok) return response
   if (response.status === 401) {
     throw new ApplicationRequestError(401, 'Your session expired. Sign in again and retry.')
@@ -95,7 +97,7 @@ function postJson(body: object): RequestInit {
   return { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
 }
 
-export async function listApplications(swarmId: string, signal?: AbortSignal): Promise<Application[]> {
+export async function listApplications(swarmId: SwarmTarget, signal?: AbortSignal): Promise<Application[]> {
   const response = await applicationRequest('services', swarmId, { signal })
   const value: unknown = await response.json()
   if (!Array.isArray(value) || !value.every(isApplication)) {
@@ -104,7 +106,7 @@ export async function listApplications(swarmId: string, signal?: AbortSignal): P
   return value
 }
 
-export async function inspectApplication(swarmId: string, id: string, signal?: AbortSignal): Promise<Application> {
+export async function inspectApplication(swarmId: SwarmTarget, id: string, signal?: AbortSignal): Promise<Application> {
   const response = await applicationRequest(servicePath(id), swarmId, { signal })
   const value: unknown = await response.json()
   if (!isApplication(value)) {
@@ -113,7 +115,7 @@ export async function inspectApplication(swarmId: string, id: string, signal?: A
   return value
 }
 
-export async function deployApplication(swarmId: string, deployment: Deployment): Promise<string> {
+export async function deployApplication(swarmId: SwarmTarget, deployment: Deployment): Promise<string> {
   const { name, kind, image, replicas } = deployment
   const response = await applicationRequest('service', swarmId, postJson({
     name, kind, image, mode: { replicated: { replicas } },
@@ -125,22 +127,22 @@ export async function deployApplication(swarmId: string, deployment: Deployment)
   return value.id
 }
 
-export async function scaleApplication(swarmId: string, id: string, replicas: number): Promise<void> {
+export async function scaleApplication(swarmId: SwarmTarget, id: string, replicas: number): Promise<void> {
   await applicationRequest(servicePath(id) + '/scale', swarmId, postJson({ replicas }))
 }
 
-export async function restartApplication(swarmId: string, id: string, key: string): Promise<void> {
+export async function restartApplication(swarmId: SwarmTarget, id: string, key: string): Promise<void> {
   await applicationRequest(servicePath(id) + '/restart', swarmId, {
     method: 'POST', headers: { 'Idempotency-Key': key },
   })
 }
 
-export async function removeApplication(swarmId: string, id: string): Promise<void> {
+export async function removeApplication(swarmId: SwarmTarget, id: string): Promise<void> {
   await applicationRequest(servicePath(id), swarmId, { method: 'DELETE' })
 }
 
 export async function followApplicationLogs(
-  options: { swarmId: string; id: string; tail: number; signal: AbortSignal },
+  options: { swarmId: SwarmTarget; id: string; tail: number; signal: AbortSignal },
   onEvent: (event: LogEvent) => void,
 ): Promise<void> {
   const { id, swarmId, tail, signal } = options

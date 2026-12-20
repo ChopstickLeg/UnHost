@@ -2,7 +2,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Unhost.Application.Models.Database;
-using Unhost.Infrastructure.Database;
+using Unhost.Database;
 
 namespace Unhost.Tests.Integration;
 
@@ -24,7 +24,7 @@ public sealed class DatabaseTests : IDisposable
             legacyConnection.Open();
             using var initializeSchema = legacyConnection.CreateCommand();
             using var originalSchema = typeof(SqliteMigrations).Assembly.GetManifestResourceStream(
-                "Unhost.Infrastructure.Database.Migrations.Sql.20261118021924_InitialCreate.sql")!;
+                "Unhost.Database.Migrations.Sql.20261118021924_InitialCreate.sql")!;
             using var reader = new StreamReader(originalSchema);
             initializeSchema.CommandText = await reader.ReadToEndAsync();
             await initializeSchema.ExecuteNonQueryAsync();
@@ -44,7 +44,7 @@ public sealed class DatabaseTests : IDisposable
         connection.Open();
         using var command = connection.CreateCommand();
         command.CommandText = "SELECT COUNT(*) FROM __EFMigrationsHistory";
-        Assert.Equal(3L, command.ExecuteScalar());
+        Assert.Equal(4L, command.ExecuteScalar());
     }
 
     [Fact]
@@ -95,6 +95,169 @@ public sealed class DatabaseTests : IDisposable
         Assert.Equal("new-hash", (await verification.Operators.SingleAsync()).PasswordHash);
         Assert.True((await store.DeleteAsync(current, default)).Succeeded);
         Assert.False(await store.Any(default));
+    }
+
+    [Fact]
+    public async Task AgentEnrollmentStore_PersistsTokensEnrollmentsAndRevocation()
+    {
+        SqliteMigrations.Apply(ConnectionString);
+
+        string tokenValue;
+        string clusterId;
+        await using (var context = NewContext())
+        {
+            var store = new AgentEnrollmentStore(context);
+            var issued = await store.CreateTokenAsync(label: "prod-eu");
+            tokenValue = issued.Token;
+            clusterId = issued.ClusterId;
+
+            var expired = await store.CreateTokenAsync(label: "expired", ttl: TimeSpan.FromSeconds(-5));
+            var expiredResult = await store.TryConsumeTokenAsync(expired.Token);
+            Assert.False(expiredResult.Succeeded);
+            Assert.Contains("expired", expiredResult.FailureReason, StringComparison.OrdinalIgnoreCase);
+        }
+
+        await using (var context = NewContext())
+        {
+            var store = new AgentEnrollmentStore(context);
+            var consumed = await store.TryConsumeTokenAsync(tokenValue);
+            Assert.True(consumed.Succeeded);
+            Assert.Equal(clusterId, consumed.ClusterId);
+            Assert.Equal("prod-eu", consumed.Label);
+
+            var reused = await store.TryConsumeTokenAsync(tokenValue);
+            Assert.False(reused.Succeeded);
+            Assert.Contains("already been used", reused.FailureReason, StringComparison.OrdinalIgnoreCase);
+
+            await store.RecordEnrollmentAsync(
+                clusterId,
+                "eu-node-1",
+                "0.1.0",
+                "SERIAL123",
+                DateTimeOffset.UtcNow.AddDays(90),
+                consumed.Label);
+            await store.UpdateMetadataAsync(clusterId, "eu-node-1", "0.2.0", "sha256:abc", swarmId: "swarm-eu-1");
+        }
+
+        await using (var reopened = NewContext())
+        {
+            var store = new AgentEnrollmentStore(reopened);
+            var agents = await store.ListEnrolledAsync();
+            var agent = Assert.Single(agents);
+            Assert.Equal(clusterId, agent.ClusterId);
+            Assert.Equal("prod-eu", agent.Label);
+            Assert.Equal("swarm-eu-1", agent.SwarmId);
+            Assert.Equal("0.2.0", agent.AgentVersion);
+            Assert.Equal("sha256:abc", agent.ImageDigest);
+            Assert.False(await store.IsRevokedAsync(clusterId));
+            Assert.True(await store.IsActiveCertificateAsync(clusterId, "SERIAL123"));
+            Assert.False(await store.IsActiveCertificateAsync(clusterId, "WRONG-SERIAL"));
+            Assert.False(await store.IsActiveCertificateAsync("missing-cluster", "SERIAL123"));
+
+            // Swarm ownership binding: once claimed by this agent, another cluster cannot steal it.
+            Assert.True(await store.ClaimSwarmAsync(clusterId, "swarm-eu-1"));
+            Assert.True(await store.IsSwarmOwnedByRemoteAsync("swarm-eu-1"));
+
+            Assert.True(await store.RevokeClusterAsync(clusterId));
+            Assert.True(await store.IsRevokedAsync(clusterId));
+            Assert.False(await store.IsActiveCertificateAsync(clusterId, "SERIAL123"));
+            Assert.True(await store.RevokeClusterAsync(clusterId)); // Idempotent revoke.
+            Assert.True(await store.DeleteRevokedAsync(clusterId));
+            Assert.Empty(await store.ListEnrolledAsync());
+
+            // A replacement agent can reclaim a previously remote-owned Swarm after revoke + delete.
+            var replacement = await store.CreateTokenAsync("prod-eu-replacement");
+            var consumedReplacement = await store.TryConsumeTokenAsync(replacement.Token);
+            Assert.True(consumedReplacement.Succeeded);
+            await store.RecordEnrollmentAsync(
+                replacement.ClusterId,
+                "eu-node-2",
+                "0.2.1",
+                "SERIAL456",
+                DateTimeOffset.UtcNow.AddDays(90),
+                consumedReplacement.Label);
+            Assert.True(await store.ClaimSwarmAsync(replacement.ClusterId, "swarm-eu-1"));
+
+            // A second active remote agent cannot steal an actively owned Swarm.
+            var competing = await store.CreateTokenAsync("competing");
+            await store.TryConsumeTokenAsync(competing.Token);
+            await store.RecordEnrollmentAsync(
+                competing.ClusterId,
+                "eu-node-3",
+                "0.2.1",
+                "SERIAL789",
+                DateTimeOffset.UtcNow.AddDays(90));
+            Assert.False(await store.ClaimSwarmAsync(competing.ClusterId, "swarm-eu-1"));
+
+            // A local control-plane Swarm cannot be claimed by a remote agent, and local queries exclude remote swarms.
+            var localStore = new LocalSwarmStore(reopened);
+            Assert.False(await localStore.ContainsAsync("swarm-eu-1", CancellationToken.None, isRemote: false));
+            Assert.True(await localStore.ContainsAsync("swarm-eu-1", CancellationToken.None, isRemote: true));
+            await localStore.RegisterAsync("swarm-local-1", CancellationToken.None);
+            Assert.True(await localStore.ContainsAsync("swarm-local-1", CancellationToken.None, isRemote: false));
+            Assert.False(await store.ClaimSwarmAsync(competing.ClusterId, "swarm-local-1"));
+
+            // Recoverable renewal keeps the old serial valid until the new serial authenticates.
+            Assert.True(await store.RenewCertificateAsync(
+                replacement.ClusterId,
+                "SERIAL456",
+                "SERIAL456-NEW",
+                DateTimeOffset.UtcNow.AddDays(90)));
+            Assert.True(await store.IsActiveCertificateAsync(replacement.ClusterId, "SERIAL456"));
+            Assert.True(await store.IsActiveCertificateAsync(replacement.ClusterId, "SERIAL456-NEW"));
+
+            await store.ActivateCertificateAsync(replacement.ClusterId, "SERIAL456-NEW");
+            Assert.False(await store.IsActiveCertificateAsync(replacement.ClusterId, "SERIAL456"));
+            Assert.True(await store.IsActiveCertificateAsync(replacement.ClusterId, "SERIAL456-NEW"));
+
+            // Concurrent polling calls to ClaimSwarmAsync must not fail with SQLITE_BUSY.
+            var concurrentResults = await Task.WhenAll(Enumerable.Range(0, 16).Select(async _ =>
+            {
+                await using var ctx = NewContext();
+                var concurrentStore = new AgentEnrollmentStore(ctx);
+                return await concurrentStore.ClaimSwarmAsync(replacement.ClusterId, "swarm-eu-1");
+            }));
+            Assert.All(concurrentResults, Assert.True);
+
+            // Contested first-claim write path: 16 parallel claims for the same agent on a fresh unclaimed swarm.
+            var sameAgentBarrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var sameAgentTasks = Enumerable.Range(0, 16).Select(async _ =>
+            {
+                await sameAgentBarrier.Task;
+                await using var ctx = NewContext();
+                var concurrentStore = new AgentEnrollmentStore(ctx);
+                return await concurrentStore.ClaimSwarmAsync(competing.ClusterId, "swarm-race-same");
+            }).ToArray();
+            sameAgentBarrier.SetResult();
+            Assert.All(await Task.WhenAll(sameAgentTasks), Assert.True);
+
+            // Contested competing-agent race on a fresh unclaimed swarm: exactly one agent must win.
+            var racers = new List<string>();
+            for (var i = 0; i < 4; i++)
+            {
+                var racerToken = await store.CreateTokenAsync($"racer-{i}");
+                await store.TryConsumeTokenAsync(racerToken.Token);
+                await store.RecordEnrollmentAsync(
+                    racerToken.ClusterId,
+                    $"racer-node-{i}",
+                    "0.2.1",
+                    $"RACER-SERIAL-{i}",
+                    DateTimeOffset.UtcNow.AddDays(90));
+                racers.Add(racerToken.ClusterId);
+            }
+
+            var competeBarrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var competeTasks = racers.Select(async racerId =>
+            {
+                await competeBarrier.Task;
+                await using var ctx = NewContext();
+                var concurrentStore = new AgentEnrollmentStore(ctx);
+                return await concurrentStore.ClaimSwarmAsync(racerId, "swarm-race-compete");
+            }).ToArray();
+            competeBarrier.SetResult();
+            var competeResults = await Task.WhenAll(competeTasks);
+            Assert.Single(competeResults, won => won);
+        }
     }
 
     public void Dispose() => Directory.Delete(directory, recursive: true);

@@ -1,7 +1,7 @@
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Unhost.Application.Models.Database;
-using Unhost.Infrastructure.Database;
+using Unhost.Database;
 
 namespace Unhost.Tests.Unit;
 

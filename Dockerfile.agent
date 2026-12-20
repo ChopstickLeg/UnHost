@@ -1,0 +1,18 @@
+FROM mcr.microsoft.com/dotnet/sdk:11.0-resolute-aot AS build
+WORKDIR /src
+
+COPY Protos/ Protos/
+COPY Unhost.Caddy/ Unhost.Caddy/
+COPY Unhost.Docker/ Unhost.Docker/
+COPY Unhost.Agent/ Unhost.Agent/
+
+RUN dotnet publish Unhost.Agent/Unhost.Agent.csproj -c Release -o /publish
+
+FROM mcr.microsoft.com/dotnet/runtime-deps:11.0-resolute
+WORKDIR /data
+
+COPY --from=build /publish/ /app/
+RUN mkdir -p /data && chown "$APP_UID" /data
+USER $APP_UID
+
+ENTRYPOINT ["/app/Unhost.Agent"]

@@ -1,4 +1,4 @@
-using Unhost.Application.Models.Docker;
+using Unhost.Docker.Models;
 
 namespace Unhost.Application.Models.DTO.Request;
 
