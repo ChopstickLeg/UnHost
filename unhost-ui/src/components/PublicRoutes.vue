@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { workspaceLink, type SwarmTarget } from '@/lib/target'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, RouterLink } from 'vue-router'
 import { ArrowRight, Globe, RefreshCw, Box } from '@lucide/vue'
@@ -8,7 +9,7 @@ import { Label } from '@/components/ui/label'
 import { listApplications, type Application } from '@/lib/applications'
 import { getRoute, removeRoute, saveRoute, type RouteStatus } from '@/lib/caddy'
 
-const props = defineProps<{ swarmId: string }>()
+const props = defineProps<{ swarmId: SwarmTarget }>()
 const requestedApp = useRoute().query.app
 const apps = ref<Application[]>([])
 const selectedId = ref<string>()
@@ -109,7 +110,7 @@ onBeforeUnmount(() => {
     <p v-if="notice" role="status" class="text-sm">{{ notice }}</p>
     <div v-if="apps.length" class="grid items-start gap-5 lg:grid-cols-[clamp(18rem,25vw,28rem)_minmax(0,1fr)]">
       <nav aria-label="Web applications" class="divide-y overflow-hidden rounded-xl border bg-card">
-        <RouterLink v-for="app in apps" :key="app.id" :to="{ name: 'routes', query: { app: app.name } }"
+        <RouterLink v-for="app in apps" :key="app.id" :to="workspaceLink(swarmId, 'routes', app.name)"
           :aria-current="selected?.id === app.id ? 'true' : undefined"
           class="flex items-center gap-3 border-l-2 border-transparent p-4 text-sm hover:bg-muted aria-current:border-foreground aria-current:bg-muted">
           <Box class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
@@ -169,7 +170,7 @@ onBeforeUnmount(() => {
     </div>
     <p v-else-if="!loading && !error" class="text-sm text-muted-foreground">
       Only managed web applications can have public routes.
-      <RouterLink to="/" class="text-foreground underline">Deploy a web application</RouterLink>
+      <RouterLink :to="workspaceLink(swarmId, 'dashboard')" class="text-foreground underline">Deploy a web application</RouterLink>
     </p>
     <p v-if="busy" role="status" class="text-sm text-muted-foreground">{{ loading ? 'Checking routes…' : 'Updating route…' }}</p>
   </section>

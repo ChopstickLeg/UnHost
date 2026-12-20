@@ -12,6 +12,8 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
     public DbSet<LocalSwarm> LocalSwarms => Set<LocalSwarm>();
     public DbSet<SwarmApplication> SwarmApplications => Set<SwarmApplication>();
     public DbSet<SwarmRestart> SwarmRestarts => Set<SwarmRestart>();
+    public DbSet<AgentJoinToken> AgentJoinTokens => Set<AgentJoinToken>();
+    public DbSet<RemoteAgent> RemoteAgents => Set<RemoteAgent>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -19,6 +21,7 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
         {
             swarm.ToTable("LocalSwarms");
             swarm.Property(x => x.Id).ValueGeneratedNever();
+            swarm.Property(x => x.IsRemote).HasDefaultValue(false);
         });
 
         modelBuilder.Entity<SwarmApplication>(application =>
@@ -49,6 +52,24 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
         {
             setup.ToTable("InstallationSetup", table => table.HasCheckConstraint("CK_InstallationSetup_SingleRow", "Id = 1"));
             setup.Property(x => x.Id).ValueGeneratedNever();
+        });
+
+        modelBuilder.Entity<AgentJoinToken>(token =>
+        {
+            token.ToTable("AgentJoinTokens");
+            token.HasKey(x => x.TokenHash);
+            token.Property(x => x.TokenHash).ValueGeneratedNever();
+            token.HasIndex(x => x.ClusterId);
+        });
+
+        modelBuilder.Entity<RemoteAgent>(agent =>
+        {
+            agent.ToTable("RemoteAgents");
+            agent.HasKey(x => x.ClusterId);
+            agent.Property(x => x.ClusterId).ValueGeneratedNever();
+            agent.HasIndex(x => x.SwarmId)
+                .IsUnique()
+                .HasFilter("\"SwarmId\" IS NOT NULL AND \"RevokedAt\" IS NULL");
         });
     }
 }

@@ -145,8 +145,23 @@ public sealed class ClusterOperations(DockerService docker, CaddyService caddy, 
                 $"The connected Swarm manager node is '{manager.Status.State}'. Wait until the node is ready before setting up UnHost ingress.");
 
         var swarm = await docker.GetSwarmAsync(cancellation);
-        await ingress.SetupCaddy(swarm.Id, nodeId, cancellation);
-        await store.RegisterAsync(swarm.Id, cancellation);
+        var alreadyLocal = await store.ContainsAsync(swarm.Id, cancellation, isRemote: false);
+        if (!alreadyLocal && !await store.RegisterAsync(swarm.Id, cancellation))
+            throw new ApplicationProblem(409, $"Swarm '{swarm.Id}' is already managed by a remote agent.");
+
+        try
+        {
+            await ingress.SetupCaddy(swarm.Id, nodeId, cancellation);
+        }
+        catch
+        {
+            if (!alreadyLocal)
+            {
+                try { await store.RemoveUnreferencedLocalAsync(swarm.Id, CancellationToken.None); }
+                catch { /* Best-effort cleanup of unreferenced local reservation. */ }
+            }
+            throw;
+        }
     }
 
     public async Task<ClusterJoinCommandsResponse> JoinCommands(CancellationToken cancellation)

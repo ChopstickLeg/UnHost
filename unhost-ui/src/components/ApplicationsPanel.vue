@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { workspaceLink, type SwarmTarget } from '@/lib/target'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { Check, Copy, RefreshCw, Plus, Waypoints } from '@lucide/vue'
 import ApplicationLogs from './ApplicationLogs.vue'
@@ -13,7 +14,7 @@ import type { Application, ApplicationKind } from '@/lib/applications'
 import { copyText } from '@/lib/clipboard'
 import type { LocalCluster } from '@/lib/cluster'
 
-const props = defineProps<{ swarmId: string; cluster: LocalCluster | null }>()
+const props = defineProps<{ swarmId: SwarmTarget; cluster: LocalCluster | null }>()
 const applications = ref<Application[]>([])
 const selectedId = ref<string | null>(null)
 const selected = ref<Application | null>(null)
@@ -431,7 +432,7 @@ function statusColor(status: string | null) {
                 {{ retryingRestart ? 'Retry restart' : 'Restart' }}
               </Button>
               <Button v-if="hasLiveService && selected.kind === 'web'" variant="outline" as-child>
-                <RouterLink :to="{ name: 'routes', query: { app: selected.name } }">
+                <RouterLink :to="workspaceLink(swarmId, 'routes', selected.name)">
                   <Waypoints aria-hidden="true" /> Public route
                 </RouterLink>
               </Button>

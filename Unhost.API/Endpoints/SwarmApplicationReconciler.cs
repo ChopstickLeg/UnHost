@@ -1,9 +1,12 @@
+using Unhost.API.Agents;
 using Unhost.Application;
 
 namespace Unhost.API.Endpoints;
 
 internal sealed class SwarmApplicationReconciler(
-    IServiceScopeFactory scopes, ILogger<SwarmApplicationReconciler> logger) : BackgroundService
+    IServiceScopeFactory scopes,
+    AgentSessionRegistry sessions,
+    ILogger<SwarmApplicationReconciler> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -21,8 +24,58 @@ internal sealed class SwarmApplicationReconciler(
             }
             catch (Exception error)
             {
-                logger.LogDebug(error, "Swarm application reconciliation could not run");
+                logger.LogDebug(error, "Local Swarm application reconciliation could not run");
             }
+
+            await ReconcileRemoteSessionsAsync(stoppingToken);
         } while (await timer.WaitForNextTickAsync(stoppingToken));
+    }
+
+    private async Task ReconcileRemoteSessionsAsync(CancellationToken stoppingToken)
+    {
+        foreach (var session in sessions.ListConnected())
+        {
+            if (stoppingToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            try
+            {
+                await using var scope = scopes.CreateAsyncScope();
+                var appStore = scope.ServiceProvider.GetRequiredService<ISwarmApplicationStore>();
+                if (!await appStore.HasPendingAsync(stoppingToken))
+                {
+                    return;
+                }
+
+                var enrollmentStore = scope.ServiceProvider.GetRequiredService<IAgentEnrollmentStore>();
+                var swarmStore = scope.ServiceProvider.GetRequiredService<ILocalSwarmStore>();
+                var gate = scope.ServiceProvider.GetRequiredService<ApplicationMutationGate>();
+
+                var info = await session.Docker.GetInfoAsync(stoppingToken);
+                if (info.Swarm is not { LocalNodeState: "active", ControlAvailable: true })
+                {
+                    continue;
+                }
+
+                var swarm = await session.Docker.GetSwarmAsync(stoppingToken);
+                if (!await enrollmentStore.OwnsSwarmAsync(session.ClusterId, swarm.Id, stoppingToken))
+                {
+                    continue;
+                }
+
+                var apps = new SwarmApplications(session.Docker, swarmStore, appStore, gate, session.Caddy, isRemote: true);
+                await apps.ReconcileAsync(logger, stoppingToken, expectedSwarmId: swarm.Id);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception error)
+            {
+                logger.LogDebug(error, "Remote Swarm application reconciliation could not run for cluster {ClusterId}", session.ClusterId);
+            }
+        }
     }
 }

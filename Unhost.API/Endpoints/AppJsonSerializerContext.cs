@@ -28,4 +28,9 @@ namespace Unhost.API.Endpoints;
 [JsonSerializable(typeof(DockerLogEntry))]
 [JsonSerializable(typeof(AddRouteRequest))]
 [JsonSerializable(typeof(IngressStatusResponse))]
+[JsonSerializable(typeof(CreateAgentTokenRequest))]
+[JsonSerializable(typeof(AgentJoinTokenResponse))]
+[JsonSerializable(typeof(AgentSummaryResponse[]))]
+[JsonSerializable(typeof(AgentPingResponse))]
+[JsonSerializable(typeof(RemoteSwarmSetupResponse))]
 internal partial class AppJsonSerializerContext : JsonSerializerContext;

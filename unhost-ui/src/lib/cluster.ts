@@ -40,8 +40,12 @@ function isState(value: unknown): value is EngineState {
     value === 'manager' || value === 'worker'
 }
 
-async function clusterRequest(path: string, init?: RequestInit): Promise<Response> {
-  const response = await request(`docker/${path}`, init, 60_000)
+export function agentPath(id: string) {
+  return `agents/${encodeURIComponent(id)}`
+}
+
+export async function clusterRequest(path: string, init?: RequestInit): Promise<Response> {
+  const response = await request(path, init, 65_000)
   if (response.ok) return response
   if (response.status === 401) throw new Error('Your session expired. Sign in again and retry.')
   const problem: unknown = await response.json().catch(() => null)
@@ -49,8 +53,8 @@ async function clusterRequest(path: string, init?: RequestInit): Promise<Respons
   throw new Error(detail || 'Unable to complete the cluster request. Please try again.')
 }
 
-export async function getCluster(): Promise<LocalCluster> {
-  const response = await clusterRequest('cluster')
+export async function getCluster(remoteId?: string): Promise<LocalCluster> {
+  const response = await clusterRequest(remoteId ? `${agentPath(remoteId)}/cluster` : 'docker/cluster')
   const value: unknown = await response.json()
   if (!isObject(value) || !isState(value.state) ||
     (value.engineVersion !== null && typeof value.engineVersion !== 'string') ||
@@ -71,8 +75,8 @@ export async function getCluster(): Promise<LocalCluster> {
   }
 }
 
-export async function initializeCluster(advertiseAddress: string): Promise<void> {
-  await clusterRequest('init', {
+export async function initializeCluster(advertiseAddress: string, remoteId?: string): Promise<void> {
+  await clusterRequest(remoteId ? `${agentPath(remoteId)}/swarm/init` : 'docker/init', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ advertiseAddress }),
@@ -80,11 +84,13 @@ export async function initializeCluster(advertiseAddress: string): Promise<void>
 }
 
 export async function importCluster(): Promise<void> {
-  await clusterRequest('import', { method: 'POST' })
+  await clusterRequest('docker/import', { method: 'POST' })
 }
 
-export async function getJoinCommands(): Promise<JoinCommands> {
-  const response = await clusterRequest('join-commands', { cache: 'no-store' })
+export async function getJoinCommands(remoteId?: string, swarmId?: string | null): Promise<JoinCommands> {
+  const query = remoteId && swarmId ? `?swarmId=${encodeURIComponent(swarmId)}` : ''
+  const path = remoteId ? `${agentPath(remoteId)}/swarm/join-commands${query}` : 'docker/join-commands'
+  const response = await clusterRequest(path, { cache: 'no-store' })
   const value: unknown = await response.json()
   if (!isObject(value) || typeof value.worker !== 'string' || typeof value.manager !== 'string') {
     throw new Error('UnHost returned an unexpected join command response.')

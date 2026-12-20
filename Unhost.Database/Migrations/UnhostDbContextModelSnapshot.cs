@@ -15,12 +15,65 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261130212415_AddSwarmApplications";
+    public override string LastMigrationId => "20261219215808_AddRemoteAgents";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
 #pragma warning disable 612, 618
-        modelBuilder.HasAnnotation("ProductVersion", "11.0.0");
+        modelBuilder.HasAnnotation("ProductVersion", "11.0.1");
+
+        modelBuilder.Entity("Unhost.Application.Models.Database.AgentJoinToken", b =>
+            {
+                b.Property<string>("TokenHash")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("ClusterId")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<long?>("ConsumedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<long>("ExpiresAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("Label")
+                    .HasColumnType("TEXT");
+
+                b.HasKey("TokenHash");
+
+                b.HasIndex("ClusterId");
+
+                b.ToTable("AgentJoinTokens");
+            });
+
+        modelBuilder.Entity("Unhost.Application.Models.Database.InstallationSetup", b =>
+            {
+                b.Property<int>("Id")
+                    .HasColumnType("INTEGER");
+
+                b.HasKey("Id");
+
+                b.ToTable("InstallationSetup", t =>
+                    {
+                        t.HasCheckConstraint("CK_InstallationSetup_SingleRow", "Id = 1");
+                    });
+            });
+
+        modelBuilder.Entity("Unhost.Application.Models.Database.LocalSwarm", b =>
+            {
+                b.Property<string>("Id")
+                    .HasColumnType("TEXT");
+
+                b.Property<bool>("IsRemote")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("INTEGER")
+                    .HasDefaultValue(false);
+
+                b.HasKey("Id");
+
+                b.ToTable("LocalSwarms");
+            });
 
         modelBuilder.Entity("Unhost.Application.Models.Database.OperatorUser", b =>
             {
@@ -83,27 +136,55 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.ToTable("AspNetUsers");
             });
 
-        modelBuilder.Entity("Unhost.Application.Models.Database.InstallationSetup", b =>
+        modelBuilder.Entity("Unhost.Application.Models.Database.RemoteAgent", b =>
             {
-                b.Property<int>("Id")
-                    .HasColumnType("INTEGER");
-
-                b.HasKey("Id");
-
-                b.ToTable("InstallationSetup", t =>
-                    {
-                        t.HasCheckConstraint("CK_InstallationSetup_SingleRow", "Id = 1");
-                    });
-            });
-
-        modelBuilder.Entity("Unhost.Application.Models.Database.LocalSwarm", b =>
-            {
-                b.Property<string>("Id")
+                b.Property<string>("ClusterId")
                     .HasColumnType("TEXT");
 
-                b.HasKey("Id");
+                b.Property<string>("AgentVersion")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
 
-                b.ToTable("LocalSwarms");
+                b.Property<long>("CertificateExpiresAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("CertificateSerial")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<long>("EnrolledAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("Hostname")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("ImageDigest")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("Label")
+                    .HasColumnType("TEXT");
+
+                b.Property<long?>("PendingCertificateExpiresAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("PendingCertificateSerial")
+                    .HasColumnType("TEXT");
+
+                b.Property<long?>("RevokedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("SwarmId")
+                    .HasColumnType("TEXT");
+
+                b.HasKey("ClusterId");
+
+                b.HasIndex("SwarmId")
+                    .IsUnique()
+                    .HasFilter("\"SwarmId\" IS NOT NULL AND \"RevokedAt\" IS NULL");
+
+                b.ToTable("RemoteAgents");
             });
 
         modelBuilder.Entity("Unhost.Application.Models.Database.SwarmApplication", b =>

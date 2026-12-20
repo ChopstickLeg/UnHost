@@ -4,6 +4,7 @@
     <Deploy />
   </Project>
   <Project Path="Unhost.API/Unhost.API.csproj" Id="557cd5c8-76c8-4dc2-9b90-e611ae9f51cb" />
+  <Project Path="Unhost.Agent/Unhost.Agent.csproj" />
   <Project Path="Unhost.Application/Unhost.Application.csproj" Id="89011e3c-a274-4652-958d-a9b7369629ed" />
   <Project Path="Unhost.Caddy/Unhost.Caddy.csproj" />
   <Project Path="Unhost.Database/Unhost.Database.csproj" />

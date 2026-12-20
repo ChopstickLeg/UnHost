@@ -17,6 +17,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Unhost.Application\Unhost.Application.csproj" />
+    <!-- EF generated query interceptors reference entity types across stores. -->
+    <Using Include="Unhost.Application.Models.Database" />
     <EmbeddedResource Include="Migrations\Sql\*.sql" />
   </ItemGroup>
 

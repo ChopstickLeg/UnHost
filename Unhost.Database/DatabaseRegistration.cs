@@ -19,6 +19,7 @@ public static class DatabaseRegistration
         services.AddScoped<EfOperatorStore>();
         services.AddScoped<ILocalSwarmStore, LocalSwarmStore>();
         services.AddScoped<ISwarmApplicationStore, SwarmApplicationStore>();
+        services.AddScoped<IAgentEnrollmentStore, AgentEnrollmentStore>();
         return connectionString;
     }
 }

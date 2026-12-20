@@ -17,9 +17,28 @@ public sealed class DockerService : IDisposable
     private volatile string? _apiPrefix;
 
     public DockerService(string socketPath = "/var/run/docker.sock")
+        : this(CreateUnixSocketHandler(socketPath))
+    {
+    }
+
+    public DockerService(HttpMessageHandler handler)
+    {
+        _http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri("http://localhost"),
+            Timeout = TimeSpan.FromSeconds(10)
+        };
+        _registryHttp = new HttpClient(handler, disposeHandler: false)
+        {
+            BaseAddress = _http.BaseAddress,
+            Timeout = TimeSpan.FromSeconds(60)
+        };
+    }
+
+    private static SocketsHttpHandler CreateUnixSocketHandler(string socketPath)
     {
         var endpoint = new UnixDomainSocketEndPoint(socketPath);
-        var handler = new SocketsHttpHandler
+        return new SocketsHttpHandler
         {
             UseProxy = false,
             AllowAutoRedirect = false,
@@ -38,22 +57,22 @@ public sealed class DockerService : IDisposable
                 }
             }
         };
-        _http = new HttpClient(handler)
-        {
-            BaseAddress = new Uri("http://localhost"),
-            Timeout = TimeSpan.FromSeconds(10)
-        };
-        _registryHttp = new HttpClient(handler, disposeHandler: false)
-        {
-            BaseAddress = _http.BaseAddress,
-            Timeout = TimeSpan.FromSeconds(60)
-        };
     }
 
     public async Task<DockerVersionResponse> GetVersionAsync(CancellationToken cancellationToken = default)
     {
         using var response = await _http.GetAsync("/version", cancellationToken);
         return await ReadAsync(response, Json.DockerVersionResponse, cancellationToken);
+    }
+
+    public Task<HttpResponseMessage> SendRawAsync(HttpRequestMessage request, CancellationToken cancellationToken = default)
+    {
+        var path = request.RequestUri?.OriginalString ?? string.Empty;
+        var useExtendedTimeout = path.Contains("/distribution/", StringComparison.Ordinal) ||
+            path.Contains("/services/create", StringComparison.Ordinal) ||
+            path.Contains("/update", StringComparison.Ordinal);
+        var client = useExtendedTimeout ? _registryHttp : _http;
+        return client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
     }
 
     public Task<DockerInfoResponse> GetInfoAsync(CancellationToken cancellationToken = default) =>
@@ -364,8 +383,11 @@ public sealed class DockerService : IDisposable
         }
 
         using var message = CreateServiceSpecMessage(path, request, registryAuth);
-        return await SendAsync(message, Json.DockerServiceUpdateResponse, cancellationToken);
+        return await SendAsync(message, Json.DockerServiceUpdateResponse, cancellationToken, _registryHttp);
     }
+
+    public static int MeasureServiceSpecBytes(DockerServiceSpec spec) =>
+        JsonSerializer.SerializeToUtf8Bytes(spec, Json.DockerServiceSpec).Length;
 
     private static HttpRequestMessage CreateServiceSpecMessage(string path, DockerServiceSpec spec, string? registryAuth)
     {

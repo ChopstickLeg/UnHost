@@ -1,0 +1,195 @@
+syntax = "proto3";
+
+package unhost.agent.v1;
+
+option csharp_namespace = "Unhost.Agent.V1";
+
+service AgentControl {
+  // Called once without a client certificate using a pinned CA fingerprint and join token.
+  rpc Enroll(EnrollRequest) returns (EnrollResponse);
+
+  // Called over mTLS to rotate the agent's client certificate before expiry.
+  rpc Renew(RenewRequest) returns (EnrollResponse);
+
+  // Held open over mTLS; the control plane sends commands and the agent replies.
+  rpc Connect(stream AgentMessage) returns (stream ControlMessage);
+}
+
+message EnrollRequest {
+  string join_token = 1;
+  bytes csr_der = 2;
+  string hostname = 3;
+  string agent_version = 4;
+}
+
+message RenewRequest {
+  bytes csr_der = 1;
+}
+
+message EnrollResponse {
+  string cluster_id = 1;
+  bytes client_certificate_pem = 2;
+  bytes ca_certificate_pem = 3;
+}
+
+message ControlMessage {
+  string request_id = 1;
+  oneof payload {
+    PingRequest ping = 2;
+    GetClusterStatusRequest get_cluster_status = 3;
+    InitSwarmRequest init_swarm = 4;
+    SetupIngressRequest setup_ingress = 5;
+    GetJoinCommandsRequest get_join_commands = 6;
+    FollowLogsRequest follow_logs = 7;
+    string stop_logs = 8; // Request ID of the subscription to close.
+    HttpProxyRequest http_proxy = 9;
+    ProbeIngressRouteRequest probe_ingress_route = 10;
+    HelloAck hello_ack = 11;
+  }
+}
+
+message AgentMessage {
+  string request_id = 1;
+  oneof payload {
+    HelloNotice hello = 2;
+    PongResponse pong = 3;
+    ErrorResponse error = 4;
+    EmptyResponse empty = 5;
+    GetClusterStatusResponse cluster_status = 6;
+    InitSwarmResponse init_swarm = 7;
+    SetupIngressResponse setup_ingress = 8;
+    GetJoinCommandsResponse join_commands = 9;
+    // After an EmptyResponse acknowledges the subscription, reuse its request ID.
+    ServiceLogLine log_entry = 10;
+    bool logs_ended = 11;
+    HttpProxyResponse http_proxy = 12;
+    ProbeIngressRouteResponse probe_ingress_route = 13;
+  }
+}
+
+message HelloNotice {
+  string cluster_id = 1;
+  string agent_version = 2;
+  string image_digest = 3;
+  string hostname = 4;
+}
+
+message HelloAck {
+  string cluster_id = 1;
+}
+
+message PingRequest {
+  int64 unix_time_ms = 1;
+}
+
+message PongResponse {
+  int64 unix_time_ms = 1;
+}
+
+message EmptyResponse {}
+
+message ErrorResponse {
+  string code = 1;
+  string message = 2;
+  int32 status_code = 3;
+}
+
+// --- Cluster & Swarm ---
+
+message GetClusterStatusRequest {
+  bool check_ingress = 1;
+}
+
+message ClusterNodeInfo {
+  string id = 1;
+  string hostname = 2;
+  string role = 3;
+  string state = 4;
+  string availability = 5;
+}
+
+message GetClusterStatusResponse {
+  string state = 1;
+  string server_version = 2;
+  string swarm_id = 3;
+  repeated ClusterNodeInfo nodes = 4;
+  bool has_ingress_status = 5;
+  bool ingress_ready = 6;
+  string ingress_error = 7;
+}
+
+message InitSwarmRequest {
+  string advertise_address = 1;
+}
+
+message InitSwarmResponse {
+  string swarm_id = 1;
+  bool ingress_ready = 2;
+  string ingress_error = 3;
+}
+
+message SetupIngressRequest {
+  string swarm_id = 1;
+}
+
+message SetupIngressResponse {
+  string swarm_id = 1;
+  bool ready = 2;
+  string error = 3;
+}
+
+message GetJoinCommandsRequest {
+  string swarm_id = 1;
+}
+
+message GetJoinCommandsResponse {
+  string worker_token = 1;
+  string manager_token = 2;
+  string advertise_address = 3;
+}
+
+// --- Streaming Logs ---
+
+message FollowLogsRequest {
+  string swarm_id = 1;
+  string service_id = 2;
+  int32 tail = 3;
+}
+
+message ServiceLogLine {
+  string stream = 1;
+  string message = 2;
+}
+
+// --- Bounded Docker / Caddy HTTP Proxy ---
+
+message HttpProxyRequest {
+  string target = 1;
+  string method = 2;
+  string path_and_query = 3;
+  map<string, string> headers = 4;
+  bytes body = 5;
+  string content_type = 6;
+}
+
+message HttpProxyResponse {
+  int32 status_code = 1;
+  map<string, string> headers = 2;
+  bytes body = 3;
+  string content_type = 4;
+}
+
+// --- Remote Ingress Diagnostics (runs locally on the remote Swarm manager) ---
+
+message ProbeIngressRouteRequest {
+  string swarm_id = 1;
+  string hostname = 2;
+}
+
+message ProbeIngressRouteResponse {
+  repeated string dns_addresses = 1;
+  string dns_error = 2;
+  string port_error = 3;
+  string certificate_error = 4;
+  int32 http_status = 5;
+}

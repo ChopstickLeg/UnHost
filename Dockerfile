@@ -12,8 +12,10 @@ RUN dotnet publish Unhost.API/Unhost.API.csproj -c Release -o /publish -p:Should
 
 FROM mcr.microsoft.com/dotnet/runtime-deps:11.0-resolute
 ENV ASPNETCORE_HTTP_PORTS=8080 \
-    ASPNETCORE_CONTENTROOT=/app
+    ASPNETCORE_CONTENTROOT=/app \
+    UnHost__AgentGrpcPort=8443
 EXPOSE 8080
+EXPOSE 8443
 
 COPY --from=build /publish/ /app/
 RUN mkdir /data && chown "$APP_UID" /data

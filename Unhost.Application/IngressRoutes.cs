@@ -11,8 +11,16 @@ using static Unhost.Caddy.IngressDiagnostics;
 
 namespace Unhost.Application;
 
+public sealed record IngressProbeResult(
+    string[] DnsAddresses,
+    string? DnsError,
+    string? PortError,
+    string? CertificateError,
+    int? HttpStatus);
+
 public sealed class IngressRoutes(SwarmApplications applications, ApplicationMutationGate gate,
-    CaddyService caddy, DockerService docker)
+    CaddyService caddy, DockerService docker,
+    Func<string, string, CancellationToken, Task<IngressProbeResult>>? remoteProbe = null)
 {
     public async Task SetConfigForService(AddRouteRequest request, string? swarmId, CancellationToken cancellation)
     {
@@ -20,10 +28,12 @@ public sealed class IngressRoutes(SwarmApplications applications, ApplicationMut
         if (string.IsNullOrWhiteSpace(request.Name) || hostname is null || request.Port is < 1 or > 65535)
             throw new ApplicationProblem(400, "Enter an application name, a DNS hostname, and an internal port from 1 to 65535.");
 
-        await gate.Semaphore.WaitAsync(cancellation);
+        var swarm = await applications.CheckClusterAsync(swarmId, cancellation);
+        var swarmGate = gate.ForSwarm(swarm);
+        await swarmGate.WaitAsync(cancellation);
         try
         {
-            var swarm = await applications.CheckClusterAsync(swarmId, cancellation);
+            swarm = await applications.CheckClusterAsync(swarm, cancellation);
             var service = await applications.GetIngressApplicationAsync(swarm, request.Name, cancellation, request.ServiceId);
             var network = await docker.FindIngressNetworkAsync(swarm, cancellation)
                 ?? throw new ApplicationProblem(409, "Register this Swarm again to set up the ingress network.");
@@ -83,7 +93,7 @@ public sealed class IngressRoutes(SwarmApplications applications, ApplicationMut
         }
         finally
         {
-            gate.Semaphore.Release();
+            swarmGate.Release();
         }
     }
 
@@ -105,6 +115,13 @@ public sealed class IngressRoutes(SwarmApplications applications, ApplicationMut
         }
 
         var (hostname, port) = ManagedRoute.Parse(route);
+        if (remoteProbe is not null)
+        {
+            var remoteResult = await remoteProbe(swarm, hostname, cancellation);
+            return new IngressStatusResponse(true, hostname, port, remoteResult.DnsAddresses, remoteResult.DnsError,
+                remoteResult.PortError, remoteResult.CertificateError, remoteResult.HttpStatus);
+        }
+
         var (addresses, dnsError) = await LookupAsync(hostname, cancellation);
 
         var nodeId = (await docker.GetInfoAsync(cancellation)).Swarm?.NodeId;
@@ -157,10 +174,12 @@ public sealed class IngressRoutes(SwarmApplications applications, ApplicationMut
 
     public async Task RemoveRoute(string name, string? swarmId, string? serviceId, CancellationToken cancellation)
     {
-        await gate.Semaphore.WaitAsync(cancellation);
+        var swarm = await applications.CheckClusterAsync(swarmId, cancellation);
+        var swarmGate = gate.ForSwarm(swarm);
+        await swarmGate.WaitAsync(cancellation);
         try
         {
-            var swarm = await applications.CheckClusterAsync(swarmId, cancellation);
+            swarm = await applications.CheckClusterAsync(swarm, cancellation);
             var resolvedServiceId = await applications.GetIngressRouteServiceIdAsync(swarm, name, cancellation, serviceId);
             if (!await applications.IsRoutePublishedAsync(swarm, name, cancellation))
                 return;
@@ -173,7 +192,7 @@ public sealed class IngressRoutes(SwarmApplications applications, ApplicationMut
         }
         finally
         {
-            gate.Semaphore.Release();
+            swarmGate.Release();
         }
     }
 }

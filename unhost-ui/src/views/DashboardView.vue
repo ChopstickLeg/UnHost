@@ -1,22 +1,33 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
-import { Boxes, Network, Waypoints, LogOut } from '@lucide/vue'
+import { Boxes, Network, Server, Waypoints, LogOut } from '@lucide/vue'
 import PublicRoutes from '@/components/PublicRoutes.vue'
 import BrandMark from '@/components/BrandMark.vue'
 import ApplicationsPanel from '@/components/ApplicationsPanel.vue'
+import RemoteSwarms from '@/components/RemoteSwarms.vue'
 import LocalClusterPanel from '@/components/LocalClusterPanel.vue'
 import { Button } from '@/components/ui/button'
 import { logout } from '@/lib/auth'
 import { session } from '@/lib/session'
+import { workspaceLink } from '@/lib/target'
 import type { LocalCluster } from '@/lib/cluster'
 
 const route = useRoute()
+const remote = computed(() => {
+  const { agent, swarm } = route.params
+  return typeof agent === 'string' && typeof swarm === 'string' ? { agent, swarm } : null
+})
 const navigation = [
   { name: 'dashboard', label: 'Applications', icon: Boxes },
   { name: 'routes', label: 'Public routes', icon: Waypoints },
   { name: 'cluster', label: 'Local cluster', icon: Network },
+  { name: 'remote', label: 'Remote swarms', icon: Server },
 ]
+function destination(name: string) {
+  return remote.value && (name === 'dashboard' || name === 'routes')
+    ? workspaceLink(remote.value, name) : { name }
+}
 const router = useRouter()
 const pending = ref(false)
 const error = ref('')
@@ -51,10 +62,10 @@ async function signOut() {
         >
           <BrandMark />
         </RouterLink>
-        <nav aria-label="Workspace" class="order-last flex w-full justify-between gap-2 md:order-none md:w-auto md:gap-6">
-          <RouterLink v-for="item in navigation" :key="item.name" :to="{ name: item.name }"
-            class="flex h-12 items-center gap-2 border-b-2 text-xs font-medium hover:text-foreground sm:text-sm md:h-16"
-            :class="route.name === item.name ? 'border-foreground' : 'border-transparent text-muted-foreground'">
+        <nav aria-label="Workspace" class="order-last flex w-full justify-between gap-2 lg:order-none lg:w-auto lg:gap-6">
+          <RouterLink v-for="item in navigation" :key="item.name" :to="destination(item.name)"
+            class="flex h-12 items-center gap-2 border-b-2 text-xs font-medium hover:text-foreground sm:text-sm lg:h-16"
+            :class="route.name === destination(item.name).name ? 'border-foreground' : 'border-transparent text-muted-foreground'">
             <component :is="item.icon" class="hidden size-4 sm:block" aria-hidden="true" />
             {{ item.label }}
           </RouterLink>
@@ -70,7 +81,18 @@ async function signOut() {
     <main class="space-y-6 px-4 py-6 sm:px-7 xl:px-10 xl:py-9">
       <p v-if="error" role="alert" class="text-sm text-red-300">{{ error }}</p>
       <h1 class="sr-only">Dashboard</h1>
-      <PublicRoutes v-if="swarmId && route.name === 'routes'" :key="swarmId + ':' + route.fullPath" :swarm-id="swarmId" />
+      <template v-if="remote">
+        <div class="flex flex-wrap items-center gap-3 text-sm">
+          <Server class="size-4" aria-hidden="true" />
+          <span class="break-all font-medium">Remote swarm {{ remote.swarm }}</span>
+          <RouterLink class="underline" :to="{ name: 'remote' }">Switch swarm</RouterLink>
+          <RouterLink class="underline" :to="{ name: route.name === 'remote-routes' ? 'routes' : 'dashboard' }">Use local cluster</RouterLink>
+        </div>
+        <PublicRoutes v-if="route.name === 'remote-routes'" :key="`${remote.agent}:${remote.swarm}:${route.fullPath}`" :swarm-id="remote" />
+        <ApplicationsPanel v-else :key="`${remote.agent}:${remote.swarm}:apps`" :swarm-id="remote" :cluster="null" />
+      </template>
+      <RemoteSwarms v-else-if="route.name === 'remote'" />
+      <PublicRoutes v-else-if="swarmId && route.name === 'routes'" :key="swarmId + ':' + route.fullPath" :swarm-id="swarmId" />
       <ApplicationsPanel v-else-if="swarmId && route.name === 'dashboard'" :key="swarmId" :swarm-id="swarmId" :cluster="cluster" />
       <section v-else-if="cluster && !swarmId && route.name !== 'cluster'" aria-labelledby="applications-heading" class="space-y-3">
         <h2 id="applications-heading" class="text-2xl font-semibold">{{ route.name === 'routes' ? 'Public routes' : 'Applications' }}</h2>
@@ -78,7 +100,7 @@ async function signOut() {
           Initialize or import the local Swarm cluster below to manage applications and public routes.
         </p>
       </section>
-      <LocalClusterPanel :hidden-panel="!!swarmId && route.name !== 'cluster'" v-show="!swarmId || route.name === 'cluster'" @cluster="cluster = $event" />
+      <LocalClusterPanel v-if="!remote && route.name !== 'remote'" :hidden-panel="!!swarmId && route.name !== 'cluster'" v-show="!swarmId || route.name === 'cluster'" @cluster="cluster = $event" />
     </main>
   </div>
 </template>

@@ -17,7 +17,7 @@ namespace Unhost.Application;
 
 public sealed partial class SwarmApplications(
     DockerService docker, ILocalSwarmStore clusters, ISwarmApplicationStore store, ApplicationMutationGate gate,
-    CaddyService caddy)
+    CaddyService caddy, bool isRemote = false)
 {
     private const string ApplicationLabel = "unhost.application";
     private const string KindLabel = "unhost.kind";
@@ -36,7 +36,7 @@ public sealed partial class SwarmApplications(
         if (selected != swarm.Id)
             throw new ApplicationProblem(409, "The selected Swarm does not match the connected cluster. Refresh the cluster selection.");
 
-        if (!await clusters.ContainsAsync(swarm.Id, cancellation))
+        if (!await clusters.ContainsAsync(swarm.Id, cancellation, isRemote))
             throw new ApplicationProblem(409, "Import this Swarm before managing its applications.");
 
         return swarm.Id;
@@ -64,9 +64,13 @@ public sealed partial class SwarmApplications(
             TaskTemplate = task with { ContainerSpec = (task.ContainerSpec ?? new()) with { Image = image } }
         };
         RejectUnsupportedMounts(spec);
-        var requestHash = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(spec, Json.DockerServiceSpec)));
+        var serializedSpec = JsonSerializer.SerializeToUtf8Bytes(spec, Json.DockerServiceSpec);
+        if (serializedSpec.Length > 15 * 1024 * 1024)
+            throw new ApplicationProblem(413, "Application specification exceeds the 15 MiB limit.");
+        var requestHash = Convert.ToHexString(SHA256.HashData(serializedSpec));
 
-        await gate.Semaphore.WaitAsync(cancellation);
+        var swarmGate = gate.ForSwarm(swarm);
+        await swarmGate.WaitAsync(cancellation);
         try
         {
             await CheckClusterAsync(swarm, cancellation);
@@ -94,13 +98,18 @@ public sealed partial class SwarmApplications(
             spec.Labels![IntentLabel] = intentId;
             spec = await docker.PinImageAsync(spec, registryAuth, cancellation);
             await CheckClusterAsync(swarm, cancellation);
+            if (DockerService.MeasureServiceSpecBytes(spec) > 15 * 1024 * 1024)
+                throw new ApplicationProblem(413, "Application specification exceeds the 15 MiB limit.");
+            var pinnedSpec = JsonSerializer.Serialize(spec, Json.DockerServiceSpec);
+            if (System.Text.Encoding.UTF8.GetByteCount(pinnedSpec) > 15 * 1024 * 1024)
+                throw new ApplicationProblem(413, "Application specification exceeds the 15 MiB limit.");
             application = new()
             {
                 SwarmId = swarm,
                 Name = name,
                 IntentId = intentId,
                 RequestHash = requestHash,
-                PinnedSpec = JsonSerializer.Serialize(spec, Json.DockerServiceSpec)
+                PinnedSpec = pinnedSpec
             };
             store.Add(application);
             await store.SaveAsync(cancellation);
@@ -108,7 +117,7 @@ public sealed partial class SwarmApplications(
         }
         finally
         {
-            gate.Semaphore.Release();
+            swarmGate.Release();
         }
     }
 
@@ -147,7 +156,7 @@ public sealed partial class SwarmApplications(
             }
             catch (HttpRequestException error) when (error.StatusCode is HttpStatusCode.BadRequest or
                 HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound or
-                HttpStatusCode.UnprocessableEntity)
+                HttpStatusCode.RequestEntityTooLarge or HttpStatusCode.UnprocessableEntity)
             {
                 // Docker rejected the specification. Let the operator submit a corrected one.
                 store.Remove(application);
@@ -336,7 +345,8 @@ public sealed partial class SwarmApplications(
     public async Task<UpdateServiceResponse> UpdateAsync(string swarm, string id, ulong version, DockerServiceSpec spec,
         string? registryAuthFrom, string? rollback, string? registryAuth, CancellationToken cancellation)
     {
-        await gate.Semaphore.WaitAsync(cancellation);
+        var swarmGate = gate.ForSwarm(swarm);
+        await swarmGate.WaitAsync(cancellation);
         try
         {
             await CheckClusterAsync(swarm, cancellation);
@@ -398,13 +408,14 @@ public sealed partial class SwarmApplications(
         }
         finally
         {
-            gate.Semaphore.Release();
+            swarmGate.Release();
         }
     }
 
     public async Task ChangeAsync(string swarm, string id, ulong? replicas, string? restartKey, CancellationToken cancellation)
     {
-        await gate.Semaphore.WaitAsync(cancellation);
+        var swarmGate = gate.ForSwarm(swarm);
+        await swarmGate.WaitAsync(cancellation);
         try
         {
             await CheckClusterAsync(swarm, cancellation);
@@ -459,13 +470,14 @@ public sealed partial class SwarmApplications(
         }
         finally
         {
-            gate.Semaphore.Release();
+            swarmGate.Release();
         }
     }
 
     public async Task RemoveAsync(string swarm, string id, CancellationToken cancellation)
     {
-        await gate.Semaphore.WaitAsync(cancellation);
+        var swarmGate = gate.ForSwarm(swarm);
+        await swarmGate.WaitAsync(cancellation);
         try
         {
             await CheckClusterAsync(swarm, cancellation);
@@ -524,7 +536,7 @@ public sealed partial class SwarmApplications(
         }
         finally
         {
-            gate.Semaphore.Release();
+            swarmGate.Release();
         }
     }
 
@@ -588,19 +600,27 @@ public sealed partial class SwarmApplications(
         await store.FinishRemovalAsync(application, cancellation);
     }
 
-    public async Task ReconcileAsync(ILogger logger, CancellationToken cancellation)
+    public async Task ReconcileAsync(ILogger logger, CancellationToken cancellation, string? expectedSwarmId = null)
     {
         if (!await store.HasPendingAsync(cancellation))
             return;
 
-        await gate.Semaphore.WaitAsync(cancellation);
+        if ((await docker.GetInfoAsync(cancellation)).Swarm is not { LocalNodeState: "active", ControlAvailable: true })
+            return;
+
+        var swarm = await docker.GetSwarmAsync(cancellation);
+        if (expectedSwarmId is not null && !string.Equals(swarm.Id, expectedSwarmId, StringComparison.Ordinal))
+            return;
+
+        if (!await clusters.ContainsAsync(swarm.Id, cancellation, isRemote))
+            return;
+
+        var swarmGate = gate.ForSwarm(swarm.Id);
+        await swarmGate.WaitAsync(cancellation);
         try
         {
-            if ((await docker.GetInfoAsync(cancellation)).Swarm is not { LocalNodeState: "active", ControlAvailable: true })
-                return;
-
-            var swarm = await docker.GetSwarmAsync(cancellation);
-            if (!await clusters.ContainsAsync(swarm.Id, cancellation))
+            var liveSwarm = await docker.GetSwarmAsync(cancellation);
+            if (!string.Equals(liveSwarm.Id, expectedSwarmId ?? swarm.Id, StringComparison.Ordinal))
                 return;
 
             foreach (var application in await store.PendingAsync(swarm.Id, cancellation))
@@ -620,7 +640,7 @@ public sealed partial class SwarmApplications(
         }
         finally
         {
-            gate.Semaphore.Release();
+            swarmGate.Release();
         }
     }
 
@@ -789,10 +809,15 @@ public sealed partial class SwarmApplications(
 
 public sealed class ApplicationMutationGate : IDisposable
 {
-    public SemaphoreSlim Semaphore { get; } = new(1, 1);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _swarms = new(StringComparer.Ordinal);
+    public SemaphoreSlim ForSwarm(string swarmId) => _swarms.GetOrAdd(swarmId, static _ => new SemaphoreSlim(1, 1));
     public ConcurrentDictionary<(string SwarmId, string Name), Task> InFlightCreates { get; } = new();
     public ConcurrentDictionary<(string SwarmId, string ServiceId, string Key), DateTimeOffset?> RestartBaselines { get; } = new();
-    public void Dispose() => Semaphore.Dispose();
+    public void Dispose()
+    {
+        foreach (var semaphore in _swarms.Values)
+            semaphore.Dispose();
+    }
 }
 
 

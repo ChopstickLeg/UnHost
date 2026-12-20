@@ -39,6 +39,24 @@ async function mountAt(path = '/') {
 }
 
 describe('operator UI integration', () => {
+  it('keeps application and route requests on the remote swarm across navigation', async () => {
+    session.value = { kind: 'signed-in', operator: { email } }
+    fetchMock.mockResolvedValueOnce(json([]))
+    const { wrapper } = await mountAt('/remote-swarms/eu/swarm-a/applications')
+    const routes = wrapper.get('a[href="/remote-swarms/eu/swarm-a/routes"]')
+    fetchMock.mockResolvedValueOnce(json([{
+      id: 'app', name: 'site', managed: true, kind: 'web', image: 'nginx', digest: null,
+      desiredReplicas: 1, runningReplicas: 1, rolloutStatus: 'running', rolloutMessage: null, taskErrors: [],
+    }])).mockResolvedValueOnce(json({ configured: false, dnsAddresses: [] }))
+    await routes.trigger('click')
+    await flushPromises()
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      '/api/agents/eu/docker/services?swarmId=swarm-a',
+      '/api/agents/eu/docker/services?swarmId=swarm-a',
+      '/api/agents/eu/caddy/site?swarmId=swarm-a',
+    ])
+  })
+
   it('publishes a web route, shows probe errors and confirms removal', async () => {
     const web = {
       id: 'app', name: 'site', managed: true, kind: 'web', image: 'nginx', digest: null,

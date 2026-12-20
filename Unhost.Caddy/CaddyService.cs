@@ -64,6 +64,9 @@ public sealed class CaddyService : IDisposable
         return await ReadAsync(response, Json.JsonElement, cancellationToken);
     }
 
+    public Task<HttpResponseMessage> SendRawAsync(HttpRequestMessage request, CancellationToken cancellationToken = default) =>
+        _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+
     public async Task<CaddyRoute> GetRouteAsync(string id, CancellationToken cancellationToken = default)
     {
         using var response = await _http.GetAsync(IdPath(id), cancellationToken);
