@@ -293,10 +293,10 @@ public sealed class AgentEnrollmentStore(UnhostDbContext context) : IAgentEnroll
 
             // Only block if LocalSwarms marks this Swarm as owned by the local control-plane cluster.
             // Previously remote-owned Swarms whose agent was revoked/removed can be reclaimed by a new agent.
-            var existingSwarm = await database.LocalSwarms
+            var ownedByLocalCluster = await database.LocalSwarms
                 .AsNoTracking()
-                .FirstOrDefaultAsync(s => s.Id == targetSwarm, cancellation);
-            if (existingSwarm is { IsRemote: false })
+                .AnyAsync(s => s.Id == targetSwarm && !s.IsRemote, cancellation);
+            if (ownedByLocalCluster)
             {
                 return false;
             }
