@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { workspaceLink, type SwarmTarget } from '@/lib/target'
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Check, Copy, RefreshCw, Plus, Waypoints } from '@lucide/vue'
 import ApplicationLogs from './ApplicationLogs.vue'
 import { Button } from '@/components/ui/button'
@@ -8,11 +8,12 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
   ApplicationRequestError, deployApplication, inspectApplication, listApplications, removeApplication,
-  restartApplication, scaleApplication,
+  restartApplication, scaleApplication, updateApplicationImage,
 } from '@/lib/applications'
 import type { Application, ApplicationKind } from '@/lib/applications'
 import { copyText } from '@/lib/clipboard'
 import type { LocalCluster } from '@/lib/cluster'
+import { listRegistries, type RegistryCredential } from '@/lib/registries'
 
 const props = defineProps<{ swarmId: SwarmTarget; cluster: LocalCluster | null }>()
 const applications = ref<Application[]>([])
@@ -30,25 +31,40 @@ const deployOpen = ref(false)
 const inspectMissing = ref(false)
 const name = ref('')
 const image = ref('')
+const registryCredentialId = ref('')
+const registries = ref<RegistryCredential[]>([])
+const registriesError = ref('')
 const kinds: ApplicationKind[] = ['web', 'worker']
 const kind = ref<ApplicationKind>('web')
 const replicas = ref<string | number>(1)
 const desired = ref<string | number>('')
+const updateOpen = ref(false)
+const updateImage = ref('')
+const updateRegistryId = ref('')
+const updateVersion = ref<number | null>(null)
+const updating = ref(false)
+const updateError = ref('')
 const pending = ref(false)
 const confirming = ref(false)
 const restartKeys = new Map<string, string>()
 const retryingRestart = ref(false)
-const busy = computed(() => pending.value || deploying.value)
+const busy = computed(() => pending.value || deploying.value || updating.value)
+const selectedRegistry = computed(() => {
+  const id = selected.value?.registryCredentialId
+  return id ? registries.value.find(item => item.id === id) ?? null : null
+})
 const hasLiveService = computed(() => {
   const status = selected.value?.rolloutStatus
   return status !== 'pending' && status !== 'missing' && status !== 'removing'
 })
 let listRequest: AbortController | undefined
 let inspectRequest: AbortController | undefined
+let registriesRequest: AbortController | undefined
 let active = true
 let hasLoaded = false
 let copyTimer: ReturnType<typeof setTimeout> | undefined
 let copyAttempt = 0
+let updateFormAttempt = 0
 let pollTimer: ReturnType<typeof setTimeout> | undefined
 
 function clearCopiedState() {
@@ -100,6 +116,21 @@ function onVisibilityChange() {
   }
 }
 
+async function refreshRegistries() {
+  registriesRequest?.abort()
+  const request = new AbortController()
+  registriesRequest = request
+  registriesError.value = ''
+  try {
+    const items = await listRegistries(request.signal)
+    if (!request.signal.aborted && active) registries.value = items
+  } catch (cause) {
+    if (!request.signal.aborted && active) {
+      registriesError.value = message(cause)
+    }
+  }
+}
+
 async function refreshList(silent = false) {
   listRequest?.abort()
   const request = new AbortController()
@@ -129,6 +160,8 @@ async function inspect(id: string, silent = false) {
     selectedId.value = id
     selected.value = null
     confirming.value = false
+    updateOpen.value = false
+    updateError.value = ''
     actionError.value = ''
     clearCopiedState()
     desired.value = ''
@@ -145,6 +178,19 @@ async function inspect(id: string, silent = false) {
     }
     if (selectedId.value === id && application.id !== id) {
       selectedId.value = application.id
+    }
+    if (!silent) {
+      if (application.registryCredentialId && !registries.value.some(r => r.id === application.registryCredentialId)) {
+        void refreshRegistries()
+      }
+      if (updateOpen.value) {
+        if (application.version !== updateVersion.value) {
+          updateImage.value = application.image ?? ''
+          updateRegistryId.value = application.registryCredentialId ?? ''
+          updateVersion.value = application.version ?? null
+        }
+        updateError.value = ''
+      }
     }
     selected.value = application
   } catch (cause) {
@@ -164,6 +210,8 @@ function clearSelection() {
   selectedId.value = null
   selected.value = null
   confirming.value = false
+  updateOpen.value = false
+  updateError.value = ''
   inspecting.value = false
   inspectError.value = ''
   inspectMissing.value = false
@@ -182,6 +230,7 @@ async function refresh(silent = false) {
 
 document.addEventListener('visibilitychange', onVisibilityChange)
 watch(() => props.cluster, () => { void refresh() }, { immediate: true })
+onMounted(() => { void refreshRegistries() })
 onBeforeUnmount(() => {
   active = false
   clearTimeout(pollTimer)
@@ -189,6 +238,7 @@ onBeforeUnmount(() => {
   clearCopiedState()
   listRequest?.abort()
   inspectRequest?.abort()
+  registriesRequest?.abort()
 })
 
 async function deploy() {
@@ -196,17 +246,22 @@ async function deploy() {
   deployError.value = ''
   const count = replicaCount(replicas.value)
   if (count === null || !name.value.trim() || !image.value.trim()) {
-    deployError.value = 'Enter an application name, a public image reference, and a non-negative whole number of replicas.'
+    deployError.value = 'Enter an application name, an image reference, and a non-negative whole number of replicas.'
     return
   }
   deploying.value = true
   try {
     const id = await deployApplication(props.swarmId, {
-      name: name.value.trim(), image: image.value.trim(), kind: kind.value, replicas: count,
+      name: name.value.trim(),
+      image: image.value.trim(),
+      kind: kind.value,
+      replicas: count,
+      registryCredentialId: registryCredentialId.value || null,
     })
     if (!active) return
     name.value = ''
     image.value = ''
+    registryCredentialId.value = ''
     replicas.value = 1
     deployOpen.value = false
     await Promise.all([refreshList(), inspect(id)])
@@ -216,6 +271,71 @@ async function deploy() {
     deployError.value = message(cause)
   } finally {
     deploying.value = false
+  }
+}
+
+async function toggleUpdateImage() {
+  if (!selected.value) return
+  updateOpen.value = !updateOpen.value
+  updateError.value = ''
+  const attempt = ++updateFormAttempt
+  if (updateOpen.value) {
+    const openedForId = selected.value.id
+    updateImage.value = selected.value.image ?? ''
+    updateVersion.value = selected.value.version ?? null
+    const linkedId = selected.value.registryCredentialId ?? ''
+    updateRegistryId.value = linkedId
+    if (!registries.value.length || registriesError.value || (linkedId && !registries.value.some(r => r.id === linkedId))) {
+      await refreshRegistries()
+    }
+    if (
+      active &&
+      attempt === updateFormAttempt &&
+      updateOpen.value &&
+      selected.value?.id === openedForId &&
+      updateRegistryId.value === linkedId &&
+      linkedId &&
+      !registriesError.value &&
+      !registries.value.some(r => r.id === linkedId)
+    ) {
+      updateRegistryId.value = ''
+    }
+  } else {
+    updateVersion.value = null
+  }
+}
+
+async function submitImageUpdate() {
+  const application = selected.value
+  if (!application?.managed || busy.value || inspecting.value) return
+  updateError.value = ''
+  const nextImage = updateImage.value.trim()
+  if (!nextImage) {
+    updateError.value = 'Enter an image reference.'
+    return
+  }
+  const version = updateVersion.value ?? application.version
+  if (version === null || version === undefined) {
+    updateError.value = 'Refresh the application before updating its image.'
+    return
+  }
+  updating.value = true
+  try {
+    await updateApplicationImage(
+      props.swarmId,
+      application.id,
+      version,
+      nextImage,
+      updateRegistryId.value || null,
+    )
+    if (!active) return
+    updateOpen.value = false
+    updateVersion.value = null
+    await refresh()
+  } catch (cause) {
+    if (active) updateError.value = message(cause)
+  } finally {
+    updating.value = false
   }
 }
 
@@ -321,8 +441,8 @@ function statusColor(status: string | null) {
             <Input id="application-name" v-model="name" placeholder="my-app" required :disabled="busy" />
           </div>
           <div class="space-y-2">
-            <Label for="application-image">Public image reference</Label>
-            <Input id="application-image" v-model="image" class="font-mono" placeholder="nginx:stable"
+            <Label for="application-image">Image reference</Label>
+            <Input id="application-image" v-model="image" class="font-mono" placeholder="nginx:stable or ghcr.io/org/app:1.0"
               required :disabled="busy" />
           </div>
           <div class="space-y-2">
@@ -340,6 +460,29 @@ function statusColor(status: string | null) {
             <Input id="application-replicas" v-model="replicas" type="number" min="0" step="1" required
               class="tabular-nums" :disabled="busy" />
           </div>
+        </div>
+        <div class="grid gap-2 sm:max-w-md">
+          <div class="flex items-center justify-between gap-2">
+            <Label for="application-registry">Registry credential</Label>
+            <RouterLink :to="{ name: 'registries' }" class="text-xs text-muted-foreground underline hover:text-foreground">
+              Manage registries
+            </RouterLink>
+          </div>
+          <select
+            id="application-registry"
+            v-model="registryCredentialId"
+            :disabled="busy"
+            class="h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm text-foreground shadow-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-60"
+          >
+            <option value="">Public (no credential)</option>
+            <option v-for="registry in registries" :key="registry.id" :value="registry.id">
+              {{ registry.name }} ({{ registry.serverAddress }})
+            </option>
+          </select>
+          <p v-if="registriesError" role="alert" class="flex items-center gap-2 text-xs text-red-300">
+            <span>Could not load saved registries: {{ registriesError }}</span>
+            <button type="button" class="underline hover:text-foreground" @click="refreshRegistries">Retry</button>
+          </p>
         </div>
         <p v-if="deployError" role="alert" class="text-sm text-red-300">{{ deployError }}</p>
         <Button type="submit" :disabled="busy">{{ deploying ? 'Deploying…' : 'Deploy application' }}</Button>
@@ -406,6 +549,10 @@ function statusColor(status: string | null) {
               </dd>
               <dd v-if="copyStatus" role="status" class="text-xs text-muted-foreground">{{ copyStatus }}</dd>
             </div>
+            <div v-if="selectedRegistry" class="min-w-0">
+              <dt class="text-muted-foreground">Registry credential</dt>
+              <dd class="truncate text-xs">{{ selectedRegistry.name }} (<span class="font-mono">{{ selectedRegistry.serverAddress }}</span>)</dd>
+            </div>
           </dl>
           <p v-if="selected.rolloutMessage" class="text-sm break-words text-muted-foreground">{{ selected.rolloutMessage }}</p>
 
@@ -431,6 +578,9 @@ function statusColor(status: string | null) {
               <Button v-if="hasLiveService" variant="outline" :disabled="busy || inspecting" @click="mutate('restart')">
                 {{ retryingRestart ? 'Retry restart' : 'Restart' }}
               </Button>
+              <Button v-if="hasLiveService" variant="outline" :aria-expanded="updateOpen" :disabled="busy || inspecting" @click="toggleUpdateImage">
+                {{ updateOpen ? 'Cancel image update' : 'Update image' }}
+              </Button>
               <Button v-if="hasLiveService && selected.kind === 'web'" variant="outline" as-child>
                 <RouterLink :to="workspaceLink(swarmId, 'routes', selected.name)">
                   <Waypoints aria-hidden="true" /> Public route
@@ -439,6 +589,37 @@ function statusColor(status: string | null) {
               <Button v-if="!confirming" id="remove-application" variant="ghost" class="text-red-300 sm:ml-auto" :disabled="busy || inspecting"
                 @click="openRemoveConfirmation">Remove</Button>
             </div>
+            <form v-if="updateOpen && hasLiveService" aria-label="Update application image" class="space-y-3 rounded-lg border border-border bg-muted/30 p-4" @submit.prevent="submitImageUpdate">
+              <div class="grid gap-3 sm:grid-cols-2">
+                <div class="space-y-1.5">
+                  <Label for="update-image">Replacement image reference</Label>
+                  <Input id="update-image" v-model="updateImage" class="font-mono" placeholder="ghcr.io/org/app:2.0" required :disabled="busy" />
+                </div>
+                <div class="space-y-1.5">
+                  <Label for="update-registry">Registry credential</Label>
+                  <select
+                    id="update-registry"
+                    v-model="updateRegistryId"
+                    :disabled="busy"
+                    class="h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm text-foreground shadow-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-60"
+                  >
+                    <option value="">Public (no credential)</option>
+                    <option v-for="registry in registries" :key="registry.id" :value="registry.id">
+                      {{ registry.name }} ({{ registry.serverAddress }})
+                    </option>
+                  </select>
+                  <p v-if="registriesError" role="alert" class="flex items-center gap-2 text-xs text-red-300">
+                    <span>Could not load saved registries: {{ registriesError }}</span>
+                    <button type="button" class="underline hover:text-foreground" @click="refreshRegistries">Retry</button>
+                  </p>
+                </div>
+              </div>
+              <p v-if="updateError" role="alert" class="text-sm text-red-300">{{ updateError }}</p>
+              <div class="flex flex-wrap items-center gap-2">
+                <Button type="submit" size="sm" :disabled="busy">{{ updating ? 'Updating image…' : 'Apply image update' }}</Button>
+                <Button type="button" variant="ghost" size="sm" :disabled="busy" @click="toggleUpdateImage">Cancel</Button>
+              </div>
+            </form>
             <div v-if="confirming" class="flex flex-wrap items-center gap-2">
               <p class="text-sm break-all text-muted-foreground">Remove {{ selected.name }} from this Swarm cluster?</p>
               <Button variant="outline" class="text-red-300" :disabled="busy || inspecting" @click="mutate('remove')">Confirm removal</Button>

@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.AspNetCore.Server.Kestrel.Https;
+using Unhost.API;
 using Unhost.API.Agents;
 using Unhost.Application;
 using Unhost.API.Endpoints;
@@ -127,9 +128,27 @@ builder.Services.AddSingleton(_ => string.IsNullOrWhiteSpace(caddyAdminAddress)
     : new CaddyService(caddyAdminAddress));
 builder.Services.AddSingleton<SwarmInitialization>();
 builder.Services.AddSingleton<ServiceLogStreams>();
+builder.Services.AddSingleton<IRegistrySecretProtector, DataProtectionRegistrySecretProtector>();
+builder.Services.AddSingleton<IRegistryValidator>(_ => new RegistryValidator(new HttpClient(new SocketsHttpHandler
+{
+    AllowAutoRedirect = false,
+    UseCookies = false,
+    PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+})
+{
+    Timeout = TimeSpan.FromSeconds(15)
+}));
+builder.Services.AddScoped<RegistryCredentials>();
 builder.Services.AddScoped<ClusterOperations>();
 builder.Services.AddScoped<IngressRoutes>();
-builder.Services.AddScoped<SwarmApplications>();
+builder.Services.AddScoped(sp => new SwarmApplications(
+    sp.GetRequiredService<DockerService>(),
+    sp.GetRequiredService<ILocalSwarmStore>(),
+    sp.GetRequiredService<ISwarmApplicationStore>(),
+    sp.GetRequiredService<ApplicationMutationGate>(),
+    sp.GetRequiredService<CaddyService>(),
+    isRemote: false,
+    registries: sp.GetRequiredService<RegistryCredentials>()));
 builder.Services.AddSingleton<ApplicationMutationGate>();
 builder.Services.AddHostedService<SwarmApplicationReconciler>();
 
@@ -186,6 +205,7 @@ apiEndpoints.MapStatusEndpoints();
 apiEndpoints.MapDockerEndpoints();
 apiEndpoints.MapCaddyEndpoints();
 apiEndpoints.MapAgentEndpoints();
+apiEndpoints.MapRegistryEndpoints();
 
 if (configuredAgentGrpcPort is not null)
 {

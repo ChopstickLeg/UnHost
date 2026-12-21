@@ -28,15 +28,12 @@ public static partial class SwarmServices
     public static bool HasNetworkAttachment(DockerServiceListItem service, string network) =>
         (service.Spec.TaskTemplate?.Networks ?? service.Spec.Networks)?.Any(item => item.Target == network) == true;
 
-    public static async Task RemoveIngressAliasAsync(this DockerService docker, string serviceId, string? network, bool removeEmptyAttachment, string alias, CancellationToken cancellation)
+    public static DockerServiceSpec? RemoveIngressAliasFromSpec(
+        DockerServiceSpec spec, string? network, bool removeEmptyAttachment, string alias)
     {
-        var service = await docker.InspectIfPresentAsync(serviceId, cancellation);
-        if (service?.Version is null)
-            return;
-
-        var current = service.Spec.TaskTemplate?.Networks ?? service.Spec.Networks;
+        var current = spec.TaskTemplate?.Networks ?? spec.Networks;
         if (current is null)
-            return;
+            return null;
 
         var updated = new List<DockerNetworkAttachmentConfig>(current.Length);
         var changed = false;
@@ -55,20 +52,36 @@ public static partial class SwarmServices
         }
 
         if (!changed)
-            return;
+            return null;
 
-        await docker.UpdateServiceAsync(service.Id, service.Version.Index, service.Spec with
+        return spec with
         {
             Networks = null,
-            TaskTemplate = (service.Spec.TaskTemplate ?? new()) with
+            TaskTemplate = (spec.TaskTemplate ?? new()) with
             {
                 Networks = updated.Count > 0 ? updated.ToArray() : null
             }
-        }, registryAuthFrom: "spec", cancellationToken: cancellation);
+        };
+    }
+
+    public static async Task RemoveIngressAliasAsync(this DockerService docker, string serviceId, string? network, bool removeEmptyAttachment, string alias, CancellationToken cancellation)
+    {
+        var service = await docker.InspectIfPresentAsync(serviceId, cancellation);
+        if (service?.Version is null)
+            return;
+
+        if (RemoveIngressAliasFromSpec(service.Spec, network, removeEmptyAttachment, alias) is not { } updatedSpec)
+            return;
+
+        await docker.UpdateServiceAsync(service.Id, service.Version.Index, updatedSpec,
+            registryAuthFrom: "spec", cancellationToken: cancellation);
     }
 
     public static DockerNetworkAttachmentConfig? IngressAttachment(DockerServiceListItem service, string alias) =>
-        (service.Spec.TaskTemplate?.Networks ?? service.Spec.Networks)?
+        IngressAttachment(service.Spec, alias);
+
+    public static DockerNetworkAttachmentConfig? IngressAttachment(DockerServiceSpec spec, string alias) =>
+        (spec.TaskTemplate?.Networks ?? spec.Networks)?
             .FirstOrDefault(item => item.Aliases?.Contains(alias) == true);
 
     public static DockerServiceSpec AttachIngress(DockerServiceSpec spec, DockerNetworkAttachmentConfig ingress) =>
@@ -171,7 +184,13 @@ public static partial class SwarmServices
         };
     }
 
-    public static async Task<DockerServiceSpec> PinImageAsync(this DockerService docker, DockerServiceSpec spec, string? registryAuth, CancellationToken cancellation)
+    public static async Task<DockerServiceSpec> PinImageAsync(
+        this DockerService docker,
+        DockerServiceSpec spec,
+        string? registryAuth,
+        CancellationToken cancellation,
+        string? credentialName = null,
+        bool verifyDigest = false)
     {
         var task = spec.TaskTemplate!;
         var container = task.ContainerSpec!;
@@ -180,16 +199,23 @@ public static partial class SwarmServices
             throw new DockerOperationException(400, "Enter a valid registry image reference, such as nginx:stable.");
 
         var digest = reference.Groups["digest"].Value;
-        if (digest.Length == 0)
+        if (digest.Length == 0 || verifyDigest)
         {
             try
             {
-                digest = (await docker.InspectDistributionAsync(container.Image!, cancellation, registryAuth)).Descriptor.Digest;
+                var resolvedDigest = (await docker.InspectDistributionAsync(container.Image!, cancellation, registryAuth)).Descriptor.Digest;
+                if (!Sha256Digest().IsMatch(resolvedDigest))
+                    throw new DockerOperationException(502, "The registry did not return a valid SHA-256 image digest.");
+
+                if (digest.Length > 0 && !string.Equals(resolvedDigest, digest, StringComparison.OrdinalIgnoreCase))
+                    throw new DockerOperationException(502, "The registry returned a different digest than the requested pinned image.");
+
+                digest = resolvedDigest;
             }
             catch (HttpRequestException error) when (error.StatusCode is { } status)
             {
-                var code = (int)status is 400 or 401 or 403 or 404 ? 422 : (int)status >= 500 ? 502 : (int)status;
-                throw new DockerOperationException(code, $"Could not resolve the image. Verify the registry, repository, tag and registry access. Docker reported: {error.Message}");
+                var (code, message) = ClassifyImageResolutionError(container.Image!, status, error.Message, registryAuth, credentialName);
+                throw new DockerOperationException(code, message);
             }
             catch (JsonException)
             {
@@ -204,6 +230,76 @@ public static partial class SwarmServices
         {
             TaskTemplate = task with { ContainerSpec = container with { Image = $"{reference.Groups["repository"].Value}@{digest}" } }
         };
+    }
+
+    private static (int StatusCode, string Message) ClassifyImageResolutionError(
+        string image,
+        HttpStatusCode status,
+        string dockerMessage,
+        string? registryAuth,
+        string? credentialName)
+    {
+        var isAuthError = status == HttpStatusCode.Unauthorized ||
+            dockerMessage.Contains("unauthorized", StringComparison.OrdinalIgnoreCase) ||
+            dockerMessage.Contains("authentication required", StringComparison.OrdinalIgnoreCase) ||
+            dockerMessage.Contains("invalid username", StringComparison.OrdinalIgnoreCase) ||
+            dockerMessage.Contains("incorrect username", StringComparison.OrdinalIgnoreCase) ||
+            dockerMessage.Contains("token expired", StringComparison.OrdinalIgnoreCase);
+
+        if (isAuthError)
+        {
+            if (!string.IsNullOrWhiteSpace(credentialName))
+            {
+                return (422, $"Registry authentication failed using saved credential '{credentialName}'. The credential may be expired, revoked, or incorrect. Update it in Registries and try again.");
+            }
+
+            if (!string.IsNullOrEmpty(registryAuth))
+            {
+                return (422, "Registry authentication failed. The supplied credentials may be expired, revoked, or incorrect.");
+            }
+
+            return (422, $"Registry authentication is required to resolve '{image}'. Select a saved registry credential and try again.");
+        }
+
+        var isForbidden = status == HttpStatusCode.Forbidden ||
+            dockerMessage.Contains("denied", StringComparison.OrdinalIgnoreCase) ||
+            dockerMessage.Contains("forbidden", StringComparison.OrdinalIgnoreCase);
+
+        if (isForbidden)
+        {
+            if (!string.IsNullOrWhiteSpace(credentialName))
+            {
+                return (422, $"Registry denied access to '{image}' using saved credential '{credentialName}'. Verify that the credential has pull permissions for this repository.");
+            }
+
+            return (422, $"Registry denied access to '{image}'. If this is a private image, select a saved registry credential with pull permissions.");
+        }
+
+        var isNotFound = status == HttpStatusCode.NotFound ||
+            dockerMessage.Contains("not found", StringComparison.OrdinalIgnoreCase) ||
+            dockerMessage.Contains("manifest unknown", StringComparison.OrdinalIgnoreCase) ||
+            dockerMessage.Contains("name unknown", StringComparison.OrdinalIgnoreCase);
+
+        if (isNotFound)
+        {
+            var reason = dockerMessage.Contains("manifest unknown", StringComparison.OrdinalIgnoreCase)
+                ? " (manifest unknown)"
+                : "";
+            if (!string.IsNullOrWhiteSpace(credentialName))
+            {
+                return (422, $"Image '{image}' was not found{reason} using saved credential '{credentialName}'. Verify the repository, tag, and that the credential has access to it.");
+            }
+
+            return (422, $"Image '{image}' was not found{reason}. Verify the registry, repository, and tag, or select a saved registry credential if the image is private.");
+        }
+
+        if ((int)status >= 500)
+        {
+            return (502, $"Could not resolve image '{image}' because the registry or Docker daemon returned an upstream error (HTTP {(int)status}). Try again later.");
+        }
+
+        var fallbackCode = (int)status is 400 or 401 or 403 or 404 ? 422 : (int)status;
+        return (fallbackCode, $"Could not resolve image '{image}'. Verify the registry, repository, tag, and registry access.");
     }
 
     [GeneratedRegex(@"\A(?<repository>(?:(?:[A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:]+\])(?::[0-9]+)?/)?[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*)(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@(?<digest>sha256:[0-9a-f]{64}))?\z", RegexOptions.NonBacktracking | RegexOptions.CultureInvariant)]

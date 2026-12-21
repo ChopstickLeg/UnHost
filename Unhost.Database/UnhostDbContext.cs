@@ -14,6 +14,7 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
     public DbSet<SwarmRestart> SwarmRestarts => Set<SwarmRestart>();
     public DbSet<AgentJoinToken> AgentJoinTokens => Set<AgentJoinToken>();
     public DbSet<RemoteAgent> RemoteAgents => Set<RemoteAgent>();
+    public DbSet<RegistryCredential> RegistryCredentials => Set<RegistryCredential>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -29,6 +30,12 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
             application.ToTable("SwarmApplications");
             application.HasKey(x => new { x.SwarmId, x.Name });
             application.HasOne<LocalSwarm>().WithMany().HasForeignKey(x => x.SwarmId).OnDelete(DeleteBehavior.NoAction);
+            application.HasOne<RegistryCredential>().WithMany().HasForeignKey(x => x.RegistryCredentialId).OnDelete(DeleteBehavior.Restrict);
+            application.HasOne<RegistryCredential>().WithMany().HasForeignKey(x => x.PreviousRegistryCredentialId).OnDelete(DeleteBehavior.Restrict);
+            application.HasOne<RegistryCredential>().WithMany().HasForeignKey(x => x.PendingRegistryCredentialId).OnDelete(DeleteBehavior.Restrict);
+            application.HasIndex(x => x.RegistryCredentialId);
+            application.HasIndex(x => x.PreviousRegistryCredentialId);
+            application.HasIndex(x => x.PendingRegistryCredentialId);
         });
 
         modelBuilder.Entity<SwarmRestart>(restart =>
@@ -70,6 +77,14 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
             agent.HasIndex(x => x.SwarmId)
                 .IsUnique()
                 .HasFilter("\"SwarmId\" IS NOT NULL AND \"RevokedAt\" IS NULL");
+        });
+
+        modelBuilder.Entity<RegistryCredential>(credential =>
+        {
+            credential.ToTable("RegistryCredentials");
+            credential.HasKey(x => x.Id);
+            credential.Property(x => x.Id).ValueGeneratedNever();
+            credential.HasIndex(x => x.Name).IsUnique();
         });
     }
 }

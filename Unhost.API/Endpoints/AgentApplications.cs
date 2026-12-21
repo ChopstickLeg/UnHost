@@ -23,6 +23,7 @@ internal static partial class Agents
         [property: FromServices] ILocalSwarmStore SwarmStore,
         [property: FromServices] ISwarmApplicationStore ApplicationStore,
         [property: FromServices] ApplicationMutationGate Gate,
+        [property: FromServices] RegistryCredentials Registries,
         [property: FromServices] ILogger<SwarmApplications> Logger,
         CancellationToken Cancellation);
 
@@ -47,9 +48,10 @@ internal static partial class Agents
 
         group.MapPost("/docker/service/{id}/update", ([AsParameters] Target target, string id,
             [FromQuery] ulong version, [FromQuery] string? registryAuthFrom, [FromQuery] string? rollback,
+            [FromQuery] string? registryCredentialId,
             [FromHeader(Name = "X-Registry-Auth")] string? auth, [FromBody] Unhost.Docker.Models.DockerServiceSpec spec) =>
             RunApps(target, async (apps, swarm, ct) =>
-                TypedResults.Ok(await apps.UpdateAsync(swarm, id, version, spec, registryAuthFrom, rollback, auth, ct))));
+                TypedResults.Ok(await apps.UpdateAsync(swarm, id, version, spec, registryAuthFrom, rollback, auth, ct, registryCredentialId))));
 
         group.MapPost("/docker/service/{id}/scale", ([AsParameters] Target target, string id,
             ScaleApplicationRequest request) =>
@@ -140,7 +142,7 @@ internal static partial class Agents
                 return Results.Problem($"Swarm '{target.SwarmId}' is owned by a different cluster.", statusCode: 409);
             }
 
-            var apps = new SwarmApplications(docker, target.SwarmStore, target.ApplicationStore, target.Gate, caddy, isRemote: true);
+            var apps = new SwarmApplications(docker, target.SwarmStore, target.ApplicationStore, target.Gate, caddy, isRemote: true, registries: target.Registries);
             await apps.CheckClusterAsync(target.SwarmId, target.Cancellation);
 
             var routes = new IngressRoutes(

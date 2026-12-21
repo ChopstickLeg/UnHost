@@ -33,4 +33,9 @@ namespace Unhost.API.Endpoints;
 [JsonSerializable(typeof(AgentSummaryResponse[]))]
 [JsonSerializable(typeof(AgentPingResponse))]
 [JsonSerializable(typeof(RemoteSwarmSetupResponse))]
+[JsonSerializable(typeof(CreateRegistryCredentialRequest))]
+[JsonSerializable(typeof(UpdateRegistryCredentialRequest))]
+[JsonSerializable(typeof(RegistryCredentialResponse))]
+[JsonSerializable(typeof(RegistryCredentialResponse[]))]
+[JsonSerializable(typeof(RegistryValidationResponse))]
 internal partial class AppJsonSerializerContext : JsonSerializerContext;

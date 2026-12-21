@@ -20,6 +20,7 @@ public static class DatabaseRegistration
         services.AddScoped<ILocalSwarmStore, LocalSwarmStore>();
         services.AddScoped<ISwarmApplicationStore, SwarmApplicationStore>();
         services.AddScoped<IAgentEnrollmentStore, AgentEnrollmentStore>();
+        services.AddScoped<IRegistryCredentialStore, RegistryCredentialStore>();
         return connectionString;
     }
 }

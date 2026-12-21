@@ -52,7 +52,12 @@ public sealed class SwarmApplicationStore(UnhostDbContext context) : ISwarmAppli
         var database = context;
         var cancellation = cancellationToken;
         return database.SwarmApplications
-            .AnyAsync(application => application.ServiceId == null || application.Removing, cancellation);
+            .AnyAsync(application =>
+                application.ServiceId == null ||
+                application.Removing ||
+                application.PreviousRegistryCredentialId != null ||
+                application.PendingRegistryCredentialId != null ||
+                application.PendingUpdateVersion != null, cancellation);
     }
 
     public Task<SwarmApplication[]> PendingAsync(string swarmId, CancellationToken cancellationToken)
@@ -61,13 +66,24 @@ public sealed class SwarmApplicationStore(UnhostDbContext context) : ISwarmAppli
         var cluster = swarmId;
         var cancellation = cancellationToken;
         return database.SwarmApplications.Where(application =>
-            application.SwarmId == cluster && (application.ServiceId == null || application.Removing))
+            application.SwarmId == cluster &&
+            (application.ServiceId == null ||
+             application.Removing ||
+             application.PreviousRegistryCredentialId != null ||
+             application.PendingRegistryCredentialId != null ||
+             application.PendingUpdateVersion != null))
             .ToArrayAsync(cancellation);
     }
 
     public void Add(SwarmApplication application) => context.Add(application);
 
     public void Remove(SwarmApplication application) => context.Remove(application);
+
+    public Task<SwarmApplication?> ReloadAsync(SwarmApplication application, CancellationToken cancellationToken)
+    {
+        context.Entry(application).State = EntityState.Detached;
+        return FindAsync(application.SwarmId, application.Name, cancellationToken);
+    }
 
     public Task SaveAsync(CancellationToken cancellationToken) => context.SaveChangesAsync(cancellationToken);
 

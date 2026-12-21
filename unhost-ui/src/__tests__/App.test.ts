@@ -41,7 +41,7 @@ async function mountAt(path = '/') {
 describe('operator UI integration', () => {
   it('keeps application and route requests on the remote swarm across navigation', async () => {
     session.value = { kind: 'signed-in', operator: { email } }
-    fetchMock.mockResolvedValueOnce(json([]))
+    fetchMock.mockResolvedValueOnce(json([])).mockResolvedValueOnce(json([]))
     const { wrapper } = await mountAt('/remote-swarms/eu/swarm-a/applications')
     const routes = wrapper.get('a[href="/remote-swarms/eu/swarm-a/routes"]')
     fetchMock.mockResolvedValueOnce(json([{
@@ -52,6 +52,7 @@ describe('operator UI integration', () => {
     await flushPromises()
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
       '/api/agents/eu/docker/services?swarmId=swarm-a',
+      '/api/registries',
       '/api/agents/eu/docker/services?swarmId=swarm-a',
       '/api/agents/eu/caddy/site?swarmId=swarm-a',
     ])
@@ -158,23 +159,23 @@ describe('operator UI integration', () => {
     if (!importButton) throw new Error('Missing import action')
     const imported = { ...manager, imported: true }
     fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }))
-      .mockResolvedValueOnce(json(imported)).mockResolvedValueOnce(json([]))
+      .mockResolvedValueOnce(json(imported)).mockResolvedValueOnce(json([])).mockResolvedValueOnce(json([]))
     await importButton.trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('No applications or external services')
-    expect(fetchMock).toHaveBeenLastCalledWith('/api/docker/services?swarmId=swarm', expect.anything())
+    expect(fetchMock).toHaveBeenCalledWith('/api/docker/services?swarmId=swarm', expect.anything())
 
     fetchMock.mockResolvedValueOnce(json(imported)).mockResolvedValueOnce(json([]))
     await clusterPanel.get('button').trigger('click')
     await flushPromises()
-    expect(fetchMock).toHaveBeenCalledTimes(8)
+    expect(fetchMock).toHaveBeenCalledTimes(9)
     expect(fetchMock).toHaveBeenLastCalledWith('/api/docker/services?swarmId=swarm', expect.anything())
 
     fetchMock.mockResolvedValueOnce(json(disconnectedCluster))
     await clusterPanel.get('button').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('Initialize or import the local Swarm cluster below')
-    expect(fetchMock).toHaveBeenCalledTimes(9)
+    expect(fetchMock).toHaveBeenCalledTimes(10)
   })
 
   it('creates an account, signs in, and signs out through the real auth client', async () => {

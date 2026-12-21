@@ -52,6 +52,7 @@ internal sealed class SwarmApplicationReconciler(
                 var enrollmentStore = scope.ServiceProvider.GetRequiredService<IAgentEnrollmentStore>();
                 var swarmStore = scope.ServiceProvider.GetRequiredService<ILocalSwarmStore>();
                 var gate = scope.ServiceProvider.GetRequiredService<ApplicationMutationGate>();
+                var registries = scope.ServiceProvider.GetRequiredService<RegistryCredentials>();
 
                 var info = await session.Docker.GetInfoAsync(stoppingToken);
                 if (info.Swarm is not { LocalNodeState: "active", ControlAvailable: true })
@@ -65,7 +66,7 @@ internal sealed class SwarmApplicationReconciler(
                     continue;
                 }
 
-                var apps = new SwarmApplications(session.Docker, swarmStore, appStore, gate, session.Caddy, isRemote: true);
+                var apps = new SwarmApplications(session.Docker, swarmStore, appStore, gate, session.Caddy, isRemote: true, registries: registries);
                 await apps.ReconcileAsync(logger, stoppingToken, expectedSwarmId: swarm.Id);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
