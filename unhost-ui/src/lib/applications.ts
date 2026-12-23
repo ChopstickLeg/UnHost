@@ -16,12 +16,14 @@ export interface Application {
   managed: boolean
   kind: ApplicationKind | null
   image: string | null
+  version?: number | null
   digest: string | null
   desiredReplicas: number | null
   runningReplicas: number | null
   rolloutStatus: string | null
   rolloutMessage: string | null
   taskErrors: TaskError[] | null
+  registryCredentialId?: string | null
 }
 
 interface Deployment {
@@ -29,6 +31,7 @@ interface Deployment {
   kind: ApplicationKind
   image: string
   replicas: number
+  registryCredentialId?: string | null
 }
 
 export type LogEvent =
@@ -59,6 +62,8 @@ function isApplication(value: unknown): value is Application {
   return isObject(value) && typeof value.id === 'string' && typeof value.name === 'string' &&
     typeof value.managed === 'boolean' && (value.kind === 'web' || value.kind === 'worker' || value.kind === null) &&
     isNullableString(value.image) && isNullableString(value.digest) &&
+    (value.version === undefined || value.version === null || typeof value.version === 'number') &&
+    (value.registryCredentialId === undefined || isNullableString(value.registryCredentialId)) &&
     isReplicaCount(value.desiredReplicas) && isReplicaCount(value.runningReplicas) &&
     isNullableString(value.rolloutStatus) && isNullableString(value.rolloutMessage) &&
     (value.taskErrors === null || (Array.isArray(value.taskErrors) && value.taskErrors.every(isTaskError)))
@@ -72,10 +77,16 @@ export class ApplicationRequestError extends Error {
 
 async function applicationRequest(
   path: string, target: SwarmTarget, init?: RequestInit, tail?: number,
+  extraQuery?: Record<string, string>,
 ): Promise<Response> {
   const { prefix, swarmId } = swarmRequest(target)
   const query = new URLSearchParams({ swarmId })
   if (tail !== undefined) query.set('tail', String(tail))
+  if (extraQuery) {
+    for (const [key, value] of Object.entries(extraQuery)) {
+      query.set(key, value)
+    }
+  }
   const response = await request(prefix + 'docker/' + path + '?' + query, init, tail === undefined ? 60_000 : null)
   if (response.ok) return response
   if (response.status === 401) {
@@ -116,15 +127,39 @@ export async function inspectApplication(swarmId: SwarmTarget, id: string, signa
 }
 
 export async function deployApplication(swarmId: SwarmTarget, deployment: Deployment): Promise<string> {
-  const { name, kind, image, replicas } = deployment
-  const response = await applicationRequest('service', swarmId, postJson({
+  const { name, kind, image, replicas, registryCredentialId } = deployment
+  const body: Record<string, unknown> = {
     name, kind, image, mode: { replicated: { replicas } },
-  }))
+  }
+  if (registryCredentialId) {
+    body.registryCredentialId = registryCredentialId
+  }
+  const response = await applicationRequest('service', swarmId, postJson(body))
   const value: unknown = await response.json()
   if (!isObject(value) || typeof value.id !== 'string' || !value.id) {
     throw new Error('UnHost did not return the deployed application ID. Refresh the applications list.')
   }
   return value.id
+}
+
+export async function updateApplicationImage(
+  swarmId: SwarmTarget,
+  id: string,
+  version: number,
+  image: string,
+  registryCredentialId: string | null,
+): Promise<void> {
+  const extraQuery: Record<string, string> = {
+    version: String(version),
+    registryCredentialId: registryCredentialId ?? '',
+  }
+  await applicationRequest(
+    servicePath(id) + '/update',
+    swarmId,
+    postJson({ taskTemplate: { containerSpec: { image } } }),
+    undefined,
+    extraQuery,
+  )
 }
 
 export async function scaleApplication(swarmId: SwarmTarget, id: string, replicas: number): Promise<void> {

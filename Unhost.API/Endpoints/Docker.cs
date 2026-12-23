@@ -129,10 +129,11 @@ public static class Docker
 
     private static async Task<IResult> ModifyService(string id, [FromQuery] ulong version,
         [FromQuery] string? registryAuthFrom, [FromQuery] string? rollback,
+        [FromQuery] string? registryCredentialId,
         [FromHeader(Name = "X-Registry-Auth")] string? registryAuth, [FromBody] DockerServiceSpec spec,
         [FromServices] SwarmApplications applications, HttpContext context, CancellationToken cancellation) =>
         TypedResults.Ok(await applications.UpdateAsync(SelectedSwarm(context), id, version, spec, registryAuthFrom,
-            rollback, registryAuth, cancellation));
+            rollback, registryAuth, cancellation, registryCredentialId));
 
     private static async Task<IResult> ScaleService(string id, [FromBody] ScaleApplicationRequest request,
         [FromServices] SwarmApplications applications, HttpContext context, CancellationToken cancellation)

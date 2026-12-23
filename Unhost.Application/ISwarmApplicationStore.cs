@@ -14,6 +14,7 @@ public interface ISwarmApplicationStore
     Task<SwarmApplication[]> PendingAsync(string swarmId, CancellationToken cancellationToken);
     void Add(SwarmApplication application);
     void Remove(SwarmApplication application);
+    Task<SwarmApplication?> ReloadAsync(SwarmApplication application, CancellationToken cancellationToken);
     Task SaveAsync(CancellationToken cancellationToken);
     Task<ulong> MaxRestartForceUpdateAsync(
         string swarmId, string serviceId, CancellationToken cancellationToken);

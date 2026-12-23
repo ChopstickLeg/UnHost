@@ -14,7 +14,7 @@ public sealed record ServiceListItemResponse(
     string Id, string Name, string? Image, ulong? Version = null,
     string? Digest = null, ulong? DesiredReplicas = null, ulong? RunningReplicas = null,
     string? RolloutStatus = null, string? RolloutMessage = null, ServiceTaskError[]? TaskErrors = null,
-    bool Managed = false, string? Kind = null);
+    bool Managed = false, string? Kind = null, string? RegistryCredentialId = null);
 
 public sealed record ServiceTaskError(string TaskId, string? State, string? Message, string? Error);
 

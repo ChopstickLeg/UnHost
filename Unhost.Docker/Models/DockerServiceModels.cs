@@ -5,7 +5,8 @@ namespace Unhost.Docker.Models;
 public sealed record DockerServiceListItem(
     [property: JsonPropertyName("ID")] string Id,
     DockerServiceSpec Spec,
-    DockerServiceVersion? Version, DockerServiceStatus? ServiceStatus, DockerUpdateStatus? UpdateStatus);
+    DockerServiceVersion? Version, DockerServiceStatus? ServiceStatus, DockerUpdateStatus? UpdateStatus,
+    DockerServiceSpec? PreviousSpec = null);
 
 public sealed record DockerServiceVersion(ulong Index);
 

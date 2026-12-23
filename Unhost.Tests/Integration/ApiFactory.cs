@@ -1,6 +1,9 @@
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Unhost.Application;
 
 namespace Unhost.Tests.Integration;
 
@@ -11,6 +14,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
     public string DataDirectory { get; }
     public string? DockerSocketPath { get; init; }
     public string? CaddyAdminSocketPath { get; init; }
+    public IRegistryValidator? RegistryValidator { get; init; }
     public const string BootstrapSecret = "test-only-bootstrap-secret-with-enough-entropy";
 
     public ApiFactory(string? dataDirectory = null)
@@ -32,6 +36,14 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         if (DockerSocketPath is not null) builder.UseSetting("UnHost:DockerSocketPath", DockerSocketPath);
         if ((CaddyAdminSocketPath ?? DockerSocketPath) is { } caddySocket)
             builder.UseSetting("UnHost:CaddyAdminSocket", caddySocket);
+        if (RegistryValidator is not null)
+        {
+            builder.ConfigureServices(services =>
+            {
+                services.RemoveAll<IRegistryValidator>();
+                services.AddSingleton(RegistryValidator);
+            });
+        }
     }
 
     public HttpClient NewClient() => CreateClient(new WebApplicationFactoryClientOptions

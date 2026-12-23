@@ -39,14 +39,14 @@ test('operator can publish a web application route, inspect status, and remove i
   const deployForm = page.getByRole('form', { name: 'Deploy application' })
   await page.getByRole('button', { name: 'Deploy application' }).click()
   await deployForm.getByLabel('Name', { exact: true }).fill('hello')
-  await deployForm.getByLabel('Public image reference', { exact: true }).fill('caddy:2-alpine')
+  await deployForm.getByLabel('Image reference', { exact: true }).fill('caddy:2-alpine')
   await deployForm.getByRole('button', { name: 'Deploy application' }).click()
   await expect(page.getByRole('button', { name: /hello/ })).toBeVisible({ timeout: 30_000 })
 
   await page.getByRole('button', { name: 'Deploy application' }).click()
   await deployForm.getByLabel('Name', { exact: true }).fill('bgworker')
   await deployForm.getByRole('button', { name: 'worker', exact: true }).click()
-  await deployForm.getByLabel('Public image reference', { exact: true }).fill('caddy:2-alpine')
+  await deployForm.getByLabel('Image reference', { exact: true }).fill('caddy:2-alpine')
   await deployForm.getByRole('button', { name: 'Deploy application' }).click()
   await expect(page.getByRole('button', { name: /bgworker/ })).toBeVisible({ timeout: 30_000 })
 

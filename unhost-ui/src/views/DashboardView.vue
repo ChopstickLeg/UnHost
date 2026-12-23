@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
-import { Boxes, Network, Server, Waypoints, LogOut } from '@lucide/vue'
+import { Boxes, KeyRound, Network, Server, Waypoints, LogOut } from '@lucide/vue'
 import PublicRoutes from '@/components/PublicRoutes.vue'
 import BrandMark from '@/components/BrandMark.vue'
 import ApplicationsPanel from '@/components/ApplicationsPanel.vue'
+import RegistriesPanel from '@/components/RegistriesPanel.vue'
 import RemoteSwarms from '@/components/RemoteSwarms.vue'
 import LocalClusterPanel from '@/components/LocalClusterPanel.vue'
 import { Button } from '@/components/ui/button'
@@ -21,6 +22,7 @@ const remote = computed(() => {
 const navigation = [
   { name: 'dashboard', label: 'Applications', icon: Boxes },
   { name: 'routes', label: 'Public routes', icon: Waypoints },
+  { name: 'registries', label: 'Registries', icon: KeyRound },
   { name: 'cluster', label: 'Local cluster', icon: Network },
   { name: 'remote', label: 'Remote swarms', icon: Server },
 ]
@@ -92,6 +94,7 @@ async function signOut() {
         <ApplicationsPanel v-else :key="`${remote.agent}:${remote.swarm}:apps`" :swarm-id="remote" :cluster="null" />
       </template>
       <RemoteSwarms v-else-if="route.name === 'remote'" />
+      <RegistriesPanel v-else-if="route.name === 'registries'" />
       <PublicRoutes v-else-if="swarmId && route.name === 'routes'" :key="swarmId + ':' + route.fullPath" :swarm-id="swarmId" />
       <ApplicationsPanel v-else-if="swarmId && route.name === 'dashboard'" :key="swarmId" :swarm-id="swarmId" :cluster="cluster" />
       <section v-else-if="cluster && !swarmId && route.name !== 'cluster'" aria-labelledby="applications-heading" class="space-y-3">
@@ -100,7 +103,7 @@ async function signOut() {
           Initialize or import the local Swarm cluster below to manage applications and public routes.
         </p>
       </section>
-      <LocalClusterPanel v-if="!remote && route.name !== 'remote'" :hidden-panel="!!swarmId && route.name !== 'cluster'" v-show="!swarmId || route.name === 'cluster'" @cluster="cluster = $event" />
+      <LocalClusterPanel v-if="!remote && route.name !== 'remote' && route.name !== 'registries'" :hidden-panel="!!swarmId && route.name !== 'cluster'" v-show="!swarmId || route.name === 'cluster'" @cluster="cluster = $event" />
     </main>
   </div>
 </template>

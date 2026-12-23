@@ -3,6 +3,7 @@ import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import ApplicationsPanel from '../ApplicationsPanel.vue'
 import type { Application } from '@/lib/applications'
 import type { LocalCluster } from '@/lib/cluster'
+import type { RegistryCredential } from '@/lib/registries'
 
 enableAutoUnmount(afterEach)
 const fetchMock = vi.fn<typeof fetch>()
@@ -10,26 +11,48 @@ const cluster: LocalCluster = {
   state: 'manager', imported: true, swarmId: 'swarm', engineVersion: '28.5.0', nodes: [],
 }
 const app: Application = {
-  id: 'app', name: 'example', managed: true, kind: 'worker',
+  id: 'app', name: 'example', managed: true, kind: 'worker', version: 1,
   image: 'nginx:stable@sha256:abc', digest: 'sha256:abc', desiredReplicas: 1, runningReplicas: 0,
   rolloutStatus: 'degraded', rolloutMessage: 'Waiting for tasks',
   taskErrors: [{ taskId: 'task', state: 'rejected', message: 'Pull failed', error: 'Image unavailable' }],
+  registryCredentialId: null,
 }
 const external: Application = { ...app, id: 'external', name: 'proxy', managed: false, kind: null }
 const noContent = () => new Response(null, { status: 204 })
 
+let mockRegistries: RegistryCredential[] = []
+let responseQueue: Array<() => Promise<Response>> = []
+
+function enqueueResponse(response: Response | (() => Promise<Response>)) {
+  responseQueue.push(typeof response === 'function' ? response : () => Promise.resolve(response))
+}
+
 beforeEach(() => {
+  mockRegistries = []
+  responseQueue = []
   fetchMock.mockReset()
+  fetchMock.mockImplementation((input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (url === '/api/registries' && (!init?.method || init.method === 'GET')) {
+      return Promise.resolve(Response.json(mockRegistries))
+    }
+    const next = responseQueue.shift()
+    if (!next) throw new Error(`Unexpected fetch to ${url}`)
+    return next()
+  })
   vi.stubGlobal('fetch', fetchMock)
 })
 afterEach(() => vi.unstubAllGlobals())
 
 function mountPanel() {
-  return mount(ApplicationsPanel, { props: { swarmId: 'swarm', cluster } })
+  return mount(ApplicationsPanel, {
+    props: { swarmId: 'swarm', cluster },
+    global: { stubs: { RouterLink: { template: '<a><slot /></a>' } } },
+  })
 }
 
 it('reports deployment errors, then refreshes and inspects the successfully deployed application', async () => {
-  fetchMock.mockResolvedValueOnce(Response.json([]))
+  enqueueResponse(Response.json([]))
   const wrapper = mountPanel()
   await flushPromises()
   const toggle = wrapper.get('[aria-controls="deploy-application"]')
@@ -47,22 +70,25 @@ it('reports deployment errors, then refreshes and inspects the successfully depl
   await worker.trigger('click')
   expect(worker.attributes('aria-pressed')).toBe('true')
 
-  fetchMock.mockResolvedValueOnce(Response.json({ detail: 'Choose another application name.' }, { status: 409 }))
+  enqueueResponse(Response.json({ detail: 'Choose another application name.' }, { status: 409 }))
   await form.trigger('submit')
   await flushPromises()
   expect(form.get('[role="alert"]').text()).toBe('Choose another application name.')
 
-  fetchMock.mockResolvedValueOnce(Response.json({ id: 'app', warnings: null }))
-    .mockResolvedValueOnce(Response.json([app, external])).mockResolvedValueOnce(Response.json(app))
-    .mockResolvedValueOnce(Response.json({ detail: 'The configured driver cannot read logs.' }, { status: 501 }))
+  enqueueResponse(Response.json({ id: 'app', warnings: null }))
+  enqueueResponse(Response.json([app, external]))
+  enqueueResponse(Response.json(app))
+  enqueueResponse(Response.json({ detail: 'The configured driver cannot read logs.' }, { status: 501 }))
   await form.trigger('submit')
   await flushPromises()
 
-  expect(fetchMock).toHaveBeenNthCalledWith(3, '/api/docker/service?swarmId=swarm', expect.objectContaining({
+  const deployCalls = fetchMock.mock.calls.filter(([path]) => path === '/api/docker/service?swarmId=swarm')
+  expect(deployCalls[1]?.[1]).toEqual(expect.objectContaining({
     method: 'POST',
     body: JSON.stringify({ name: 'example', kind: 'worker', image: 'nginx:stable', mode: { replicated: { replicas: 1 } } }),
   }))
-  expect(fetchMock.mock.calls.slice(3, 5).map(([path]) => path)).toEqual([
+  const nonRegistryPaths = fetchMock.mock.calls.map(([path]) => path).filter(path => path !== '/api/registries')
+  expect(nonRegistryPaths.slice(3, 5)).toEqual([
     '/api/docker/services?swarmId=swarm', '/api/docker/service/app?swarmId=swarm',
   ])
   const details = wrapper.get('article')
@@ -94,8 +120,9 @@ it('reports deployment errors, then refreshes and inspects the successfully depl
 })
 
 it('scales, retries restart with the same key, and removes only after confirmation', async () => {
-  fetchMock.mockResolvedValueOnce(Response.json([app])).mockResolvedValueOnce(Response.json(app))
-    .mockResolvedValueOnce(Response.json({}, { status: 501 }))
+  enqueueResponse(Response.json([app]))
+  enqueueResponse(Response.json(app))
+  enqueueResponse(Response.json({}, { status: 501 }))
   const wrapper = mountPanel()
   await flushPromises()
   expect(wrapper.get('li button').attributes('aria-pressed')).toBe('true')
@@ -106,21 +133,23 @@ it('scales, retries restart with the same key, and removes only after confirmati
   }
 
   const scaled = { ...app, desiredReplicas: 0 }
-  fetchMock.mockResolvedValueOnce(noContent()).mockResolvedValueOnce(Response.json([scaled]))
-    .mockResolvedValueOnce(Response.json(scaled))
+  enqueueResponse(noContent())
+  enqueueResponse(Response.json([scaled]))
+  enqueueResponse(Response.json(scaled))
   await wrapper.get('#desired-replicas').setValue('0')
   await wrapper.get('form[aria-label="Scale application"]').trigger('submit')
   await flushPromises()
   expect(fetchMock).toHaveBeenCalledWith('/api/docker/service/app/scale?swarmId=swarm',
     expect.objectContaining({ method: 'POST', body: '{"replicas":0}' }))
 
-  fetchMock.mockResolvedValueOnce(Response.json({ detail: 'Restart is pending.' }, { status: 409 }))
+  enqueueResponse(Response.json({ detail: 'Restart is pending.' }, { status: 409 }))
   await button('Restart').trigger('click')
   await flushPromises()
   expect(wrapper.get('[aria-label="Application actions"] [role="alert"]').text()).toBe('Restart is pending.')
   for (const label of ['Retry restart', 'Restart']) {
-    fetchMock.mockResolvedValueOnce(noContent()).mockResolvedValueOnce(Response.json([scaled]))
-      .mockResolvedValueOnce(Response.json(scaled))
+    enqueueResponse(noContent())
+    enqueueResponse(Response.json([scaled]))
+    enqueueResponse(Response.json(scaled))
     await button(label).trigger('click')
     await flushPromises()
   }
@@ -137,7 +166,8 @@ it('scales, retries restart with the same key, and removes only after confirmati
   await button('Cancel').trigger('click')
   expect(wrapper.text()).not.toContain('Confirm removal')
   await button('Remove').trigger('click')
-  fetchMock.mockResolvedValueOnce(noContent()).mockResolvedValueOnce(Response.json([]))
+  enqueueResponse(noContent())
+  enqueueResponse(Response.json([]))
   await button('Confirm removal').trigger('click')
   await flushPromises()
   expect(fetchMock).toHaveBeenCalledWith('/api/docker/service/app?swarmId=swarm',
@@ -152,8 +182,9 @@ it('inspects external services read-only and aborts log requests on reconnect an
   const logs = new Response(new ReadableStream<Uint8Array>({
     start(controller) { stream = controller },
   }), { headers: { 'Content-Type': 'text/event-stream' } })
-  fetchMock.mockResolvedValueOnce(Response.json([external, app])).mockResolvedValueOnce(Response.json(external))
-    .mockResolvedValueOnce(logs)
+  enqueueResponse(Response.json([external, app]))
+  enqueueResponse(Response.json(external))
+  enqueueResponse(logs)
   const wrapper = mountPanel()
   await flushPromises()
   expect(wrapper.get('li button').attributes('aria-pressed')).toBe('true')
@@ -186,15 +217,17 @@ it('inspects external services read-only and aborts log requests on reconnect an
   await flushPromises()
   expect(output.element.scrollTop).toBe(50)
 
-  const firstSignal = fetchMock.mock.calls[2]?.[1]?.signal
-  fetchMock.mockImplementationOnce(() => new Promise(() => undefined))
+  const logCalls = () => fetchMock.mock.calls.filter(([path]) => String(path).includes('/logs?'))
+  const firstSignal = logCalls()[0]?.[1]?.signal
+  enqueueResponse(() => new Promise(() => undefined))
   await wrapper.get('#log-tail').setValue('25')
   await wrapper.get('form[aria-label="Reconnect logs"]').trigger('submit')
   expect(firstSignal?.aborted).toBe(true)
   expect(fetchMock).toHaveBeenLastCalledWith('/api/docker/service/external/logs?swarmId=swarm&tail=25',
     expect.anything())
-  const secondSignal = fetchMock.mock.calls[3]?.[1]?.signal
-  fetchMock.mockResolvedValueOnce(Response.json(app)).mockResolvedValueOnce(Response.json({}, { status: 501 }))
+  const secondSignal = logCalls()[1]?.[1]?.signal
+  enqueueResponse(Response.json(app))
+  enqueueResponse(Response.json({}, { status: 501 }))
   const appButton = wrapper.findAll('li button').find(item => item.text().includes('example'))
   if (!appButton) throw new Error('Missing application')
   await appButton.trigger('click')
@@ -204,10 +237,10 @@ it('inspects external services read-only and aborts log requests on reconnect an
 })
 
 it('lets the operator dismiss a missing application and select another service', async () => {
-  fetchMock.mockResolvedValueOnce(Response.json([app, external]))
-    .mockResolvedValueOnce(Response.json({ detail: 'Application was removed.' }, { status: 404 }))
-    .mockResolvedValueOnce(Response.json(external))
-    .mockResolvedValueOnce(Response.json({}, { status: 501 }))
+  enqueueResponse(Response.json([app, external]))
+  enqueueResponse(Response.json({ detail: 'Application was removed.' }, { status: 404 }))
+  enqueueResponse(Response.json(external))
+  enqueueResponse(Response.json({}, { status: 501 }))
   const wrapper = mountPanel()
   await flushPromises()
   expect(wrapper.get('[role="alert"]').text()).toBe('Application was removed.')
@@ -215,9 +248,60 @@ it('lets the operator dismiss a missing application and select another service',
   if (!dismiss) throw new Error('Missing dismiss button')
   await dismiss.trigger('click')
   expect(wrapper.text()).toContain('Select an application or service to view its details.')
-  const externalButton = wrapper.findAll('li button').find(button => button.text().includes('proxy'))
+  const externalButton = wrapper.findAll('li button').find(item => item.text().includes('proxy'))
   if (!externalButton) throw new Error('Missing external service')
   await externalButton.trigger('click')
   await flushPromises()
   expect(wrapper.get('article').text()).toContain('proxy')
+})
+
+it('deploys with a saved registry credential and preserves the existing deployment when an image update fails', async () => {
+  mockRegistries = [
+    { id: 'reg-1', name: 'GHCR', serverAddress: 'ghcr.io', username: 'bot', createdAt: 1, updatedAt: 1 },
+  ]
+  const privateApp: Application = {
+    ...app,
+    id: 'priv-1',
+    name: 'private-web',
+    kind: 'web',
+    image: 'ghcr.io/org/app@sha256:1111',
+    digest: 'sha256:1111',
+    registryCredentialId: 'reg-1',
+  }
+  enqueueResponse(Response.json([]))
+  const wrapper = mountPanel()
+  await flushPromises()
+
+  const deployForm = wrapper.get('form[aria-label="Deploy application"]')
+  await deployForm.get('#application-name').setValue('private-web')
+  await deployForm.get('#application-image').setValue('ghcr.io/org/app:1.0')
+  await deployForm.get('#application-registry').setValue('reg-1')
+
+  enqueueResponse(Response.json({ id: 'priv-1', warnings: null }))
+  enqueueResponse(Response.json([privateApp]))
+  enqueueResponse(Response.json(privateApp))
+  enqueueResponse(Response.json({}, { status: 501 }))
+  await deployForm.trigger('submit')
+  await flushPromises()
+
+  expect(fetchMock).toHaveBeenCalledWith('/api/docker/service?swarmId=swarm', expect.objectContaining({
+    method: 'POST',
+    body: JSON.stringify({
+      name: 'private-web',
+      kind: 'web',
+      image: 'ghcr.io/org/app:1.0',
+      mode: { replicated: { replicas: 1 } },
+      registryCredentialId: 'reg-1',
+    }),
+  }))
+
+  await wrapper.findAll('button').find(b => b.text() === 'Update image')!.trigger('click')
+  const updateForm = wrapper.get('form[aria-label="Update application image"]')
+  await updateForm.get('#update-image').setValue('ghcr.io/org/app:2.0')
+  enqueueResponse(Response.json({ detail: 'Registry authentication failed using saved credential GHCR.' }, { status: 422 }))
+  await updateForm.trigger('submit')
+  await flushPromises()
+
+  expect(updateForm.get('[role="alert"]').text()).toContain('Registry authentication failed')
+  expect(wrapper.get('article').text()).toContain('sha256:1111')
 })

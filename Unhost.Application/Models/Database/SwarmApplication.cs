@@ -9,4 +9,15 @@ public class SwarmApplication
     public required string PinnedSpec { get; set; }
     public string? ServiceId { get; set; }
     public bool Removing { get; set; }
+    public string? RegistryCredentialId { get; set; }
+    public string? PreviousRegistryCredentialId { get; set; }
+    public string? PendingRegistryCredentialId { get; set; }
+    public long? PendingUpdateVersion { get; set; }
+    public bool PendingExpectsRollout { get; set; }
+    public long? PendingExpiresAt { get; set; }
 }
+
+public readonly record struct ApplicationCredentialRef(
+    string? RegistryCredentialId,
+    string? PreviousRegistryCredentialId,
+    string? PendingRegistryCredentialId);

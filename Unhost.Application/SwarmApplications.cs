@@ -17,7 +17,7 @@ namespace Unhost.Application;
 
 public sealed partial class SwarmApplications(
     DockerService docker, ILocalSwarmStore clusters, ISwarmApplicationStore store, ApplicationMutationGate gate,
-    CaddyService caddy, bool isRemote = false)
+    CaddyService caddy, bool isRemote = false, RegistryCredentials? registries = null)
 {
     private const string ApplicationLabel = "unhost.application";
     private const string KindLabel = "unhost.kind";
@@ -25,6 +25,7 @@ public sealed partial class SwarmApplications(
     private const string IntentLabel = "unhost.intent";
     private const string RoutePublishedLabel = "unhost.ingress.published";
     private const string AttachmentOwnershipLabel = "unhost.ingress.attachment";
+    private const string RegistryCredentialLabel = "unhost.registry.credential";
     private static readonly ApplicationJsonContext Json = ApplicationJsonContext.Default;
 
     public async Task<string> CheckClusterAsync(string? selected, CancellationToken cancellation)
@@ -67,12 +68,25 @@ public sealed partial class SwarmApplications(
         var serializedSpec = JsonSerializer.SerializeToUtf8Bytes(spec, Json.DockerServiceSpec);
         if (serializedSpec.Length > 15 * 1024 * 1024)
             throw new ApplicationProblem(413, "Application specification exceeds the 15 MiB limit.");
-        var requestHash = Convert.ToHexString(SHA256.HashData(serializedSpec));
+        var requestHash = string.IsNullOrWhiteSpace(request.RegistryCredentialId)
+            ? Convert.ToHexString(SHA256.HashData(serializedSpec))
+            : Convert.ToHexString(SHA256.HashData([.. serializedSpec, .. System.Text.Encoding.UTF8.GetBytes($"\0{request.RegistryCredentialId.Trim()}")]));
 
         var swarmGate = gate.ForSwarm(swarm);
         await swarmGate.WaitAsync(cancellation);
+        var credentialGateHeld = false;
         try
         {
+            if (!string.IsNullOrWhiteSpace(request.RegistryCredentialId))
+            {
+                await gate.CredentialGate.WaitAsync(cancellation);
+                credentialGateHeld = true;
+            }
+
+            var resolvedAuth = registries is not null
+                ? await registries.ResolveAuthForImageAsync(request.RegistryCredentialId, registryAuth, image, cancellation)
+                : new RegistryCredentials.ResolvedRegistryAuth(registryAuth, null, null, null);
+
             await CheckClusterAsync(swarm, cancellation);
             var application = await store.FindAsync(swarm, name, cancellation);
             if (application is not null)
@@ -88,7 +102,7 @@ public sealed partial class SwarmApplications(
                     return new(serviceId, null);
                 }
 
-                return await DeployAsync(application, registryAuth, cancellation);
+                return await DeployAsync(application, resolvedAuth.EncodedHeader, cancellation);
             }
 
             if (await docker.InspectByExactNameAsync(name, cancellation) is not null)
@@ -96,7 +110,16 @@ public sealed partial class SwarmApplications(
 
             var intentId = Guid.NewGuid().ToString("N");
             spec.Labels![IntentLabel] = intentId;
-            spec = await docker.PinImageAsync(spec, registryAuth, cancellation);
+            if (!string.IsNullOrWhiteSpace(resolvedAuth.CredentialId))
+                spec.Labels[RegistryCredentialLabel] = resolvedAuth.CredentialId;
+            else
+                spec.Labels.Remove(RegistryCredentialLabel);
+            spec = await docker.PinImageAsync(
+                spec,
+                resolvedAuth.EncodedHeader,
+                cancellation,
+                resolvedAuth.CredentialName,
+                verifyDigest: !string.IsNullOrWhiteSpace(resolvedAuth.CredentialId));
             await CheckClusterAsync(swarm, cancellation);
             if (DockerService.MeasureServiceSpecBytes(spec) > 15 * 1024 * 1024)
                 throw new ApplicationProblem(413, "Application specification exceeds the 15 MiB limit.");
@@ -109,14 +132,17 @@ public sealed partial class SwarmApplications(
                 Name = name,
                 IntentId = intentId,
                 RequestHash = requestHash,
-                PinnedSpec = pinnedSpec
+                PinnedSpec = pinnedSpec,
+                RegistryCredentialId = resolvedAuth.CredentialId
             };
             store.Add(application);
             await store.SaveAsync(cancellation);
-            return await DeployAsync(application, registryAuth, cancellation);
+            return await DeployAsync(application, resolvedAuth.EncodedHeader, cancellation);
         }
         finally
         {
+            if (credentialGateHeld)
+                gate.CredentialGate.Release();
             swarmGate.Release();
         }
     }
@@ -231,6 +257,7 @@ public sealed partial class SwarmApplications(
         var tasks = (await docker.ListTasksAsync(service.Id, cancellation))
             .Where(task => task.ServiceId == service.Id).ToArray();
         var application = await store.FindAsync(swarm, service.Spec.Name!, cancellation);
+        application = await ReconcileLiveCredentialReadPathAsync(swarm, application, service, cancellation);
         return Describe(service, tasks, application);
     }
 
@@ -254,7 +281,7 @@ public sealed partial class SwarmApplications(
                 if (applications.TryGetValue(service.Spec.Name!, out var candidate) && IsOwned(candidate, service))
                 {
                     applications.Remove(service.Spec.Name!);
-                    owned = candidate;
+                    owned = await ReconcileLiveCredentialReadPathAsync(swarm, candidate, service, cancellation);
                 }
                 results.Add(Describe(service, tasks[service.Id].ToArray(), owned));
             }
@@ -284,7 +311,7 @@ public sealed partial class SwarmApplications(
                     : "The Docker service is missing from this Swarm cluster. Remove this record to redeploy.";
         return new(application.IntentId, application.Name, image, null,
             separator < 0 ? null : image![(separator + 1)..], desired, 0, status, message, [], true,
-            spec?.Labels?.GetValueOrDefault(KindLabel));
+            spec?.Labels?.GetValueOrDefault(KindLabel), application.RegistryCredentialId);
     }
 
     private static ServiceListItemResponse Describe(
@@ -337,16 +364,20 @@ public sealed partial class SwarmApplications(
             : (errors.Length > 0 && running < desired ? "degraded" :
                 running == desired ? "ready" : "deploying");
         var managed = application is not null && IsOwned(application, service);
+        var effectiveCredentialId = managed ? application?.RegistryCredentialId : null;
         return new(service.Id, service.Spec.Name!, image, service.Version?.Index,
             separator < 0 ? null : image![(separator + 1)..], desired, running, status, service.UpdateStatus?.Message,
-            errors, managed, managed ? service.Spec.Labels?.GetValueOrDefault(KindLabel) : null);
+            errors, managed, managed ? service.Spec.Labels?.GetValueOrDefault(KindLabel) : null,
+            effectiveCredentialId);
     }
 
     public async Task<UpdateServiceResponse> UpdateAsync(string swarm, string id, ulong version, DockerServiceSpec spec,
-        string? registryAuthFrom, string? rollback, string? registryAuth, CancellationToken cancellation)
+        string? registryAuthFrom, string? rollback, string? registryAuth, CancellationToken cancellation,
+        string? registryCredentialId = null)
     {
         var swarmGate = gate.ForSwarm(swarm);
         await swarmGate.WaitAsync(cancellation);
+        var credentialGateHeld = false;
         try
         {
             await CheckClusterAsync(swarm, cancellation);
@@ -358,6 +389,10 @@ public sealed partial class SwarmApplications(
             if (spec.Name is not null && spec.Name != current.Name)
                 throw new ApplicationProblem(400, "An application name cannot be changed.");
 
+            var incomingImage = spec.TaskTemplate?.ContainerSpec?.Image;
+            var imageChanged = !string.IsNullOrWhiteSpace(incomingImage) &&
+                !string.Equals(incomingImage, current.TaskTemplate?.ContainerSpec?.Image, StringComparison.Ordinal);
+
             spec = MergeSpec(current, spec);
             spec = spec with
             {
@@ -368,18 +403,256 @@ public sealed partial class SwarmApplications(
             if (ingress is not null)
                 spec = AttachIngress(spec, ingress);
             RejectUnsupportedMounts(spec);
-            spec = await docker.PinImageAsync(spec, registryAuth, cancellation);
-            await CheckClusterAsync(swarm, cancellation);
-            var result = await docker.UpdateServiceAsync(id, version, spec, registryAuthFrom, rollback, registryAuth, cancellation);
-            if (rollback == "previous")
+
+            var application = await store.FindAsync(swarm, current.Name!, cancellation);
+            var targetImage = spec.TaskTemplate?.ContainerSpec?.Image;
+            var isRollback = string.Equals(rollback, "previous", StringComparison.Ordinal);
+            if (isRollback && registryCredentialId is not null)
             {
-                // SwarmKit's rollback=previous restores PreviousSpec, which may disagree with current publication state.
-                // SwarmKit also bumps the service version asynchronously to record rollback status, so retry on sequence conflicts.
+                throw new ApplicationProblem(400,
+                    "Do not specify registryCredentialId when rolling back to the previous revision.");
+            }
+            if (!isRollback && string.Equals(registryAuthFrom, "previous-spec", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ApplicationProblem(400,
+                    "Use a saved registry credential instead of registryAuthFrom=previous-spec on managed updates.");
+            }
+
+            var explicitClear = registryCredentialId is not null && string.IsNullOrWhiteSpace(registryCredentialId);
+
+            var needsCredentialGate = registryCredentialId is not null ||
+                !string.IsNullOrWhiteSpace(registryAuth) ||
+                isRollback ||
+                HasCredentialLabelMismatch(swarm, application, service) ||
+                !string.IsNullOrWhiteSpace(application?.RegistryCredentialId) ||
+                !string.IsNullOrWhiteSpace(application?.PreviousRegistryCredentialId) ||
+                !string.IsNullOrWhiteSpace(application?.PendingRegistryCredentialId) ||
+                application?.PendingUpdateVersion is not null;
+            if (needsCredentialGate)
+            {
+                await gate.CredentialGate.WaitAsync(cancellation);
+                credentialGateHeld = true;
+            }
+
+            // Reconcile any divergence between live Docker state and SQLite (e.g., automatic rollback
+            // or an interrupted prior update) before deciding which credential to inherit.
+            if (application is not null && HasCredentialLabelMismatch(swarm, application, service))
+            {
+                await SyncCredentialFromSpecLabelAsync(application, service, cancellation);
+            }
+
+            RegistryCredentials.ResolvedRegistryAuth resolvedAuth;
+            if (registryCredentialId is not null)
+            {
+                resolvedAuth = explicitClear || registries is null
+                    ? new RegistryCredentials.ResolvedRegistryAuth(registryAuth, null, null, null)
+                    : await registries.ResolveAuthForImageAsync(registryCredentialId, registryAuth, targetImage, cancellation);
+            }
+            else if (!string.IsNullOrWhiteSpace(registryAuth))
+            {
+                resolvedAuth = new RegistryCredentials.ResolvedRegistryAuth(registryAuth, null, null, null);
+            }
+            else if (!isRollback && !string.IsNullOrWhiteSpace(application?.RegistryCredentialId) && registries is not null)
+            {
+                resolvedAuth = await registries.ResolveAuthForImageAsync(application.RegistryCredentialId, null, targetImage, cancellation);
+            }
+            else
+            {
+                resolvedAuth = default;
+            }
+
+            var headerToSend = resolvedAuth.EncodedHeader;
+            var effectiveAuthFrom = registryAuthFrom;
+            var effectiveRollback = rollback;
+            var usesNativeRollback = isRollback && service.PreviousSpec is null;
+            if (isRollback)
+            {
+                if (service.PreviousSpec is { } previousSpec)
+                {
+                    var previousCredId = previousSpec.Labels?.GetValueOrDefault(RegistryCredentialLabel)?.Trim();
+                    var previousImage = previousSpec.TaskTemplate?.ContainerSpec?.Image;
+                    if (!string.IsNullOrWhiteSpace(previousCredId))
+                    {
+                        if (registries is null)
+                            throw new ApplicationProblem(422, "The previous revision's registry credential is no longer available.");
+
+                        resolvedAuth = await registries.ResolveAuthForImageAsync(previousCredId, null, previousImage, cancellation);
+                        previousSpec = await docker.PinImageAsync(previousSpec, resolvedAuth.EncodedHeader, cancellation, resolvedAuth.CredentialName, verifyDigest: true);
+                        headerToSend = resolvedAuth.EncodedHeader;
+                        effectiveAuthFrom = null;
+                    }
+                    else if (!string.IsNullOrWhiteSpace(registryAuth))
+                    {
+                        resolvedAuth = new RegistryCredentials.ResolvedRegistryAuth(registryAuth, null, null, null);
+                        previousSpec = await docker.PinImageAsync(previousSpec, registryAuth, cancellation, null, verifyDigest: true);
+                        headerToSend = registryAuth;
+                        effectiveAuthFrom = null;
+                    }
+                    else
+                    {
+                        resolvedAuth = default;
+                        previousSpec = await docker.PinImageAsync(previousSpec, null, cancellation, null, verifyDigest: true);
+                        headerToSend = DockerRegistryAuthConfig.EmptyHeader;
+                        effectiveAuthFrom = null;
+                    }
+
+                    // Apply the verified PreviousSpec as a normal versioned update with refreshed pull credentials.
+                    // Native rollback=previous replaces the submitted spec with SwarmKit's stored PreviousSpec
+                    // (including stale/expired pull auth), ignoring the refreshed X-Registry-Auth header.
+                    var restoredLabels = StampLabels(previousSpec.Labels, current.Name!, current.Labels![KindLabel], swarm, current.Labels[IntentLabel]);
+                    if (!string.IsNullOrWhiteSpace(resolvedAuth.CredentialId))
+                        restoredLabels[RegistryCredentialLabel] = resolvedAuth.CredentialId;
+                    else
+                        restoredLabels.Remove(RegistryCredentialLabel);
+
+                    spec = previousSpec with
+                    {
+                        Name = current.Name,
+                        Mode = ReplicatedMode(previousSpec.Mode),
+                        Labels = restoredLabels
+                    };
+                    if (ingress is not null)
+                    {
+                        spec = AttachIngress(spec, ingress);
+                    }
+                    else if (IngressAttachment(spec, ManagedRoute.RouteId(service.Id)) is { } restoredIngress &&
+                        !await IsRoutePublishedAsync(swarm, current.Name!, cancellation))
+                    {
+                        var removeEmpty = await IsIngressAttachmentOwnedAsync(swarm, current.Name!, cancellation);
+                        if (RemoveIngressAliasFromSpec(spec, restoredIngress.Target, removeEmpty, ManagedRoute.RouteId(service.Id)) is { } detachedSpec)
+                            spec = detachedSpec;
+                    }
+                    RejectUnsupportedMounts(spec);
+                    effectiveRollback = null;
+                }
+            }
+            else
+            {
+                if (!string.IsNullOrWhiteSpace(resolvedAuth.CredentialId))
+                    spec.Labels![RegistryCredentialLabel] = resolvedAuth.CredentialId;
+                else
+                    spec.Labels!.Remove(RegistryCredentialLabel);
+
+                var verifyDigest = imageChanged || explicitClear || !string.IsNullOrWhiteSpace(resolvedAuth.CredentialId);
+                spec = await docker.PinImageAsync(spec, resolvedAuth.EncodedHeader, cancellation, resolvedAuth.CredentialName, verifyDigest);
+
+                if (explicitClear && string.IsNullOrWhiteSpace(registryAuth))
+                {
+                    headerToSend = DockerRegistryAuthConfig.EmptyHeader;
+                    effectiveAuthFrom = null;
+                }
+                else if (!string.IsNullOrEmpty(resolvedAuth.CredentialId))
+                {
+                    effectiveAuthFrom = null;
+                }
+            }
+
+            await CheckClusterAsync(swarm, cancellation);
+
+            var taskTemplateChanged = !JsonSerializer.SerializeToUtf8Bytes(current.TaskTemplate, Json.DockerServiceTaskTemplate)
+                .AsSpan()
+                .SequenceEqual(JsonSerializer.SerializeToUtf8Bytes(spec.TaskTemplate, Json.DockerServiceTaskTemplate));
+            var previousReplicas = current.Mode?.Replicated?.Replicas ?? 1;
+            var desiredReplicas = spec.Mode?.Replicated?.Replicas ?? 1;
+            var willRollout = taskTemplateChanged && previousReplicas > 0 && desiredReplicas > 0;
+
+            var updatingCredential = application is not null && !usesNativeRollback &&
+                (isRollback || registryCredentialId is not null || !string.IsNullOrWhiteSpace(registryAuth));
+            var oldCredentialId = application?.RegistryCredentialId;
+            var priorPendingCredentialId = application?.PendingRegistryCredentialId;
+            var priorPendingVersion = application?.PendingUpdateVersion;
+            var priorPendingExpectsRollout = application?.PendingExpectsRollout ?? false;
+            var priorPendingExpiresAt = application?.PendingExpiresAt;
+            var nextCredentialId = isRollback
+                ? resolvedAuth.CredentialId
+                : (explicitClear ? null : resolvedAuth.CredentialId);
+            var prePersistedPending = false;
+            if (updatingCredential && !string.Equals(nextCredentialId, oldCredentialId, StringComparison.Ordinal))
+            {
+                // Persist transition intent separately from PreviousRegistryCredentialId so an in-flight
+                // update never overwrites a prior rollout's rollback credential and survives restarts.
+                application!.PendingRegistryCredentialId = nextCredentialId;
+                application.PendingUpdateVersion = checked((long)version);
+                application.PendingExpectsRollout = willRollout;
+                application.PendingExpiresAt = DateTimeOffset.UtcNow.AddMinutes(2).ToUnixTimeMilliseconds();
+                await store.SaveAsync(cancellation);
+                prePersistedPending = true;
+            }
+
+            var hadPriorBaseline = gate.UpdateBaselines.TryGetValue((swarm, service.Id), out var priorBaseline);
+            var recordedBaseline = false;
+            if (updatingCredential && willRollout && oldCredentialId is not null &&
+                !string.Equals(oldCredentialId, nextCredentialId, StringComparison.Ordinal) &&
+                service.UpdateStatus?.StartedAt is { } priorStartedAt)
+            {
+                gate.UpdateBaselines[(swarm, service.Id)] = priorStartedAt;
+                recordedBaseline = true;
+            }
+
+            DockerServiceUpdateResponse result;
+            try
+            {
+                // Decouple the dispatched Swarm mutation from caller cancellation so an aborted HTTP
+                // request does not leave an in-flight update racing with credential deletion.
+                result = await docker.UpdateServiceAsync(id, version, spec, effectiveAuthFrom, effectiveRollback, headerToSend, CancellationToken.None);
+            }
+            catch (HttpRequestException error) when ((prePersistedPending || recordedBaseline) &&
+                error.StatusCode is { } status && (int)status is >= 400 and < 500)
+            {
+                if (prePersistedPending)
+                {
+                    application!.PendingRegistryCredentialId = priorPendingCredentialId;
+                    application.PendingUpdateVersion = priorPendingVersion;
+                    application.PendingExpectsRollout = priorPendingExpectsRollout;
+                    application.PendingExpiresAt = priorPendingExpiresAt;
+                    await store.SaveAsync(CancellationToken.None);
+                }
+
+                if (recordedBaseline)
+                {
+                    if (hadPriorBaseline)
+                        gate.UpdateBaselines[(swarm, service.Id)] = priorBaseline;
+                    else
+                        gate.UpdateBaselines.TryRemove((swarm, service.Id), out _);
+                }
+
+                throw;
+            }
+
+            if (updatingCredential)
+            {
+                var nextPrevious = willRollout && !string.Equals(oldCredentialId, nextCredentialId, StringComparison.Ordinal)
+                    ? oldCredentialId
+                    : null;
+                if (!string.Equals(application!.RegistryCredentialId, nextCredentialId, StringComparison.Ordinal) ||
+                    !string.Equals(application.PreviousRegistryCredentialId, nextPrevious, StringComparison.Ordinal) ||
+                    application.PendingRegistryCredentialId is not null ||
+                    application.PendingUpdateVersion is not null ||
+                    application.PendingExpectsRollout ||
+                    application.PendingExpiresAt is not null)
+                {
+                    application.RegistryCredentialId = nextCredentialId;
+                    application.PreviousRegistryCredentialId = nextPrevious;
+                    application.PendingRegistryCredentialId = null;
+                    application.PendingUpdateVersion = null;
+                    application.PendingExpectsRollout = false;
+                    application.PendingExpiresAt = null;
+                    await store.SaveAsync(CancellationToken.None);
+                }
+
+                if (nextPrevious is null || service.UpdateStatus?.StartedAt is null)
+                    gate.UpdateBaselines.TryRemove((swarm, service.Id), out _);
+            }
+            if (usesNativeRollback)
+            {
+                // Native rollback=previous fallback when PreviousSpec was not present on inspect.
                 for (var attempt = 1; ; attempt++)
                 {
-                    var rolledBack = await docker.InspectIfPresentAsync(service.Id, cancellation);
+                    var rolledBack = await docker.InspectIfPresentAsync(service.Id, CancellationToken.None);
                     if (rolledBack?.Version is null)
                         break;
+
+                    await SyncCredentialFromSpecLabelAsync(application, rolledBack, CancellationToken.None);
 
                     try
                     {
@@ -408,14 +681,176 @@ public sealed partial class SwarmApplications(
         }
         finally
         {
+            if (credentialGateHeld)
+                gate.CredentialGate.Release();
             swarmGate.Release();
         }
+    }
+
+    private bool IsRolloutSettled(SwarmApplication application, DockerServiceListItem service)
+    {
+        var updateState = service.UpdateStatus?.State;
+
+        if (application.PendingUpdateVersion is { } pendingVersion)
+        {
+            var liveVersion = service.Version?.Index;
+            // Keep an ambiguous pending update protected until the in-flight window expires
+            // (including for scaled-to-zero services) so a still-committing remote call cannot race deletion.
+            if (liveVersion == (ulong)pendingVersion)
+            {
+                if (application.PendingExpiresAt is not { } expiresAt ||
+                    DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() < expiresAt)
+                {
+                    return false;
+                }
+            }
+
+            if (liveVersion > (ulong)pendingVersion && !application.PendingExpectsRollout)
+                return true;
+        }
+
+        // Scaled-to-zero services have no active rollout tasks to transition UpdateStatus.
+        if ((service.Spec.Mode?.Replicated?.Replicas ?? 1) == 0 &&
+            (service.ServiceStatus?.RunningTasks ?? 0) == 0)
+        {
+            return true;
+        }
+
+        if (gate.UpdateBaselines.TryGetValue((application.SwarmId, service.Id), out var baseline) &&
+            service.UpdateStatus?.StartedAt == baseline)
+        {
+            return false;
+        }
+
+        return updateState is "completed" or "rollback_completed";
+    }
+
+    private static bool IsPendingTransitionResolvable(SwarmApplication application, DockerServiceListItem service)
+    {
+        if (application.PendingUpdateVersion is not { } pendingVersion)
+            return application.PendingRegistryCredentialId is not null;
+
+        var liveVersion = service.Version?.Index;
+        if (liveVersion > (ulong)pendingVersion)
+            return true;
+
+        return liveVersion == (ulong)pendingVersion &&
+            application.PendingExpiresAt is { } expiresAt &&
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() >= expiresAt;
+    }
+
+    private bool HasCredentialLabelMismatch(string swarm, SwarmApplication? application, DockerServiceListItem service)
+    {
+        if (application is null || !IsOwned(application, service))
+            return false;
+
+        var rawLabel = service.Spec.Labels?.GetValueOrDefault(RegistryCredentialLabel);
+        var normalized = string.IsNullOrWhiteSpace(rawLabel) ? null : rawLabel.Trim();
+        if (!string.Equals(application.RegistryCredentialId, normalized, StringComparison.Ordinal))
+            return true;
+
+        if (IsPendingTransitionResolvable(application, service))
+            return true;
+
+        return IsRolloutSettled(application, service) && application.PreviousRegistryCredentialId is not null;
+    }
+
+    private async Task<SwarmApplication?> ReconcileLiveCredentialReadPathAsync(
+        string swarm, SwarmApplication? application, DockerServiceListItem service, CancellationToken cancellation)
+    {
+        if (!HasCredentialLabelMismatch(swarm, application, service))
+            return application;
+
+        // Avoid repeated lock acquisition on polls when Docker retains a label for a deleted credential
+        // and SQLite already settled to null.
+        if (application is { RegistryCredentialId: null, PreviousRegistryCredentialId: null, PendingRegistryCredentialId: null, PendingUpdateVersion: null })
+        {
+            var rawLabel = service.Spec.Labels?.GetValueOrDefault(RegistryCredentialLabel);
+            var normalized = string.IsNullOrWhiteSpace(rawLabel) ? null : rawLabel.Trim();
+            if (normalized is not null && (registries is null || !await registries.ExistsAsync(normalized, cancellation)))
+                return application;
+        }
+
+        var swarmGate = gate.ForSwarm(swarm);
+        await swarmGate.WaitAsync(cancellation);
+        var credentialGateHeld = false;
+        try
+        {
+            await gate.CredentialGate.WaitAsync(cancellation);
+            credentialGateHeld = true;
+
+            var live = await docker.InspectIfPresentAsync(service.Id, cancellation);
+            if (live is null || application is null)
+                return null;
+
+            var reloaded = await store.ReloadAsync(application, cancellation);
+            if (reloaded is null || !IsOwned(reloaded, live))
+                return null;
+
+            await SyncCredentialFromSpecLabelAsync(reloaded, live, cancellation);
+            return reloaded;
+        }
+        finally
+        {
+            if (credentialGateHeld)
+                gate.CredentialGate.Release();
+            swarmGate.Release();
+        }
+    }
+
+    private async Task SyncCredentialFromSpecLabelAsync(
+        SwarmApplication? application, DockerServiceListItem service, CancellationToken cancellation)
+    {
+        if (application is null)
+            return;
+
+        var rawLabel = service.Spec.Labels?.GetValueOrDefault(RegistryCredentialLabel);
+        var restoredCredentialId = string.IsNullOrWhiteSpace(rawLabel) ? null : rawLabel.Trim();
+        if (restoredCredentialId is not null &&
+            (registries is null || !await registries.ExistsAsync(restoredCredentialId, cancellation)))
+        {
+            restoredCredentialId = null;
+        }
+
+        var rolloutSettled = IsRolloutSettled(application, service);
+        var credentialChanged = !string.Equals(application.RegistryCredentialId, restoredCredentialId, StringComparison.Ordinal);
+        var nextPrevious = rolloutSettled
+            ? null
+            : credentialChanged
+                ? application.RegistryCredentialId ?? application.PreviousRegistryCredentialId
+                : application.PreviousRegistryCredentialId;
+
+        var clearPending = rolloutSettled || IsPendingTransitionResolvable(application, service);
+        var nextPendingCredentialId = clearPending ? null : application.PendingRegistryCredentialId;
+        var nextPendingVersion = clearPending ? null : application.PendingUpdateVersion;
+        var nextPendingExpectsRollout = clearPending ? false : application.PendingExpectsRollout;
+        var nextPendingExpiresAt = clearPending ? null : application.PendingExpiresAt;
+
+        if (credentialChanged ||
+            !string.Equals(application.PreviousRegistryCredentialId, nextPrevious, StringComparison.Ordinal) ||
+            !string.Equals(application.PendingRegistryCredentialId, nextPendingCredentialId, StringComparison.Ordinal) ||
+            application.PendingUpdateVersion != nextPendingVersion ||
+            application.PendingExpectsRollout != nextPendingExpectsRollout ||
+            application.PendingExpiresAt != nextPendingExpiresAt)
+        {
+            application.RegistryCredentialId = restoredCredentialId;
+            application.PreviousRegistryCredentialId = nextPrevious;
+            application.PendingRegistryCredentialId = nextPendingCredentialId;
+            application.PendingUpdateVersion = nextPendingVersion;
+            application.PendingExpectsRollout = nextPendingExpectsRollout;
+            application.PendingExpiresAt = nextPendingExpiresAt;
+            await store.SaveAsync(CancellationToken.None);
+        }
+
+        if (nextPrevious is null)
+            gate.UpdateBaselines.TryRemove((application.SwarmId, service.Id), out _);
     }
 
     public async Task ChangeAsync(string swarm, string id, ulong? replicas, string? restartKey, CancellationToken cancellation)
     {
         var swarmGate = gate.ForSwarm(swarm);
         await swarmGate.WaitAsync(cancellation);
+        var credentialGateHeld = false;
         try
         {
             await CheckClusterAsync(swarm, cancellation);
@@ -464,12 +899,42 @@ public sealed partial class SwarmApplications(
                 spec = spec with { TaskTemplate = task with { ForceUpdate = restart.ForceUpdate } };
             }
 
-            await docker.UpdateServiceAsync(id, service.Version!.Index, spec, "spec", cancellationToken: cancellation);
+            var application = await store.FindAsync(swarm, service.Spec.Name!, cancellation);
+            var isScalingDown = replicas is { } targetCount &&
+                targetCount <= (service.Spec.Mode?.Replicated?.Replicas ?? 0);
+            if (HasCredentialLabelMismatch(swarm, application, service) ||
+                (!isScalingDown && !string.IsNullOrWhiteSpace(application?.RegistryCredentialId)))
+            {
+                await gate.CredentialGate.WaitAsync(cancellation);
+                credentialGateHeld = true;
+            }
+
+            if (HasCredentialLabelMismatch(swarm, application, service))
+            {
+                await SyncCredentialFromSpecLabelAsync(application, service, cancellation);
+            }
+
+            string? changeRegistryAuth = null;
+            string? changeAuthFrom = "spec";
+            if (!isScalingDown && !string.IsNullOrWhiteSpace(application?.RegistryCredentialId) && registries is not null)
+            {
+                var resolved = await registries.ResolveAuthForImageAsync(
+                    application.RegistryCredentialId,
+                    null,
+                    spec.TaskTemplate?.ContainerSpec?.Image,
+                    cancellation);
+                changeRegistryAuth = resolved.EncodedHeader;
+                changeAuthFrom = null;
+            }
+
+            await docker.UpdateServiceAsync(id, service.Version!.Index, spec, changeAuthFrom, registryAuth: changeRegistryAuth, cancellationToken: cancellation);
             if (completedBaseline is { } applied)
                 gate.RestartBaselines.TryRemove(applied, out _);
         }
         finally
         {
+            if (credentialGateHeld)
+                gate.CredentialGate.Release();
             swarmGate.Release();
         }
     }
@@ -591,6 +1056,7 @@ public sealed partial class SwarmApplications(
         await CheckClusterAsync(application.SwarmId, cancellation);
         if (application.ServiceId is { } removedId)
         {
+            gate.UpdateBaselines.TryRemove((application.SwarmId, removedId), out _);
             foreach (var key in gate.RestartBaselines.Keys)
             {
                 if (key.SwarmId == application.SwarmId && key.ServiceId == removedId)
@@ -629,12 +1095,48 @@ public sealed partial class SwarmApplications(
                 {
                     if (application.Removing)
                         await FinishRemovalAsync(application, cancellation);
+                    else if (application.ServiceId is not null)
+                    {
+                        if (application.PreviousRegistryCredentialId is not null ||
+                            application.PendingRegistryCredentialId is not null ||
+                            application.PendingUpdateVersion is not null)
+                        {
+                            var live = await docker.InspectIfPresentAsync(application.ServiceId, cancellation);
+                            if (live is not null && IsOwned(application, live) && HasCredentialLabelMismatch(swarm.Id, application, live))
+                            {
+                                await gate.CredentialGate.WaitAsync(cancellation);
+                                try
+                                {
+                                    await SyncCredentialFromSpecLabelAsync(application, live, cancellation);
+                                }
+                                finally
+                                {
+                                    gate.CredentialGate.Release();
+                                }
+                            }
+                        }
+                    }
                     else
-                        await DeployAsync(application, null, cancellation);
+                    {
+                        string? auth = null;
+                        if (!string.IsNullOrWhiteSpace(application.RegistryCredentialId) && registries is not null)
+                        {
+                            var pinnedSpec = JsonSerializer.Deserialize(application.PinnedSpec, Json.DockerServiceSpec);
+                            var pinnedImage = pinnedSpec?.TaskTemplate?.ContainerSpec?.Image;
+                            var resolved = await registries.ResolveAuthForImageAsync(
+                                application.RegistryCredentialId, null, pinnedImage, cancellation);
+                            auth = resolved.EncodedHeader;
+                        }
+                        await DeployAsync(application, auth, cancellation);
+                    }
                 }
-                catch (Exception error) when (error is HttpRequestException or ApplicationProblem or JsonException)
+                catch (ApplicationProblem error)
                 {
-                    logger.LogWarning(error, "Could not reconcile application {ApplicationName}", application.Name);
+                    logger.LogWarning("Could not reconcile application {ApplicationName}: {Reason}", application.Name, error.Message);
+                }
+                catch (Exception error) when (error is HttpRequestException or JsonException)
+                {
+                    logger.LogWarning("Could not reconcile application {ApplicationName}: {ErrorType}", application.Name, error.GetType().Name);
                 }
             }
         }
@@ -810,11 +1312,14 @@ public sealed partial class SwarmApplications(
 public sealed class ApplicationMutationGate : IDisposable
 {
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _swarms = new(StringComparer.Ordinal);
+    public SemaphoreSlim CredentialGate { get; } = new(1, 1);
     public SemaphoreSlim ForSwarm(string swarmId) => _swarms.GetOrAdd(swarmId, static _ => new SemaphoreSlim(1, 1));
     public ConcurrentDictionary<(string SwarmId, string Name), Task> InFlightCreates { get; } = new();
     public ConcurrentDictionary<(string SwarmId, string ServiceId, string Key), DateTimeOffset?> RestartBaselines { get; } = new();
+    public ConcurrentDictionary<(string SwarmId, string ServiceId), DateTimeOffset> UpdateBaselines { get; } = new();
     public void Dispose()
     {
+        CredentialGate.Dispose();
         foreach (var semaphore in _swarms.Values)
             semaphore.Dispose();
     }
@@ -823,4 +1328,5 @@ public sealed class ApplicationMutationGate : IDisposable
 
 // Stored specs and request hashes use default JSON options, including null properties.
 [JsonSerializable(typeof(DockerServiceSpec))]
+[JsonSerializable(typeof(DockerServiceTaskTemplate))]
 internal partial class ApplicationJsonContext : JsonSerializerContext;

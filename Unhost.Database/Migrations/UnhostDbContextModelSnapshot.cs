@@ -15,7 +15,7 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261219215808_AddRemoteAgents";
+    public override string LastMigrationId => "20261221005314_AddRegistryCredentials";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -136,6 +136,41 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.ToTable("AspNetUsers");
             });
 
+        modelBuilder.Entity("Unhost.Application.Models.Database.RegistryCredential", b =>
+            {
+                b.Property<string>("Id")
+                    .HasColumnType("TEXT");
+
+                b.Property<long>("CreatedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("EncryptedSecret")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("Name")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("ServerAddress")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<long>("UpdatedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("Username")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.HasKey("Id");
+
+                b.HasIndex("Name")
+                    .IsUnique();
+
+                b.ToTable("RegistryCredentials");
+            });
+
         modelBuilder.Entity("Unhost.Application.Models.Database.RemoteAgent", b =>
             {
                 b.Property<string>("ClusterId")
@@ -199,8 +234,26 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                     .IsRequired()
                     .HasColumnType("TEXT");
 
+                b.Property<bool>("PendingExpectsRollout")
+                    .HasColumnType("INTEGER");
+
+                b.Property<long?>("PendingExpiresAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("PendingRegistryCredentialId")
+                    .HasColumnType("TEXT");
+
+                b.Property<long?>("PendingUpdateVersion")
+                    .HasColumnType("INTEGER");
+
                 b.Property<string>("PinnedSpec")
                     .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("PreviousRegistryCredentialId")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("RegistryCredentialId")
                     .HasColumnType("TEXT");
 
                 b.Property<bool>("Removing")
@@ -214,6 +267,12 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                     .HasColumnType("TEXT");
 
                 b.HasKey("SwarmId", "Name");
+
+                b.HasIndex("PendingRegistryCredentialId");
+
+                b.HasIndex("PreviousRegistryCredentialId");
+
+                b.HasIndex("RegistryCredentialId");
 
                 b.ToTable("SwarmApplications");
             });
@@ -240,6 +299,21 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
 
         modelBuilder.Entity("Unhost.Application.Models.Database.SwarmApplication", b =>
             {
+                b.HasOne("Unhost.Application.Models.Database.RegistryCredential", null)
+                    .WithMany()
+                    .HasForeignKey("PendingRegistryCredentialId")
+                    .OnDelete(DeleteBehavior.Restrict);
+
+                b.HasOne("Unhost.Application.Models.Database.RegistryCredential", null)
+                    .WithMany()
+                    .HasForeignKey("PreviousRegistryCredentialId")
+                    .OnDelete(DeleteBehavior.Restrict);
+
+                b.HasOne("Unhost.Application.Models.Database.RegistryCredential", null)
+                    .WithMany()
+                    .HasForeignKey("RegistryCredentialId")
+                    .OnDelete(DeleteBehavior.Restrict);
+
                 b.HasOne("Unhost.Application.Models.Database.LocalSwarm", null)
                     .WithMany()
                     .HasForeignKey("SwarmId")

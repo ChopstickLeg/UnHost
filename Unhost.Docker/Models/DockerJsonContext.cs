@@ -22,6 +22,7 @@ namespace Unhost.Docker.Models;
 [JsonSerializable(typeof(DockerNetworkCreateResponse))]
 [JsonSerializable(typeof(DockerVolume))]
 [JsonSerializable(typeof(DockerVolumeCreateRequest))]
+[JsonSerializable(typeof(DockerRegistryAuthConfig))]
 [JsonSerializable(typeof(string))]
 internal sealed partial class DockerJsonContext : JsonSerializerContext;
 
