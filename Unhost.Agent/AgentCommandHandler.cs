@@ -24,6 +24,7 @@ public sealed class AgentCommandHandler(
         "/swarm",
         "/nodes",
         "/services",
+        "/secrets",
         "/tasks",
         "/networks",
         "/volumes",

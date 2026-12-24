@@ -15,6 +15,7 @@ public class SwarmApplication
     public long? PendingUpdateVersion { get; set; }
     public bool PendingExpectsRollout { get; set; }
     public long? PendingExpiresAt { get; set; }
+    public long? SecretHoldExpiresAt { get; set; }
 }
 
 public readonly record struct ApplicationCredentialRef(

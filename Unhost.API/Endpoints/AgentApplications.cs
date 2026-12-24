@@ -37,14 +37,20 @@ internal static partial class Agents
                 return TypedResults.Ok(await apps.ListAsync(swarm, ct));
             }));
 
-        group.MapGet("/docker/service/{id}", ([AsParameters] Target target, string id) =>
-            RunApps(target, async (apps, swarm, ct) =>
-                TypedResults.Ok(await apps.InspectAsync(swarm, id, ct))));
+        group.MapGet("/docker/service/{id}", ([AsParameters] Target target, string id, HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return RunApps(target, async (apps, swarm, ct) =>
+                TypedResults.Ok(await apps.InspectAsync(swarm, id, ct)));
+        });
 
         group.MapPost("/docker/service", ([AsParameters] Target target, DeployRequest request,
-            [FromHeader(Name = "X-Registry-Auth")] string? auth) =>
-            RunApps(target, async (apps, swarm, ct) =>
-                TypedResults.Ok(await apps.CreateAsync(swarm, request, auth, ct))));
+            [FromHeader(Name = "X-Registry-Auth")] string? auth, HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return RunApps(target, async (apps, swarm, ct) =>
+                TypedResults.Ok(await apps.CreateAsync(swarm, request, auth, ct)));
+        });
 
         group.MapPost("/docker/service/{id}/update", ([AsParameters] Target target, string id,
             [FromQuery] ulong version, [FromQuery] string? registryAuthFrom, [FromQuery] string? rollback,
@@ -52,6 +58,41 @@ internal static partial class Agents
             [FromHeader(Name = "X-Registry-Auth")] string? auth, [FromBody] Unhost.Docker.Models.DockerServiceSpec spec) =>
             RunApps(target, async (apps, swarm, ct) =>
                 TypedResults.Ok(await apps.UpdateAsync(swarm, id, version, spec, registryAuthFrom, rollback, auth, ct, registryCredentialId))));
+
+        group.MapPut("/docker/service/{id}/env", ([AsParameters] Target target, string id,
+            [FromQuery] ulong version, [FromBody] UpdateEnvironmentRequest request, HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return RunApps(target, async (apps, swarm, ct) =>
+                TypedResults.Ok(await apps.UpdateEnvironmentAsync(swarm, id, version, request, ct)));
+        });
+
+        group.MapPost("/docker/service/{id}/secrets", ([AsParameters] Target target, string id,
+            [FromQuery] ulong version, [FromBody] CreateApplicationSecretRequest request, HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return RunApps(target, async (apps, swarm, ct) =>
+            {
+                var created = await apps.CreateSecretAsync(swarm, id, version, request, ct);
+                return TypedResults.Created($"/api/agents/{Uri.EscapeDataString(target.ClusterId)}/docker/service/{Uri.EscapeDataString(id)}?swarmId={Uri.EscapeDataString(swarm)}", created);
+            });
+        });
+
+        group.MapPost("/docker/service/{id}/secrets/{secretName}/rotate", ([AsParameters] Target target, string id,
+            string secretName, [FromQuery] ulong version, [FromBody] RotateApplicationSecretRequest request, HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return RunApps(target, async (apps, swarm, ct) =>
+                TypedResults.Ok(await apps.RotateSecretAsync(swarm, id, secretName, version, request, ct)));
+        });
+
+        group.MapDelete("/docker/service/{id}/secrets/{secretName}", ([AsParameters] Target target, string id,
+            string secretName, [FromQuery] ulong version, HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return RunApps(target, async (apps, swarm, ct) =>
+                TypedResults.Ok(await apps.RemoveSecretAsync(swarm, id, secretName, version, ct)));
+        });
 
         group.MapPost("/docker/service/{id}/scale", ([AsParameters] Target target, string id,
             ScaleApplicationRequest request) =>

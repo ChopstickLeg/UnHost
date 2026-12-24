@@ -1149,6 +1149,7 @@ public sealed class DockerApiTests
                 engine._service = null;
                 return engine.FailAfterRemove ? Results.StatusCode(500) : Results.NoContent();
             });
+            api.MapGet("/secrets", IResult () => Results.Json(Array.Empty<object>()));
             api.MapGet("/services", IResult (HttpRequest request) =>
             {
                 if (request.Query["status"] != "true" && string.IsNullOrEmpty(request.Query["filters"])) return Results.BadRequest();

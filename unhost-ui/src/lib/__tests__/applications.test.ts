@@ -1,5 +1,14 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { followApplicationLogs, inspectApplication, listApplications } from '../applications'
+import {
+  createApplicationSecret,
+  deployApplication,
+  followApplicationLogs,
+  inspectApplication,
+  listApplications,
+  removeApplicationSecret,
+  rotateApplicationSecret,
+  updateApplicationEnvironment,
+} from '../applications'
 import type { LogEvent } from '../applications'
 
 const fetchMock = vi.fn<typeof fetch>()
@@ -22,6 +31,78 @@ it('encodes Swarm and application identifiers and rejects malformed application 
   })
   expect(fetchMock).toHaveBeenLastCalledWith('/api/docker/service/service%2F1?swarmId=swarm+%261',
     expect.anything())
+})
+
+it('sends initial environment variables and write-only secrets on deploy and calls settings endpoints', async () => {
+  fetchMock.mockResolvedValueOnce(Response.json({ id: 'svc-1', warnings: null }))
+  const id = await deployApplication('swarm-1', {
+    name: 'billing',
+    kind: 'web',
+    image: 'ghcr.io/team/billing:1',
+    replicas: 1,
+    environmentVariables: [{ name: 'LOG_LEVEL', value: 'info' }],
+    secrets: [{ name: 'db_password', value: 's3cr3t', target: 'db.pass' }],
+  })
+  expect(id).toBe('svc-1')
+  expect(fetchMock).toHaveBeenLastCalledWith(
+    '/api/docker/service?swarmId=swarm-1',
+    expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify({
+        name: 'billing',
+        kind: 'web',
+        image: 'ghcr.io/team/billing:1',
+        mode: { replicated: { replicas: 1 } },
+        environmentVariables: [{ name: 'LOG_LEVEL', value: 'info' }],
+        secrets: [{ name: 'db_password', value: 's3cr3t', target: 'db.pass' }],
+      }),
+    }),
+  )
+
+  fetchMock.mockResolvedValueOnce(Response.json({ warnings: null }))
+  await updateApplicationEnvironment({ agent: 'cluster-1', swarm: 'swarm-r' }, 'svc-1', 4, [
+    { name: 'LOG_LEVEL', value: 'debug' },
+  ])
+  expect(fetchMock).toHaveBeenLastCalledWith(
+    '/api/agents/cluster-1/docker/service/svc-1/env?swarmId=swarm-r&version=4',
+    expect.objectContaining({
+      method: 'PUT',
+      body: JSON.stringify({ variables: [{ name: 'LOG_LEVEL', value: 'debug' }] }),
+    }),
+  )
+
+  const secretMeta = {
+    name: 'db_password',
+    target: 'db_password',
+    mountPath: '/run/secrets/db_password',
+    version: 1,
+    updatedAt: 1700000000000,
+    secretId: 'sec-1',
+    activeOnRunningTasks: false,
+    activeVersion: null,
+  }
+  fetchMock.mockResolvedValueOnce(Response.json({ secret: secretMeta, warnings: null }, { status: 201 }))
+  const created = await createApplicationSecret('swarm-1', 'svc-1', 5, { name: 'db_password', value: 'top-secret' })
+  expect(created.mountPath).toBe('/run/secrets/db_password')
+  expect(fetchMock).toHaveBeenLastCalledWith(
+    '/api/docker/service/svc-1/secrets?swarmId=swarm-1&version=5',
+    expect.objectContaining({ method: 'POST', body: JSON.stringify({ name: 'db_password', value: 'top-secret' }) }),
+  )
+
+  fetchMock.mockResolvedValueOnce(Response.json({ secret: { ...secretMeta, version: 2 }, warnings: null }))
+  const rotated = await rotateApplicationSecret('swarm-1', 'svc-1', 6, 'db_password', 'new-secret')
+  expect(rotated.version).toBe(2)
+  expect(fetchMock).toHaveBeenLastCalledWith(
+    '/api/docker/service/svc-1/secrets/db_password/rotate?swarmId=swarm-1&version=6',
+    expect.objectContaining({ method: 'POST', body: JSON.stringify({ value: 'new-secret' }) }),
+  )
+
+  fetchMock.mockResolvedValueOnce(Response.json({ warnings: null }))
+  await removeApplicationSecret('swarm-1', 'svc-1', 7, 'db_password')
+  expect(fetchMock).toHaveBeenLastCalledWith(
+    '/api/docker/service/svc-1/secrets/db_password?swarmId=swarm-1&version=7',
+    expect.objectContaining({ method: 'DELETE' }),
+  )
 })
 
 it('parses ready and log events across CRLF and UTF-8 chunk boundaries', async () => {

@@ -161,6 +161,39 @@ For a private deployment, verify the CA fingerprint independently and add its **
 
 The file must be readable by the container user. This changes [system trust for the process](https://learn.microsoft.com/en-us/dotnet/standard/security/cross-platform-cryptography#x509store) across all routes it probes. Browsers and other clients still need their own trust configuration. For public routes, use a publicly trusted certificate.
 
+## Configure application environment variables and secrets
+
+UnHost separates ordinary runtime configuration from sensitive values.
+
+- **Environment variables** hold non-sensitive settings such as `LOG_LEVEL` or `ASPNETCORE_ENVIRONMENT`. UnHost displays configured and active running-task environment variables for UnHost-managed applications and hides raw environment variables on unmanaged external Swarm services.
+- **Secrets** hold passwords, API keys, certificates, and tokens. UnHost sends secret values directly to Docker Swarm (`POST /secrets/create`) and never persists plaintext secret values in SQLite, returns them from read APIs, or writes them to platform logs.
+
+### How applications read secrets
+
+Docker Swarm mounts each attached secret as a read-only file inside the container at `/run/secrets/<target>` with mode `0444`, so both root and non-root container users can read it. When you omit `target`, Docker mounts the file at `/run/secrets/<name>`.
+
+- **Images supporting `*_FILE` variables** (such as official `postgres`, `mariadb`, or `mysql` images): attach a secret named `db_password` and set an ordinary environment variable `POSTGRES_PASSWORD_FILE=/run/secrets/db_password`.
+- **.NET applications**: call `builder.Configuration.AddKeyPerFile("/run/secrets", optional: true)` or read `File.ReadAllText("/run/secrets/db_password")`.
+- **Node.js applications**: call `fs.readFileSync('/run/secrets/db_password', 'utf8')`.
+- **Shell or entrypoint scripts**: read the file contents directly instead of hardcoding values in `Env` (note that POSIX command substitution strips trailing newlines).
+
+UnHost writes the exact UTF-8 bytes supplied to the API without trimming leading or trailing whitespace. Read the raw file contents unless your secret source intentionally includes a trailing newline you want to normalize.
+
+### Secret rotation
+
+Docker Swarm secrets are immutable. When you rotate a secret in UnHost, UnHost creates a new versioned Swarm secret, updates the service to mount that new version at the same `/run/secrets/<target>` path, and lets Swarm roll out replacement tasks. The UI and `GET /api/docker/service/{id}` show which secret version is desired and which version is active on running tasks until the rollout completes. Superseded secrets remain available while `PreviousSpec` or active tasks reference them, and UnHost deletes all application-owned secrets when you remove the application.
+
+### Runtime settings API
+
+With an authenticated operator session and CSRF token, pass `?swarmId=<id>` (or use `/api/agents/{clusterId}/docker/...` for a remote Swarm):
+
+- `POST /api/docker/service?swarmId=<id>` accepts optional `environmentVariables` (`[{"name":"LOG_LEVEL","value":"info"}]`) and write-only `secrets` (`[{"name":"db_password","value":"...","target":"db_password"}]`) for applications that require a secret on first boot.
+- `GET /api/docker/service/{id}?swarmId=<id>` returns `settings`, including desired and active running-task `environmentVariables` and secret metadata (`name`, `target`, `mountPath`, `version`, `updatedAt`, `activeOnRunningTasks`, `activeVersion`). Secret values are never returned.
+- `PUT /api/docker/service/{id}/env?swarmId=<id>&version=<index>` replaces the application's environment variables with `{"variables":[{"name":"LOG_LEVEL","value":"debug"}]}`.
+- `POST /api/docker/service/{id}/secrets?swarmId=<id>&version=<index>` creates and attaches a new secret with `{"name":"db_password","value":"...","target":"db_password"}` (500 KiB Docker Swarm limit).
+- `POST /api/docker/service/{id}/secrets/{secretName}/rotate?swarmId=<id>&version=<index>` rotates an existing secret with `{"value":"..."}`.
+- `DELETE /api/docker/service/{id}/secrets/{secretName}?swarmId=<id>&version=<index>` detaches the secret from the service.
+
 ## Add a database migration
 
 From the repository root, restore the pinned EF Core CLI and scaffold a migration after changing the Unhost.Database model:

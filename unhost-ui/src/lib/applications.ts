@@ -10,6 +10,44 @@ interface TaskError {
   error: string | null
 }
 
+export type EnvironmentVariableStatus = 'active' | 'changing' | 'adding' | 'mixed' | 'waiting' | 'unknown'
+
+export interface EnvironmentVariable {
+  name: string
+  value: string
+  activeStatus?: EnvironmentVariableStatus | null
+  runningValues?: string[] | null
+}
+
+export interface InitialSecret {
+  name: string
+  value: string
+  target?: string
+}
+
+export interface ApplicationSecret {
+  name: string
+  target: string
+  mountPath: string
+  version: number
+  updatedAt: number | null
+  secretId: string
+  activeOnRunningTasks: boolean
+  activeVersion: number | null
+  managed?: boolean
+}
+
+export interface ApplicationSettings {
+  environmentVariables: EnvironmentVariable[]
+  secrets: ApplicationSecret[]
+  activeEnvironmentVariables: EnvironmentVariable[] | null
+  activeSecrets: ApplicationSecret[] | null
+  inSync: boolean
+  runningTaskCount: number
+  runningTasksConsistent: boolean
+  taskSpecsComplete?: boolean
+}
+
 export interface Application {
   id: string
   name: string
@@ -24,6 +62,7 @@ export interface Application {
   rolloutMessage: string | null
   taskErrors: TaskError[] | null
   registryCredentialId?: string | null
+  settings?: ApplicationSettings | null
 }
 
 interface Deployment {
@@ -32,6 +71,8 @@ interface Deployment {
   image: string
   replicas: number
   registryCredentialId?: string | null
+  environmentVariables?: EnvironmentVariable[]
+  secrets?: InitialSecret[]
 }
 
 export type LogEvent =
@@ -49,6 +90,10 @@ function isNullableString(value: unknown): value is string | null {
   return typeof value === 'string' || value === null
 }
 
+function isNullableNumber(value: unknown): value is number | null {
+  return typeof value === 'number' || value === null
+}
+
 function isReplicaCount(value: unknown): value is number | null {
   return typeof value === 'number' || value === null
 }
@@ -58,12 +103,52 @@ function isTaskError(value: unknown): value is TaskError {
     isNullableString(value.message) && isNullableString(value.error)
 }
 
+function isEnvironmentVariableStatus(value: unknown): value is EnvironmentVariableStatus {
+  return value === 'active' || value === 'changing' || value === 'adding' ||
+    value === 'mixed' || value === 'waiting' || value === 'unknown'
+}
+
+function isEnvironmentVariable(value: unknown): value is EnvironmentVariable {
+  return isObject(value) && typeof value.name === 'string' && typeof value.value === 'string' &&
+    (value.activeStatus === undefined || value.activeStatus === null || isEnvironmentVariableStatus(value.activeStatus)) &&
+    (value.runningValues === undefined || value.runningValues === null ||
+      (Array.isArray(value.runningValues) && value.runningValues.every(item => typeof item === 'string')))
+}
+
+function isApplicationSecret(value: unknown): value is ApplicationSecret {
+  return isObject(value) &&
+    typeof value.name === 'string' &&
+    typeof value.target === 'string' &&
+    typeof value.mountPath === 'string' &&
+    typeof value.version === 'number' &&
+    isNullableNumber(value.updatedAt) &&
+    typeof value.secretId === 'string' &&
+    typeof value.activeOnRunningTasks === 'boolean' &&
+    (value.activeVersion === undefined || isNullableNumber(value.activeVersion)) &&
+    (value.managed === undefined || typeof value.managed === 'boolean')
+}
+
+function isApplicationSettings(value: unknown): value is ApplicationSettings {
+  return isObject(value) &&
+    Array.isArray(value.environmentVariables) && value.environmentVariables.every(isEnvironmentVariable) &&
+    Array.isArray(value.secrets) && value.secrets.every(isApplicationSecret) &&
+    (value.activeEnvironmentVariables === null ||
+      (Array.isArray(value.activeEnvironmentVariables) && value.activeEnvironmentVariables.every(isEnvironmentVariable))) &&
+    (value.activeSecrets === null ||
+      (Array.isArray(value.activeSecrets) && value.activeSecrets.every(isApplicationSecret))) &&
+    typeof value.inSync === 'boolean' &&
+    typeof value.runningTaskCount === 'number' &&
+    typeof value.runningTasksConsistent === 'boolean' &&
+    (value.taskSpecsComplete === undefined || typeof value.taskSpecsComplete === 'boolean')
+}
+
 function isApplication(value: unknown): value is Application {
   return isObject(value) && typeof value.id === 'string' && typeof value.name === 'string' &&
     typeof value.managed === 'boolean' && (value.kind === 'web' || value.kind === 'worker' || value.kind === null) &&
     isNullableString(value.image) && isNullableString(value.digest) &&
     (value.version === undefined || value.version === null || typeof value.version === 'number') &&
     (value.registryCredentialId === undefined || isNullableString(value.registryCredentialId)) &&
+    (value.settings === undefined || value.settings === null || isApplicationSettings(value.settings)) &&
     isReplicaCount(value.desiredReplicas) && isReplicaCount(value.runningReplicas) &&
     isNullableString(value.rolloutStatus) && isNullableString(value.rolloutMessage) &&
     (value.taskErrors === null || (Array.isArray(value.taskErrors) && value.taskErrors.every(isTaskError)))
@@ -104,8 +189,12 @@ function servicePath(id: string) {
   return 'service/' + encodeURIComponent(id)
 }
 
+function jsonRequest(method: 'POST' | 'PUT', body: object): RequestInit {
+  return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+}
+
 function postJson(body: object): RequestInit {
-  return { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+  return jsonRequest('POST', body)
 }
 
 export async function listApplications(swarmId: SwarmTarget, signal?: AbortSignal): Promise<Application[]> {
@@ -127,12 +216,22 @@ export async function inspectApplication(swarmId: SwarmTarget, id: string, signa
 }
 
 export async function deployApplication(swarmId: SwarmTarget, deployment: Deployment): Promise<string> {
-  const { name, kind, image, replicas, registryCredentialId } = deployment
+  const { name, kind, image, replicas, registryCredentialId, environmentVariables, secrets } = deployment
   const body: Record<string, unknown> = {
     name, kind, image, mode: { replicated: { replicas } },
   }
   if (registryCredentialId) {
     body.registryCredentialId = registryCredentialId
+  }
+  if (environmentVariables && environmentVariables.length > 0) {
+    body.environmentVariables = environmentVariables
+  }
+  if (secrets && secrets.length > 0) {
+    body.secrets = secrets.map(secret => ({
+      name: secret.name,
+      value: secret.value,
+      ...(secret.target ? { target: secret.target } : {}),
+    }))
   }
   const response = await applicationRequest('service', swarmId, postJson(body))
   const value: unknown = await response.json()
@@ -159,6 +258,84 @@ export async function updateApplicationImage(
     postJson({ taskTemplate: { containerSpec: { image } } }),
     undefined,
     extraQuery,
+  )
+}
+
+export async function updateApplicationEnvironment(
+  swarmId: SwarmTarget,
+  id: string,
+  version: number,
+  variables: EnvironmentVariable[],
+): Promise<void> {
+  await applicationRequest(
+    servicePath(id) + '/env',
+    swarmId,
+    jsonRequest('PUT', { variables }),
+    undefined,
+    { version: String(version) },
+  )
+}
+
+export async function createApplicationSecret(
+  swarmId: SwarmTarget,
+  id: string,
+  version: number,
+  secret: InitialSecret,
+): Promise<ApplicationSecret> {
+  const body: Record<string, unknown> = {
+    name: secret.name,
+    value: secret.value,
+  }
+  if (secret.target) {
+    body.target = secret.target
+  }
+  const response = await applicationRequest(
+    servicePath(id) + '/secrets',
+    swarmId,
+    postJson(body),
+    undefined,
+    { version: String(version) },
+  )
+  const value: unknown = await response.json()
+  if (!isObject(value) || !isApplicationSecret(value.secret)) {
+    throw new Error('UnHost returned an unexpected secret response.')
+  }
+  return value.secret
+}
+
+export async function rotateApplicationSecret(
+  swarmId: SwarmTarget,
+  id: string,
+  version: number,
+  secretName: string,
+  secretValue: string,
+): Promise<ApplicationSecret> {
+  const response = await applicationRequest(
+    servicePath(id) + '/secrets/' + encodeURIComponent(secretName) + '/rotate',
+    swarmId,
+    postJson({ value: secretValue }),
+    undefined,
+    { version: String(version) },
+  )
+  const value: unknown = await response.json()
+  if (!isObject(value) || !isApplicationSecret(value.secret)) {
+    throw new Error('UnHost returned an unexpected secret response.')
+  }
+  return value.secret
+}
+
+export async function removeApplicationSecret(
+  swarmId: SwarmTarget,
+  id: string,
+  version: number,
+  secretName: string,
+): Promise<void> {
+  await applicationRequest(
+    servicePath(id) + '/secrets/' + encodeURIComponent(secretName),
+    swarmId,
+    { method: 'DELETE' },
+    undefined,
+    { version: String(version) },
   )
 }
 

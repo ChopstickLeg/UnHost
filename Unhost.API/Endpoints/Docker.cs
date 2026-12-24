@@ -57,6 +57,10 @@ public static class Docker
         applications.MapGet("/service/{id}/logs", FollowServiceLogs);
         applications.MapPost("/service", CreateService);
         applications.MapPost("/service/{id}/update", ModifyService);
+        applications.MapPut("/service/{id}/env", UpdateEnvironment);
+        applications.MapPost("/service/{id}/secrets", CreateSecret);
+        applications.MapPost("/service/{id}/secrets/{secretName}/rotate", RotateSecret);
+        applications.MapDelete("/service/{id}/secrets/{secretName}", RemoveSecret);
         applications.MapPost("/service/{id}/scale", ScaleService);
         applications.MapPost("/service/{id}/restart", RestartService);
         applications.MapDelete("/service/{id}", RemoveService);
@@ -89,16 +93,22 @@ public static class Docker
 
     private static async Task<IResult> CreateService([FromBody] CreateServiceRequest request,
         [FromHeader(Name = "X-Registry-Auth")] string? registryAuth, [FromServices] SwarmApplications applications,
-        HttpContext context, CancellationToken cancellation) =>
-        TypedResults.Ok(await applications.CreateAsync(SelectedSwarm(context), request, registryAuth, cancellation));
+        HttpContext context, CancellationToken cancellation)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        return TypedResults.Ok(await applications.CreateAsync(SelectedSwarm(context), request, registryAuth, cancellation));
+    }
 
     private static async Task<IResult> GetServices([FromServices] SwarmApplications applications,
         HttpContext context, CancellationToken cancellation) =>
         TypedResults.Ok(await applications.ListAsync(SelectedSwarm(context), cancellation));
 
     private static async Task<IResult> InspectService(string id,
-        [FromServices] SwarmApplications applications, HttpContext context, CancellationToken cancellation) =>
-        TypedResults.Ok(await applications.InspectAsync(SelectedSwarm(context), id, cancellation));
+        [FromServices] SwarmApplications applications, HttpContext context, CancellationToken cancellation)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        return TypedResults.Ok(await applications.InspectAsync(SelectedSwarm(context), id, cancellation));
+    }
 
     private static async Task<IResult> FollowServiceLogs(string id, [FromQuery] int? tail,
         [FromServices] ServiceLogStreams streams, [FromServices] DockerService docker,
@@ -134,6 +144,39 @@ public static class Docker
         [FromServices] SwarmApplications applications, HttpContext context, CancellationToken cancellation) =>
         TypedResults.Ok(await applications.UpdateAsync(SelectedSwarm(context), id, version, spec, registryAuthFrom,
             rollback, registryAuth, cancellation, registryCredentialId));
+
+    private static async Task<IResult> UpdateEnvironment(string id, [FromQuery] ulong version,
+        [FromBody] UpdateEnvironmentRequest request, [FromServices] SwarmApplications applications,
+        HttpContext context, CancellationToken cancellation)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        return TypedResults.Ok(await applications.UpdateEnvironmentAsync(SelectedSwarm(context), id, version, request, cancellation));
+    }
+
+    private static async Task<IResult> CreateSecret(string id, [FromQuery] ulong version,
+        [FromBody] CreateApplicationSecretRequest request, [FromServices] SwarmApplications applications,
+        HttpContext context, CancellationToken cancellation)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var swarm = SelectedSwarm(context);
+        var created = await applications.CreateSecretAsync(swarm, id, version, request, cancellation);
+        return TypedResults.Created($"/api/docker/service/{Uri.EscapeDataString(id)}?swarmId={Uri.EscapeDataString(swarm)}", created);
+    }
+
+    private static async Task<IResult> RotateSecret(string id, string secretName, [FromQuery] ulong version,
+        [FromBody] RotateApplicationSecretRequest request, [FromServices] SwarmApplications applications,
+        HttpContext context, CancellationToken cancellation)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        return TypedResults.Ok(await applications.RotateSecretAsync(SelectedSwarm(context), id, secretName, version, request, cancellation));
+    }
+
+    private static async Task<IResult> RemoveSecret(string id, string secretName, [FromQuery] ulong version,
+        [FromServices] SwarmApplications applications, HttpContext context, CancellationToken cancellation)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        return TypedResults.Ok(await applications.RemoveSecretAsync(SelectedSwarm(context), id, secretName, version, cancellation));
+    }
 
     private static async Task<IResult> ScaleService(string id, [FromBody] ScaleApplicationRequest request,
         [FromServices] SwarmApplications applications, HttpContext context, CancellationToken cancellation)

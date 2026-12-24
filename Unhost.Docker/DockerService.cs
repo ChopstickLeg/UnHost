@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Json;
 using System.Net.Sockets;
 using System.Text.Json;
@@ -307,6 +308,81 @@ public sealed class DockerService : IDisposable
         try
         {
             using var response = await _http.DeleteAsync($"{prefix}/services/{Uri.EscapeDataString(id)}", cancellationToken);
+            await EnsureSuccessAsync(response, cancellationToken);
+        }
+        catch (HttpRequestException)
+        {
+            _apiPrefix = null;
+            throw;
+        }
+    }
+
+    public async Task<DockerSecret[]> ListSecretsAsync(
+        Dictionary<string, string[]>? filters = null, CancellationToken cancellationToken = default)
+    {
+        var path = filters is { Count: > 0 }
+            ? $"/secrets?filters={Uri.EscapeDataString(JsonSerializer.Serialize(filters, Json.DictionaryStringStringArray))}"
+            : "/secrets";
+        var secrets = await GetAsync(path, Json.DockerSecretArray, cancellationToken);
+        if (secrets.Any(secret => secret is null || string.IsNullOrWhiteSpace(secret.Id) ||
+            string.IsNullOrWhiteSpace(secret.Spec?.Name)))
+        {
+            throw new JsonException("Docker returned incomplete Swarm secret information.");
+        }
+
+        return secrets;
+    }
+
+    public async Task<DockerSecretCreateResponse> CreateSecretAsync(
+        DockerSecretCreateRequest request, CancellationToken cancellationToken = default)
+    {
+        var prefix = await GetApiPrefixAsync(cancellationToken);
+        try
+        {
+            using var message = new HttpRequestMessage(HttpMethod.Post, $"{prefix}/secrets/create")
+            {
+                Content = JsonContent.Create(request, Json.DockerSecretCreateRequest)
+            };
+            using var response = await _http.SendAsync(message, cancellationToken);
+            if (!response.IsSuccessStatusCode)
+            {
+                throw new HttpRequestException(
+                    ControlledSecretCreateErrorMessage(response.StatusCode), null, response.StatusCode);
+            }
+
+            var created = await response.Content.ReadFromJsonAsync(Json.DockerSecretCreateResponse, cancellationToken)
+                ?? throw new JsonException("Docker returned an empty Swarm secret creation response.");
+            return !string.IsNullOrWhiteSpace(created.Id)
+                ? created
+                : throw new JsonException("Docker created a secret without returning its ID.");
+        }
+        catch (HttpRequestException error)
+        {
+            _apiPrefix = null;
+            throw new HttpRequestException(
+                ControlledSecretCreateErrorMessage(error.StatusCode), null, error.StatusCode);
+        }
+    }
+
+    private static string ControlledSecretCreateErrorMessage(HttpStatusCode? status) => status switch
+    {
+        HttpStatusCode.BadRequest => "Docker Swarm rejected the secret creation request.",
+        HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => "Docker Swarm denied permission to create the secret.",
+        HttpStatusCode.Conflict => "A Docker Swarm secret with the generated name already exists. Retry the request.",
+        HttpStatusCode.RequestEntityTooLarge => "Secret value exceeds Docker Swarm's maximum size limit.",
+        HttpStatusCode.NotFound => "Docker Swarm secrets endpoint was not found.",
+        HttpStatusCode.GatewayTimeout => "Timed out waiting for Docker Swarm to create the secret.",
+        { } code when (int)code >= 500 => "Docker Swarm encountered an error while creating the secret.",
+        { } code => $"Docker Swarm could not create the secret (HTTP {(int)code}).",
+        null => "Could not communicate with Docker Swarm while creating the secret."
+    };
+
+    public async Task RemoveSecretAsync(string id, CancellationToken cancellationToken = default)
+    {
+        var prefix = await GetApiPrefixAsync(cancellationToken);
+        try
+        {
+            using var response = await _http.DeleteAsync($"{prefix}/secrets/{Uri.EscapeDataString(id)}", cancellationToken);
             await EnsureSuccessAsync(response, cancellationToken);
         }
         catch (HttpRequestException)

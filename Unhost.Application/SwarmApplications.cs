@@ -17,8 +17,14 @@ namespace Unhost.Application;
 
 public sealed partial class SwarmApplications(
     DockerService docker, ILocalSwarmStore clusters, ISwarmApplicationStore store, ApplicationMutationGate gate,
-    CaddyService caddy, bool isRemote = false, RegistryCredentials? registries = null)
+    CaddyService caddy, bool isRemote = false, RegistryCredentials? registries = null,
+    TimeSpan? ambiguousSecretHoldDuration = null, TimeProvider? timeProvider = null)
 {
+    private static readonly TimeSpan DefaultAmbiguousSecretHold = TimeSpan.FromSeconds(65);
+    private TimeSpan AmbiguousSecretHold => ambiguousSecretHoldDuration ?? DefaultAmbiguousSecretHold;
+    private TimeProvider Clock => timeProvider ?? TimeProvider.System;
+    private long NowMs() => Clock.GetUtcNow().ToUnixTimeMilliseconds();
+    private long NextHoldDeadlineMs() => Clock.GetUtcNow().Add(AmbiguousSecretHold).ToUnixTimeMilliseconds();
     private const string ApplicationLabel = "unhost.application";
     private const string KindLabel = "unhost.kind";
     private const string SwarmLabel = "unhost.swarm";
@@ -57,20 +63,43 @@ public sealed partial class SwarmApplications(
         if (request.TaskTemplate?.ContainerSpec?.Image is null && !string.IsNullOrWhiteSpace(request.RegistryUrl))
             image = $"{request.RegistryUrl.TrimEnd('/')}/{image}";
 
+        if (request.EnvironmentVariables is not null && request.TaskTemplate?.ContainerSpec?.Env is not null)
+            throw new ApplicationProblem(400, "Supply either environmentVariables or taskTemplate.containerSpec.env, not both.");
+
+        if (request.TaskTemplate?.ContainerSpec?.Secrets is { Length: > 0 })
+            throw new ApplicationProblem(400, "Manage application secrets through the dedicated secrets field or secrets endpoints.");
+
+        var normalizedEnv = request.EnvironmentVariables is not null
+            ? ApplicationSettings.NormalizeAndValidateEnv(request.EnvironmentVariables)
+            : ApplicationSettings.NormalizeAndValidateRawEnv(request.TaskTemplate?.ContainerSpec?.Env);
+        var effectiveEnv = normalizedEnv is { Length: > 0 } ? normalizedEnv : null;
+        var initialSecrets = ApplicationSettings.ValidateInitialSecrets(request.Secrets);
+
         var task = request.TaskTemplate ?? new();
-        var spec = ((DockerServiceSpec)request) with
+        var spec = new DockerServiceSpec
         {
+            Name = name,
             Labels = StampLabels(request.Labels, name, kind, swarm, ""),
             Mode = ReplicatedMode(request.Mode),
-            TaskTemplate = task with { ContainerSpec = (task.ContainerSpec ?? new()) with { Image = image } }
+            TaskTemplate = task with
+            {
+                ContainerSpec = (task.ContainerSpec ?? new()) with
+                {
+                    Image = image,
+                    Env = effectiveEnv,
+                    Secrets = null
+                }
+            },
+            UpdateConfig = request.UpdateConfig,
+            RollbackConfig = request.RollbackConfig,
+            Networks = request.Networks,
+            EndpointSpec = request.EndpointSpec
         };
         RejectUnsupportedMounts(spec);
         var serializedSpec = JsonSerializer.SerializeToUtf8Bytes(spec, Json.DockerServiceSpec);
         if (serializedSpec.Length > 15 * 1024 * 1024)
             throw new ApplicationProblem(413, "Application specification exceeds the 15 MiB limit.");
-        var requestHash = string.IsNullOrWhiteSpace(request.RegistryCredentialId)
-            ? Convert.ToHexString(SHA256.HashData(serializedSpec))
-            : Convert.ToHexString(SHA256.HashData([.. serializedSpec, .. System.Text.Encoding.UTF8.GetBytes($"\0{request.RegistryCredentialId.Trim()}")]));
+        var requestHash = ComputeCreateRequestHash(serializedSpec, request.RegistryCredentialId, initialSecrets);
 
         var swarmGate = gate.ForSwarm(swarm);
         await swarmGate.WaitAsync(cancellation);
@@ -121,23 +150,154 @@ public sealed partial class SwarmApplications(
                 resolvedAuth.CredentialName,
                 verifyDigest: !string.IsNullOrWhiteSpace(resolvedAuth.CredentialId));
             await CheckClusterAsync(swarm, cancellation);
-            if (DockerService.MeasureServiceSpecBytes(spec) > 15 * 1024 * 1024)
-                throw new ApplicationProblem(413, "Application specification exceeds the 15 MiB limit.");
-            var pinnedSpec = JsonSerializer.Serialize(spec, Json.DockerServiceSpec);
-            if (System.Text.Encoding.UTF8.GetByteCount(pinnedSpec) > 15 * 1024 * 1024)
-                throw new ApplicationProblem(413, "Application specification exceeds the 15 MiB limit.");
-            application = new()
+
+            var readyToDeploy = false;
+            var createOutcomeAmbiguous = false;
+            SwarmApplication? persistedIntent = null;
+            try
             {
-                SwarmId = swarm,
-                Name = name,
-                IntentId = intentId,
-                RequestHash = requestHash,
-                PinnedSpec = pinnedSpec,
-                RegistryCredentialId = resolvedAuth.CredentialId
-            };
-            store.Add(application);
-            await store.SaveAsync(cancellation);
-            return await DeployAsync(application, resolvedAuth.EncodedHeader, cancellation);
+                if (initialSecrets.Length > 0)
+                {
+                    if (isRemote)
+                        await LoadApplicationSecretsAsync(swarm, name, intentId, cancellation);
+
+                    // Persist a Removing=true ownership record with a pre-set hold deadline before creating any
+                    // Swarm secrets so a crash, timeout, or failed cleanup always remains recoverable by reconciliation.
+                    var placeholderSpec = JsonSerializer.Serialize(spec, Json.DockerServiceSpec);
+                    persistedIntent = new()
+                    {
+                        SwarmId = swarm,
+                        Name = name,
+                        IntentId = intentId,
+                        RequestHash = requestHash,
+                        PinnedSpec = placeholderSpec,
+                        Removing = true,
+                        SecretHoldExpiresAt = NextHoldDeadlineMs(),
+                        RegistryCredentialId = resolvedAuth.CredentialId
+                    };
+                    store.Add(persistedIntent);
+                    await store.SaveAsync(cancellation);
+
+                    var nowMs = NowMs();
+                    var references = new DockerSecretReference[initialSecrets.Length];
+                    for (var i = 0; i < initialSecrets.Length; i++)
+                    {
+                        cancellation.ThrowIfCancellationRequested();
+                        // Revalidate cluster identity before every secret create so a mid-batch Swarm switch
+                        // can never send secrets to the wrong cluster.
+                        await CheckClusterAsync(swarm, cancellation);
+                        if (i > 0)
+                        {
+                            persistedIntent.SecretHoldExpiresAt = NextHoldDeadlineMs();
+                            await store.SaveAsync(cancellation);
+                        }
+
+                        var secret = initialSecrets[i];
+                        var dockerSecretName = ApplicationSettings.BuildDockerSecretName(intentId, secret.Name, 1);
+                        var labels = ApplicationSettings.BuildSecretLabels(
+                            swarm, name, intentId, secret.Name, secret.Target, 1, nowMs,
+                            SwarmLabel, ApplicationLabel, IntentLabel);
+                        DockerSecretCreateResponse created;
+                        try
+                        {
+                            // Decouple dispatched creation from caller cancellation so we await the real outcome
+                            // before cleaning up and never delete the Removing record ahead of a late remote create.
+                            created = await docker.CreateSecretAsync(
+                                new DockerSecretCreateRequest(dockerSecretName, Convert.ToBase64String(secret.ValueBytes), labels),
+                                CancellationToken.None);
+                        }
+                        catch (HttpRequestException error) when (error.StatusCode is { } status && (int)status is >= 400 and < 500)
+                        {
+                            throw;
+                        }
+                        catch
+                        {
+                            createOutcomeAmbiguous = true;
+                            throw;
+                        }
+
+                        references[i] = ApplicationSettings.BuildSecretReference(created.Id, dockerSecretName, secret.Target);
+                    }
+
+                    cancellation.ThrowIfCancellationRequested();
+                    spec = spec with
+                    {
+                        TaskTemplate = spec.TaskTemplate! with
+                        {
+                            ContainerSpec = spec.TaskTemplate.ContainerSpec! with { Secrets = references }
+                        }
+                    };
+                }
+
+                await CheckClusterAsync(swarm, cancellation);
+                if (DockerService.MeasureServiceSpecBytes(spec) > 15 * 1024 * 1024)
+                    throw new ApplicationProblem(413, "Application specification exceeds the 15 MiB limit.");
+                var pinnedSpec = JsonSerializer.Serialize(spec, Json.DockerServiceSpec);
+                if (System.Text.Encoding.UTF8.GetByteCount(pinnedSpec) > 15 * 1024 * 1024)
+                    throw new ApplicationProblem(413, "Application specification exceeds the 15 MiB limit.");
+
+                if (persistedIntent is not null)
+                {
+                    persistedIntent.PinnedSpec = pinnedSpec;
+                    persistedIntent.Removing = false;
+                    persistedIntent.SecretHoldExpiresAt = null;
+                    application = persistedIntent;
+                }
+                else
+                {
+                    application = new()
+                    {
+                        SwarmId = swarm,
+                        Name = name,
+                        IntentId = intentId,
+                        RequestHash = requestHash,
+                        PinnedSpec = pinnedSpec,
+                        RegistryCredentialId = resolvedAuth.CredentialId
+                    };
+                    store.Add(application);
+                }
+
+                await store.SaveAsync(cancellation);
+                readyToDeploy = true;
+                return await DeployAsync(application, resolvedAuth.EncodedHeader, cancellation);
+            }
+            catch
+            {
+                if (!readyToDeploy && persistedIntent is not null)
+                {
+                    if (createOutcomeAmbiguous)
+                    {
+                        // Refresh the hold deadline so neither reconciliation nor immediate removal can delete
+                        // the record ahead of a late Docker commit (the pre-dispatch deadline already guards crashes).
+                        try
+                        {
+                            persistedIntent.SecretHoldExpiresAt = NextHoldDeadlineMs();
+                            await store.SaveAsync(CancellationToken.None);
+                        }
+                        catch
+                        {
+                            // Best-effort refresh; Removing = true and the pre-dispatch SecretHoldExpiresAt are already persisted.
+                        }
+                    }
+                    else
+                    {
+                        try
+                        {
+                            // Verify we are still connected to the original Swarm before and after cleanup before discarding ownership.
+                            await CheckClusterAsync(swarm, CancellationToken.None);
+                            await RemoveOwnedApplicationSecretsAsync(persistedIntent, CancellationToken.None);
+                            await CheckClusterAsync(swarm, CancellationToken.None);
+                            store.Remove(persistedIntent);
+                            await store.SaveAsync(CancellationToken.None);
+                        }
+                        catch
+                        {
+                            // Leave persistedIntent with Removing = true so reconciliation finishes secret cleanup on the original Swarm.
+                        }
+                    }
+                }
+                throw;
+            }
         }
         finally
         {
@@ -184,9 +344,31 @@ public sealed partial class SwarmApplications(
                 HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound or
                 HttpStatusCode.RequestEntityTooLarge or HttpStatusCode.UnprocessableEntity)
             {
-                // Docker rejected the specification. Let the operator submit a corrected one.
-                store.Remove(application);
-                await store.SaveAsync(cancellation);
+                // Docker rejected the specification. Verify cluster identity before cleaning up any
+                // application-owned Swarm secrets and removing the record; on mismatch or transient
+                // secret-deletion failure, mark Removing so reconciliation finishes cleanup on the original Swarm.
+                // A fresh, secret-free intent with no ServiceId and no secret hold has never created Swarm secrets,
+                // so skip secret listing to stay compatible with older remote agents that reject /secrets.
+                var mayOwnSecrets =
+                    spec.TaskTemplate?.ContainerSpec?.Secrets is { Length: > 0 } ||
+                    application.SecretHoldExpiresAt is not null ||
+                    application.ServiceId is not null;
+                try
+                {
+                    await CheckClusterAsync(application.SwarmId, CancellationToken.None);
+                    if (mayOwnSecrets)
+                    {
+                        await RemoveOwnedApplicationSecretsAsync(application, CancellationToken.None);
+                        await CheckClusterAsync(application.SwarmId, CancellationToken.None);
+                    }
+                    store.Remove(application);
+                    await store.SaveAsync(CancellationToken.None);
+                }
+                catch
+                {
+                    application.Removing = true;
+                    await store.SaveAsync(CancellationToken.None);
+                }
                 throw;
             }
         }
@@ -258,7 +440,21 @@ public sealed partial class SwarmApplications(
             .Where(task => task.ServiceId == service.Id).ToArray();
         var application = await store.FindAsync(swarm, service.Spec.Name!, cancellation);
         application = await ReconcileLiveCredentialReadPathAsync(swarm, application, service, cancellation);
-        return Describe(service, tasks, application);
+        ApplicationSettingsResponse? settings = null;
+        IReadOnlyDictionary<string, DockerSecret>? swarmSecrets = null;
+        if (application is not null && IsOwned(application, service))
+        {
+            var desired = service.ServiceStatus?.DesiredTasks ?? service.Spec.Mode?.Replicated?.Replicas ??
+                (ulong)tasks.Count(task => task.DesiredState == "running");
+            var hasSecrets = service.Spec.TaskTemplate?.ContainerSpec?.Secrets is { Length: > 0 } ||
+                tasks.Any(task => task.Spec?.ContainerSpec?.Secrets is { Length: > 0 });
+            swarmSecrets = hasSecrets
+                ? await LoadApplicationSecretsAsync(swarm, application.Name, application.IntentId, cancellation)
+                : new Dictionary<string, DockerSecret>(StringComparer.Ordinal);
+            settings = ApplicationSettings.DescribeSettings(service, tasks, swarmSecrets, desired);
+        }
+
+        return Describe(service, tasks, application, settings, swarmSecrets);
     }
 
     public async Task<ServiceListItemResponse[]> ListAsync(string swarm, CancellationToken cancellation)
@@ -283,7 +479,21 @@ public sealed partial class SwarmApplications(
                     applications.Remove(service.Spec.Name!);
                     owned = await ReconcileLiveCredentialReadPathAsync(swarm, candidate, service, cancellation);
                 }
-                results.Add(Describe(service, tasks[service.Id].ToArray(), owned));
+                var serviceTasks = tasks[service.Id].ToArray();
+                IReadOnlyDictionary<string, DockerSecret>? swarmSecrets = null;
+                if (owned is not null && HasSecretWithMissingFileName(service, serviceTasks))
+                {
+                    try
+                    {
+                        swarmSecrets = await LoadApplicationSecretsAsync(swarm, owned.Name, owned.IntentId, cancellation);
+                    }
+                    catch (Exception error) when (error is ApplicationProblem or HttpRequestException or JsonException or TimeoutException ||
+                        (error is OperationCanceledException && !cancellation.IsCancellationRequested))
+                    {
+                        // Best-effort metadata lookup for empty File.Name fallback during list polling.
+                    }
+                }
+                results.Add(Describe(service, serviceTasks, owned, swarmSecrets: swarmSecrets));
             }
         }
 
@@ -314,8 +524,44 @@ public sealed partial class SwarmApplications(
             spec?.Labels?.GetValueOrDefault(KindLabel), application.RegistryCredentialId);
     }
 
+    private static bool HasSecretWithMissingFileName(DockerServiceListItem service, DockerSwarmTask[] tasks)
+    {
+        if (service.Spec.TaskTemplate?.ContainerSpec?.Secrets?.Any(r => string.IsNullOrWhiteSpace(r.File?.Name)) == true)
+            return true;
+        return tasks.Any(t => t.Spec?.ContainerSpec?.Secrets?.Any(r => string.IsNullOrWhiteSpace(r.File?.Name)) == true);
+    }
+
+    private static bool HasRunningTaskSettingsMismatch(
+        DockerServiceListItem service,
+        DockerSwarmTask[] tasks,
+        IReadOnlyDictionary<string, DockerSecret>? swarmSecrets)
+    {
+        var desiredContainer = service.Spec.TaskTemplate?.ContainerSpec;
+        if (desiredContainer is null)
+            return false;
+
+        var sawRunningTask = false;
+        foreach (var task in tasks)
+        {
+            if (!string.Equals(task.Status?.State, "running", StringComparison.Ordinal))
+                continue;
+            sawRunningTask = true;
+            if (task.Spec?.ContainerSpec is not { } runningContainer)
+                return true;
+            if (!ApplicationSettings.EnvEquals(runningContainer.Env, desiredContainer.Env) ||
+                !ApplicationSettings.SecretRefsEqual(runningContainer.Secrets, desiredContainer.Secrets, swarmSecrets))
+            {
+                return true;
+            }
+        }
+
+        return !sawRunningTask;
+    }
+
     private static ServiceListItemResponse Describe(
-        DockerServiceListItem service, DockerSwarmTask[] tasks, SwarmApplication? application)
+        DockerServiceListItem service, DockerSwarmTask[] tasks, SwarmApplication? application,
+        ApplicationSettingsResponse? settings = null,
+        IReadOnlyDictionary<string, DockerSecret>? swarmSecrets = null)
     {
         var image = service.Spec.TaskTemplate?.ContainerSpec?.Image;
         var separator = image?.IndexOf('@') ?? -1;
@@ -329,10 +575,17 @@ public sealed partial class SwarmApplications(
         var currentTemplateTasks = tasks
             .Where(task => rolledBack || task.Spec is null || template is null ||
                 (task.Spec.ForceUpdate.GetValueOrDefault() == template.ForceUpdate.GetValueOrDefault() &&
-                 task.Spec.ContainerSpec?.Image == template.ContainerSpec?.Image))
+                 task.Spec.ContainerSpec?.Image == template.ContainerSpec?.Image &&
+                 ApplicationSettings.EnvEquals(task.Spec.ContainerSpec?.Env, template.ContainerSpec?.Env) &&
+                 ApplicationSettings.SecretRefsEqual(task.Spec.ContainerSpec?.Secrets, template.ContainerSpec?.Secrets, swarmSecrets)))
             .Where(task => service.UpdateStatus?.StartedAt is not { } started || task.CreatedAt is not { } created ||
                 created >= started)
             .ToArray();
+
+        var managed = application is not null && IsOwned(application, service);
+        var settingsMismatch = managed && !rolledBack && desired > 0 &&
+            (settings is { InSync: false } || HasRunningTaskSettingsMismatch(service, tasks, swarmSecrets));
+        var ready = running == desired && !settingsMismatch;
 
         // Keep the latest failure per unavailable slot even when SwarmKit spawns a preparing replacement,
         // and retain rollback-causing task errors after SwarmKit restores the previous spec.
@@ -349,7 +602,7 @@ public sealed partial class SwarmApplications(
             var failure = ordered.FirstOrDefault(task =>
                 (!string.IsNullOrWhiteSpace(task.Status?.Err) || task.Status?.State is "rejected" or "failed") &&
                 (rolledBack || task.DesiredState == "running" ||
-                    ((running < desired || updateState is "updating" or "paused") &&
+                    ((!ready || updateState is "updating" or "paused") &&
                      (service.Spec.Mode?.Replicated?.Replicas is not { } replicas || task.Slot <= replicas))));
             if (failure is not null)
                 slotErrors.Add(failure);
@@ -359,16 +612,15 @@ public sealed partial class SwarmApplications(
             .OrderByDescending(task => task.UpdatedAt ?? task.CreatedAt)
             .Select(task => new ServiceTaskError(task.Id, task.Status?.State, task.Status?.Message, task.Status?.Err))
             .ToArray();
-        var status = updateState is not null && (updateState != "completed" || running == desired)
+        var status = updateState is not null && (updateState != "completed" || ready)
             ? updateState
-            : (errors.Length > 0 && running < desired ? "degraded" :
-                running == desired ? "ready" : "deploying");
-        var managed = application is not null && IsOwned(application, service);
+            : (errors.Length > 0 && !ready ? "degraded" :
+                ready ? "ready" : "deploying");
         var effectiveCredentialId = managed ? application?.RegistryCredentialId : null;
         return new(service.Id, service.Spec.Name!, image, service.Version?.Index,
             separator < 0 ? null : image![(separator + 1)..], desired, running, status, service.UpdateStatus?.Message,
             errors, managed, managed ? service.Spec.Labels?.GetValueOrDefault(KindLabel) : null,
-            effectiveCredentialId);
+            effectiveCredentialId, managed ? settings : null);
     }
 
     public async Task<UpdateServiceResponse> UpdateAsync(string swarm, string id, ulong version, DockerServiceSpec spec,
@@ -389,11 +641,40 @@ public sealed partial class SwarmApplications(
             if (spec.Name is not null && spec.Name != current.Name)
                 throw new ApplicationProblem(400, "An application name cannot be changed.");
 
+            var isRollback = string.Equals(rollback, "previous", StringComparison.Ordinal);
+            if (!isRollback && spec.TaskTemplate?.ContainerSpec?.Secrets is not null)
+                throw new ApplicationProblem(400, "Manage application secrets through the dedicated secrets endpoints.");
+
+            if (!isRollback && spec.TaskTemplate?.ContainerSpec?.Env is { } incomingEnv)
+            {
+                var validatedEnv = ApplicationSettings.NormalizeAndValidateRawEnv(incomingEnv);
+                spec = spec with
+                {
+                    TaskTemplate = spec.TaskTemplate with
+                    {
+                        ContainerSpec = spec.TaskTemplate.ContainerSpec with
+                        {
+                            Env = validatedEnv
+                        }
+                    }
+                };
+            }
+
             var incomingImage = spec.TaskTemplate?.ContainerSpec?.Image;
             var imageChanged = !string.IsNullOrWhiteSpace(incomingImage) &&
                 !string.Equals(incomingImage, current.TaskTemplate?.ContainerSpec?.Image, StringComparison.Ordinal);
 
             spec = MergeSpec(current, spec);
+            if (spec.TaskTemplate?.ContainerSpec?.Env is { Length: 0 })
+            {
+                spec = spec with
+                {
+                    TaskTemplate = spec.TaskTemplate with
+                    {
+                        ContainerSpec = spec.TaskTemplate.ContainerSpec with { Env = null }
+                    }
+                };
+            }
             spec = spec with
             {
                 Mode = ReplicatedMode(spec.Mode),
@@ -406,7 +687,6 @@ public sealed partial class SwarmApplications(
 
             var application = await store.FindAsync(swarm, current.Name!, cancellation);
             var targetImage = spec.TaskTemplate?.ContainerSpec?.Image;
-            var isRollback = string.Equals(rollback, "previous", StringComparison.Ordinal);
             if (isRollback && registryCredentialId is not null)
             {
                 throw new ApplicationProblem(400,
@@ -589,6 +869,10 @@ public sealed partial class SwarmApplications(
                 recordedBaseline = true;
             }
 
+            var hasEvictedSecrets = !usesNativeRollback && HasEvictedPreviousSecrets(service, spec);
+            var hasIntroducedSecrets = !usesNativeRollback && HasIntroducedSecrets(service, spec);
+            var trackSecretTransition = hasEvictedSecrets || hasIntroducedSecrets || usesNativeRollback;
+            var (prePersistedSecretHold, priorSecretHold) = await PrepareEvictingUpdateHoldAsync(application, trackSecretTransition, cancellation);
             DockerServiceUpdateResponse result;
             try
             {
@@ -596,8 +880,7 @@ public sealed partial class SwarmApplications(
                 // request does not leave an in-flight update racing with credential deletion.
                 result = await docker.UpdateServiceAsync(id, version, spec, effectiveAuthFrom, effectiveRollback, headerToSend, CancellationToken.None);
             }
-            catch (HttpRequestException error) when ((prePersistedPending || recordedBaseline) &&
-                error.StatusCode is { } status && (int)status is >= 400 and < 500)
+            catch (HttpRequestException error) when (error.StatusCode is { } status && (int)status is >= 400 and < 500)
             {
                 if (prePersistedPending)
                 {
@@ -608,6 +891,9 @@ public sealed partial class SwarmApplications(
                     await store.SaveAsync(CancellationToken.None);
                 }
 
+                if (prePersistedSecretHold)
+                    await SetSecretHoldAsync(application, priorSecretHold, CancellationToken.None);
+
                 if (recordedBaseline)
                 {
                     if (hadPriorBaseline)
@@ -616,6 +902,12 @@ public sealed partial class SwarmApplications(
                         gate.UpdateBaselines.TryRemove((swarm, service.Id), out _);
                 }
 
+                throw;
+            }
+            catch
+            {
+                if (trackSecretTransition)
+                    await RefreshEvictingUpdateHoldAsync(swarm, service.Spec.Name!, application, priorSecretHold);
                 throw;
             }
 
@@ -643,6 +935,8 @@ public sealed partial class SwarmApplications(
                 if (nextPrevious is null || service.UpdateStatus?.StartedAt is null)
                     gate.UpdateBaselines.TryRemove((swarm, service.Id), out _);
             }
+            DockerServiceListItem? rolledBackService = null;
+            var ingressAdjusted = false;
             if (usesNativeRollback)
             {
                 // Native rollback=previous fallback when PreviousSpec was not present on inspect.
@@ -652,20 +946,28 @@ public sealed partial class SwarmApplications(
                     if (rolledBack?.Version is null)
                         break;
 
+                    rolledBackService = rolledBack;
                     await SyncCredentialFromSpecLabelAsync(application, rolledBack, CancellationToken.None);
 
                     try
                     {
+                        var nativeChanged = HasNativeRollbackSecretChanges(service, rolledBack);
                         if (ingress is not null && IngressAttachment(rolledBack, ManagedRoute.RouteId(rolledBack.Id)) is null)
                         {
-                            await docker.UpdateServiceAsync(rolledBack.Id, rolledBack.Version.Index,
-                                AttachIngress(rolledBack.Spec, ingress), registryAuthFrom: "spec", cancellationToken: cancellation);
+                            var attachRollback = await AttachIngressWithSecretCleanupAsync(
+                                swarm, rolledBack, ingress.Target!, ManagedRoute.RouteId(rolledBack.Id), cancellation,
+                                overridePriorHold: true, priorHoldOverride: priorSecretHold,
+                                forceResolveHold: nativeChanged, requireSettledRollout: nativeChanged);
+                            ingressAdjusted = attachRollback.Changed;
                         }
                         else if (ingress is null && IngressAttachment(rolledBack, ManagedRoute.RouteId(rolledBack.Id)) is { } restoredIngress &&
                             !await IsRoutePublishedAsync(swarm, service.Spec.Name!, cancellation))
                         {
                             var removeEmpty = await IsIngressAttachmentOwnedAsync(swarm, service.Spec.Name!, cancellation);
-                            await docker.RemoveIngressAliasAsync(rolledBack.Id, restoredIngress.Target, removeEmpty, ManagedRoute.RouteId(rolledBack.Id), cancellation);
+                            ingressAdjusted = await RemoveIngressAliasWithSecretCleanupAsync(
+                                swarm, rolledBack.Id, restoredIngress.Target, removeEmpty, ManagedRoute.RouteId(rolledBack.Id), cancellation,
+                                overridePriorHold: true, priorHoldOverride: priorSecretHold,
+                                forceResolveHold: nativeChanged, requireSettledRollout: nativeChanged);
                         }
                         break;
                     }
@@ -675,6 +977,27 @@ public sealed partial class SwarmApplications(
                     {
                         await Task.Delay(100 * attempt, cancellation);
                     }
+                }
+            }
+
+            if (!usesNativeRollback && (trackSecretTransition || priorSecretHold is not null))
+            {
+                await ResolvePostUpdateSecretHoldAsync(
+                    swarm, service, spec, service.Spec, application, priorSecretHold,
+                    requireSettledRollout: hasIntroducedSecrets);
+            }
+            else if (usesNativeRollback && !ingressAdjusted && rolledBackService is not null)
+            {
+                var nativeRollbackChangedSecrets = HasNativeRollbackSecretChanges(service, rolledBackService);
+                if (priorSecretHold is not null || nativeRollbackChangedSecrets)
+                {
+                    await ResolvePostUpdateSecretHoldAsync(
+                        swarm, rolledBackService, rolledBackService.Spec, rolledBackService.PreviousSpec,
+                        application, priorSecretHold, requireSettledRollout: nativeRollbackChangedSecrets);
+                }
+                else if (prePersistedSecretHold)
+                {
+                    await SetSecretHoldAsync(application, priorSecretHold, CancellationToken.None);
                 }
             }
             return new(result.Warnings);
@@ -846,6 +1169,1129 @@ public sealed partial class SwarmApplications(
             gate.UpdateBaselines.TryRemove((application.SwarmId, service.Id), out _);
     }
 
+    public async Task<UpdateServiceResponse> UpdateEnvironmentAsync(
+        string swarm, string id, ulong version, UpdateEnvironmentRequest request, CancellationToken cancellation)
+    {
+        if (request.Variables is null)
+            throw new ApplicationProblem(400, "Provide a variables array (pass an empty array to clear all environment variables).");
+
+        var normalizedEnv = ApplicationSettings.NormalizeAndValidateEnv(request.Variables);
+        var effectiveEnv = normalizedEnv.Length > 0 ? normalizedEnv : null;
+
+        var swarmGate = gate.ForSwarm(swarm);
+        await swarmGate.WaitAsync(cancellation);
+        var credentialGateHeld = false;
+        try
+        {
+            await CheckClusterAsync(swarm, cancellation);
+            var service = await GetManagedAsync(swarm, id, cancellation);
+            if (version != service.Version?.Index)
+                throw new ApplicationProblem(409, "The application changed. Refresh it before updating environment variables.");
+
+            var current = service.Spec;
+            var currentTask = current.TaskTemplate ?? new();
+            var currentContainer = currentTask.ContainerSpec ?? new();
+            var updatedSpec = current with
+            {
+                TaskTemplate = currentTask with
+                {
+                    ContainerSpec = currentContainer with { Env = effectiveEnv }
+                }
+            };
+
+            if (DockerService.MeasureServiceSpecBytes(updatedSpec) > 15 * 1024 * 1024)
+                throw new ApplicationProblem(413, "Application specification exceeds the 15 MiB limit.");
+
+            var (authHeader, authFrom, heldGate) = await ResolveManagedPullAuthAsync(swarm, service, cancellation);
+            credentialGateHeld = heldGate;
+
+            var application = await store.FindAsync(swarm, service.Spec.Name!, cancellation);
+            var hasEvictedSecrets = HasEvictedPreviousSecrets(service, updatedSpec);
+
+            await CheckClusterAsync(swarm, cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            var (prePersistedHold, priorHold) = await PrepareEvictingUpdateHoldAsync(application, hasEvictedSecrets, cancellation);
+
+            DockerServiceUpdateResponse result;
+            try
+            {
+                result = await docker.UpdateServiceAsync(
+                    service.Id, version, updatedSpec, authFrom, registryAuth: authHeader, cancellationToken: CancellationToken.None);
+            }
+            catch (HttpRequestException error) when (error.StatusCode is { } status && (int)status is >= 400 and < 500)
+            {
+                if (prePersistedHold)
+                    await SetSecretHoldAsync(application, priorHold, CancellationToken.None);
+                throw;
+            }
+            catch
+            {
+                if (hasEvictedSecrets)
+                    await RefreshEvictingUpdateHoldAsync(swarm, service.Spec.Name!, application, priorHold);
+                throw;
+            }
+
+            if (hasEvictedSecrets || priorHold is not null)
+                await ResolvePostUpdateSecretHoldAsync(swarm, service, updatedSpec, service.Spec, application, priorHold);
+
+            return new(result.Warnings);
+        }
+        finally
+        {
+            if (credentialGateHeld)
+                gate.CredentialGate.Release();
+            swarmGate.Release();
+        }
+    }
+
+    public async Task<ApplicationSecretMutationResponse> CreateSecretAsync(
+        string swarm, string id, ulong version, CreateApplicationSecretRequest request, CancellationToken cancellation)
+    {
+        var logicalName = ApplicationSettings.ValidateSecretName(request.Name);
+        var target = ApplicationSettings.ValidateSecretTarget(request.Target, logicalName);
+        var valueBytes = ApplicationSettings.ValidateSecretValue(request.Value);
+
+        var swarmGate = gate.ForSwarm(swarm);
+        await swarmGate.WaitAsync(cancellation);
+        var credentialGateHeld = false;
+        string? createdSecretId = null;
+        var createOutcomeAmbiguous = false;
+        var updateOutcomeAmbiguous = false;
+        SwarmApplication? applicationRecord = null;
+        long? priorSecretHoldExpiresAt = null;
+        try
+        {
+            await CheckClusterAsync(swarm, cancellation);
+            var service = await GetManagedAsync(swarm, id, cancellation);
+            if (version != service.Version?.Index)
+                throw new ApplicationProblem(409, "The application changed. Refresh it before adding a secret.");
+
+            var intentId = service.Spec.Labels![IntentLabel];
+            var swarmSecrets = await LoadApplicationSecretsAsync(swarm, service.Spec.Name!, intentId, cancellation);
+            var currentRefs = service.Spec.TaskTemplate?.ContainerSpec?.Secrets ?? [];
+            if (currentRefs.Length >= ApplicationSettings.MaxSecretCount)
+                throw new ApplicationProblem(400, $"An application can define at most {ApplicationSettings.MaxSecretCount} secrets.");
+
+            var desiredMountPath = ApplicationSettings.MountPath(target);
+            foreach (var existingRef in currentRefs)
+            {
+                var (existingName, existingTarget, _, _, existingManaged) = ApplicationSettings.ResolveSecretMetadata(existingRef, swarmSecrets);
+                if (existingManaged && string.Equals(existingName, logicalName, StringComparison.Ordinal))
+                    throw new ApplicationProblem(409, $"A secret named '{logicalName}' already exists on this application. Rotate it to update its value.");
+                if (string.Equals(ApplicationSettings.MountPath(existingTarget), desiredMountPath, StringComparison.Ordinal))
+                    throw new ApplicationProblem(409, $"Another secret already mounts at '{desiredMountPath}'. Choose a different target filename.");
+            }
+
+            var (authHeader, authFrom, heldGate) = await ResolveManagedPullAuthAsync(swarm, service, cancellation);
+            credentialGateHeld = heldGate;
+
+            var nextVersion = NextSecretVersion(logicalName, currentRefs, swarmSecrets);
+            var nowMs = NowMs();
+            var dockerSecretName = ApplicationSettings.BuildDockerSecretName(intentId, logicalName, nextVersion);
+            var labels = ApplicationSettings.BuildSecretLabels(
+                swarm, service.Spec.Name!, intentId, logicalName, target, nextVersion, nowMs,
+                SwarmLabel, ApplicationLabel, IntentLabel);
+
+            await CheckClusterAsync(swarm, cancellation);
+            cancellation.ThrowIfCancellationRequested();
+
+            // Persist a dedicated secret hold deadline before dispatching secret creation so a late commit
+            // after a transport timeout or crash cannot be stranded by an immediate app deletion or missed by cleanup.
+            applicationRecord = await store.FindAsync(swarm, service.Spec.Name!, cancellation);
+            if (applicationRecord is not null)
+            {
+                priorSecretHoldExpiresAt = applicationRecord.SecretHoldExpiresAt;
+                var deadline = NextHoldDeadlineMs();
+                applicationRecord.SecretHoldExpiresAt = priorSecretHoldExpiresAt is { } existing && existing > deadline
+                    ? existing
+                    : deadline;
+                await store.SaveAsync(cancellation);
+            }
+
+            // Decouple dispatched secret creation and service update from caller cancellation so
+            // cancellation never strands a created secret without awaiting its ID for cleanup.
+            DockerSecretCreateResponse created;
+            try
+            {
+                created = await docker.CreateSecretAsync(
+                    new DockerSecretCreateRequest(dockerSecretName, Convert.ToBase64String(valueBytes), labels),
+                    CancellationToken.None);
+            }
+            catch (HttpRequestException error) when (error.StatusCode is { } status && (int)status is >= 400 and < 500)
+            {
+                throw;
+            }
+            catch
+            {
+                createOutcomeAmbiguous = true;
+                throw;
+            }
+            createdSecretId = created.Id;
+
+            cancellation.ThrowIfCancellationRequested();
+            await CheckClusterAsync(swarm, cancellation);
+            var newReference = ApplicationSettings.BuildSecretReference(created.Id, dockerSecretName, target);
+            var currentTask = service.Spec.TaskTemplate ?? new();
+            var currentContainer = currentTask.ContainerSpec ?? new();
+            var updatedSpec = service.Spec with
+            {
+                TaskTemplate = currentTask with
+                {
+                    ContainerSpec = currentContainer with
+                    {
+                        Secrets = [.. currentRefs, newReference]
+                    }
+                }
+            };
+
+            if (DockerService.MeasureServiceSpecBytes(updatedSpec) > 15 * 1024 * 1024)
+                throw new ApplicationProblem(413, "Application specification exceeds the 15 MiB limit.");
+
+            DockerServiceUpdateResponse result;
+            try
+            {
+                result = await docker.UpdateServiceAsync(
+                    service.Id, version, updatedSpec, authFrom, registryAuth: authHeader, cancellationToken: CancellationToken.None);
+            }
+            catch (HttpRequestException error) when (error.StatusCode is { } status && (int)status is >= 400 and < 500)
+            {
+                throw;
+            }
+            catch
+            {
+                updateOutcomeAmbiguous = true;
+                throw;
+            }
+            createdSecretId = null;
+
+            var pruneStartedAtMs = NowMs();
+            var pruned = await PruneUnreferencedSecretsAsync(
+                swarm, service.Spec.Name!, intentId, service.Id, updatedSpec, service.Spec,
+                CancellationToken.None, requireSettledRollout: true);
+            var nextHold = pruned
+                ? (priorSecretHoldExpiresAt is null || pruneStartedAtMs >= priorSecretHoldExpiresAt
+                    ? null
+                    : priorSecretHoldExpiresAt)
+                : (priorSecretHoldExpiresAt ?? 0);
+            await SetSecretHoldAsync(applicationRecord, nextHold, CancellationToken.None);
+
+            var response = new ApplicationSecretResponse(
+                logicalName, target, ApplicationSettings.MountPath(target), nextVersion, nowMs,
+                created.Id, ActiveOnRunningTasks: false, ActiveVersion: null);
+            return new(response, result.Warnings);
+        }
+        catch
+        {
+            if (createdSecretId is not null && !updateOutcomeAmbiguous)
+            {
+                if (await TryRemoveSecretOnVerifiedSwarmAsync(swarm, createdSecretId, CancellationToken.None))
+                    await SetSecretHoldAsync(applicationRecord, priorSecretHoldExpiresAt, CancellationToken.None);
+                else if (applicationRecord is not null)
+                {
+                    var deadline = NextHoldDeadlineMs();
+                    var nextHold = priorSecretHoldExpiresAt is { } existing && existing > deadline ? existing : deadline;
+                    await SetSecretHoldAsync(applicationRecord, nextHold, CancellationToken.None);
+                }
+            }
+            else if (!createOutcomeAmbiguous && !updateOutcomeAmbiguous)
+            {
+                await SetSecretHoldAsync(applicationRecord, priorSecretHoldExpiresAt, CancellationToken.None);
+            }
+            else if (applicationRecord is not null)
+            {
+                var deadline = NextHoldDeadlineMs();
+                var nextHold = priorSecretHoldExpiresAt is { } existing && existing > deadline ? existing : deadline;
+                await SetSecretHoldAsync(applicationRecord, nextHold, CancellationToken.None);
+            }
+            throw;
+        }
+        finally
+        {
+            if (credentialGateHeld)
+                gate.CredentialGate.Release();
+            swarmGate.Release();
+        }
+    }
+
+    public async Task<ApplicationSecretMutationResponse> RotateSecretAsync(
+        string swarm, string id, string secretName, ulong version, RotateApplicationSecretRequest request,
+        CancellationToken cancellation)
+    {
+        var logicalName = ApplicationSettings.ValidateSecretName(secretName);
+        var valueBytes = ApplicationSettings.ValidateSecretValue(request.Value);
+
+        var swarmGate = gate.ForSwarm(swarm);
+        await swarmGate.WaitAsync(cancellation);
+        var credentialGateHeld = false;
+        string? createdSecretId = null;
+        var createOutcomeAmbiguous = false;
+        var updateOutcomeAmbiguous = false;
+        SwarmApplication? applicationRecord = null;
+        long? priorSecretHoldExpiresAt = null;
+        try
+        {
+            await CheckClusterAsync(swarm, cancellation);
+            var service = await GetManagedAsync(swarm, id, cancellation);
+            if (version != service.Version?.Index)
+                throw new ApplicationProblem(409, "The application changed. Refresh it before rotating a secret.");
+
+            var intentId = service.Spec.Labels![IntentLabel];
+            var swarmSecrets = await LoadApplicationSecretsAsync(swarm, service.Spec.Name!, intentId, cancellation);
+            var currentRefs = service.Spec.TaskTemplate?.ContainerSpec?.Secrets ?? [];
+
+            var (matchIndex, rawTarget) = FindUniqueManagedSecretReference(currentRefs, swarmSecrets, logicalName);
+            var target = ApplicationSettings.ValidateSecretTarget(rawTarget, logicalName);
+
+            var (authHeader, authFrom, heldGate) = await ResolveManagedPullAuthAsync(swarm, service, cancellation);
+            credentialGateHeld = heldGate;
+
+            var nextVersion = NextSecretVersion(logicalName, currentRefs, swarmSecrets);
+            var nowMs = NowMs();
+            var dockerSecretName = ApplicationSettings.BuildDockerSecretName(intentId, logicalName, nextVersion);
+            var labels = ApplicationSettings.BuildSecretLabels(
+                swarm, service.Spec.Name!, intentId, logicalName, target, nextVersion, nowMs,
+                SwarmLabel, ApplicationLabel, IntentLabel);
+
+            await CheckClusterAsync(swarm, cancellation);
+            cancellation.ThrowIfCancellationRequested();
+
+            applicationRecord = await store.FindAsync(swarm, service.Spec.Name!, cancellation);
+            if (applicationRecord is not null)
+            {
+                priorSecretHoldExpiresAt = applicationRecord.SecretHoldExpiresAt;
+                var deadline = NextHoldDeadlineMs();
+                applicationRecord.SecretHoldExpiresAt = priorSecretHoldExpiresAt is { } existing && existing > deadline
+                    ? existing
+                    : deadline;
+                await store.SaveAsync(cancellation);
+            }
+
+            // Decouple dispatched secret creation and service update from caller cancellation so
+            // cancellation never strands a created secret without awaiting its ID for cleanup.
+            DockerSecretCreateResponse created;
+            try
+            {
+                created = await docker.CreateSecretAsync(
+                    new DockerSecretCreateRequest(dockerSecretName, Convert.ToBase64String(valueBytes), labels),
+                    CancellationToken.None);
+            }
+            catch (HttpRequestException error) when (error.StatusCode is { } status && (int)status is >= 400 and < 500)
+            {
+                throw;
+            }
+            catch
+            {
+                createOutcomeAmbiguous = true;
+                throw;
+            }
+            createdSecretId = created.Id;
+
+            cancellation.ThrowIfCancellationRequested();
+            await CheckClusterAsync(swarm, cancellation);
+            var updatedRefs = currentRefs.ToArray();
+            updatedRefs[matchIndex] = ApplicationSettings.BuildSecretReference(created.Id, dockerSecretName, target);
+
+            var currentTask = service.Spec.TaskTemplate ?? new();
+            var currentContainer = currentTask.ContainerSpec ?? new();
+            var updatedSpec = service.Spec with
+            {
+                TaskTemplate = currentTask with
+                {
+                    ContainerSpec = currentContainer with { Secrets = updatedRefs }
+                }
+            };
+
+            if (DockerService.MeasureServiceSpecBytes(updatedSpec) > 15 * 1024 * 1024)
+                throw new ApplicationProblem(413, "Application specification exceeds the 15 MiB limit.");
+
+            DockerServiceUpdateResponse result;
+            try
+            {
+                result = await docker.UpdateServiceAsync(
+                    service.Id, version, updatedSpec, authFrom, registryAuth: authHeader, cancellationToken: CancellationToken.None);
+            }
+            catch (HttpRequestException error) when (error.StatusCode is { } status && (int)status is >= 400 and < 500)
+            {
+                throw;
+            }
+            catch
+            {
+                updateOutcomeAmbiguous = true;
+                throw;
+            }
+            createdSecretId = null;
+
+            var pruneStartedAtMs = NowMs();
+            var pruned = await PruneUnreferencedSecretsAsync(
+                swarm, service.Spec.Name!, intentId, service.Id, updatedSpec, service.Spec,
+                CancellationToken.None, requireSettledRollout: true);
+            var nextHold = pruned
+                ? (priorSecretHoldExpiresAt is null || pruneStartedAtMs >= priorSecretHoldExpiresAt
+                    ? null
+                    : priorSecretHoldExpiresAt)
+                : (priorSecretHoldExpiresAt ?? 0);
+            await SetSecretHoldAsync(applicationRecord, nextHold, CancellationToken.None);
+
+            var response = new ApplicationSecretResponse(
+                logicalName, target, ApplicationSettings.MountPath(target), nextVersion, nowMs,
+                created.Id, ActiveOnRunningTasks: false, ActiveVersion: null);
+            return new(response, result.Warnings);
+        }
+        catch
+        {
+            if (createdSecretId is not null && !updateOutcomeAmbiguous)
+            {
+                if (await TryRemoveSecretOnVerifiedSwarmAsync(swarm, createdSecretId, CancellationToken.None))
+                    await SetSecretHoldAsync(applicationRecord, priorSecretHoldExpiresAt, CancellationToken.None);
+                else if (applicationRecord is not null)
+                {
+                    var deadline = NextHoldDeadlineMs();
+                    var nextHold = priorSecretHoldExpiresAt is { } existing && existing > deadline ? existing : deadline;
+                    await SetSecretHoldAsync(applicationRecord, nextHold, CancellationToken.None);
+                }
+            }
+            else if (!createOutcomeAmbiguous && !updateOutcomeAmbiguous)
+            {
+                await SetSecretHoldAsync(applicationRecord, priorSecretHoldExpiresAt, CancellationToken.None);
+            }
+            else if (applicationRecord is not null)
+            {
+                var deadline = NextHoldDeadlineMs();
+                var nextHold = priorSecretHoldExpiresAt is { } existing && existing > deadline ? existing : deadline;
+                await SetSecretHoldAsync(applicationRecord, nextHold, CancellationToken.None);
+            }
+            throw;
+        }
+        finally
+        {
+            if (credentialGateHeld)
+                gate.CredentialGate.Release();
+            swarmGate.Release();
+        }
+    }
+
+    public async Task<UpdateServiceResponse> RemoveSecretAsync(
+        string swarm, string id, string secretName, ulong version, CancellationToken cancellation)
+    {
+        var logicalName = ApplicationSettings.ValidateSecretName(secretName);
+
+        var swarmGate = gate.ForSwarm(swarm);
+        await swarmGate.WaitAsync(cancellation);
+        var credentialGateHeld = false;
+        try
+        {
+            await CheckClusterAsync(swarm, cancellation);
+            var service = await GetManagedAsync(swarm, id, cancellation);
+            if (version != service.Version?.Index)
+                throw new ApplicationProblem(409, "The application changed. Refresh it before removing a secret.");
+
+            var intentId = service.Spec.Labels![IntentLabel];
+            var swarmSecrets = await LoadApplicationSecretsAsync(swarm, service.Spec.Name!, intentId, cancellation);
+            var currentRefs = service.Spec.TaskTemplate?.ContainerSpec?.Secrets ?? [];
+
+            var (matchIndex, _) = FindUniqueManagedSecretReference(currentRefs, swarmSecrets, logicalName);
+            var remaining = new List<DockerSecretReference>(currentRefs.Length - 1);
+            for (var i = 0; i < currentRefs.Length; i++)
+            {
+                if (i != matchIndex)
+                    remaining.Add(currentRefs[i]);
+            }
+
+            var (authHeader, authFrom, heldGate) = await ResolveManagedPullAuthAsync(swarm, service, cancellation);
+            credentialGateHeld = heldGate;
+
+            var currentTask = service.Spec.TaskTemplate ?? new();
+            var currentContainer = currentTask.ContainerSpec ?? new();
+            var updatedSpec = service.Spec with
+            {
+                TaskTemplate = currentTask with
+                {
+                    ContainerSpec = currentContainer with
+                    {
+                        Secrets = remaining.Count > 0 ? remaining.ToArray() : null
+                    }
+                }
+            };
+
+            var applicationRecord = await store.FindAsync(swarm, service.Spec.Name!, cancellation);
+            var hasEvictedSecrets = HasEvictedPreviousSecrets(service, updatedSpec);
+
+            await CheckClusterAsync(swarm, cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            var (prePersistedHold, priorHold) = await PrepareEvictingUpdateHoldAsync(applicationRecord, hasEvictedSecrets, cancellation);
+
+            DockerServiceUpdateResponse result;
+            try
+            {
+                result = await docker.UpdateServiceAsync(
+                    service.Id, version, updatedSpec, authFrom, registryAuth: authHeader, cancellationToken: CancellationToken.None);
+            }
+            catch (HttpRequestException error) when (error.StatusCode is { } status && (int)status is >= 400 and < 500)
+            {
+                if (prePersistedHold)
+                    await SetSecretHoldAsync(applicationRecord, priorHold, CancellationToken.None);
+                throw;
+            }
+            catch
+            {
+                if (hasEvictedSecrets)
+                    await RefreshEvictingUpdateHoldAsync(swarm, service.Spec.Name!, applicationRecord, priorHold);
+                throw;
+            }
+
+            await ResolvePostUpdateSecretHoldAsync(swarm, service, updatedSpec, service.Spec, applicationRecord, priorHold);
+            return new(result.Warnings);
+        }
+        finally
+        {
+            if (credentialGateHeld)
+                gate.CredentialGate.Release();
+            swarmGate.Release();
+        }
+    }
+
+    private async Task<(string? AuthHeader, string? AuthFrom, bool HeldCredentialGate)> ResolveManagedPullAuthAsync(
+        string swarm, DockerServiceListItem service, CancellationToken cancellation)
+    {
+        var application = await store.FindAsync(swarm, service.Spec.Name!, cancellation);
+        var heldGate = false;
+        if (HasCredentialLabelMismatch(swarm, application, service) ||
+            !string.IsNullOrWhiteSpace(application?.RegistryCredentialId))
+        {
+            await gate.CredentialGate.WaitAsync(cancellation);
+            heldGate = true;
+        }
+
+        try
+        {
+            if (HasCredentialLabelMismatch(swarm, application, service))
+                await SyncCredentialFromSpecLabelAsync(application, service, cancellation);
+
+            if (!string.IsNullOrWhiteSpace(application?.RegistryCredentialId) && registries is not null)
+            {
+                var resolved = await registries.ResolveAuthForImageAsync(
+                    application.RegistryCredentialId,
+                    null,
+                    service.Spec.TaskTemplate?.ContainerSpec?.Image,
+                    cancellation);
+                return (resolved.EncodedHeader, null, heldGate);
+            }
+
+            return (null, "spec", heldGate);
+        }
+        catch
+        {
+            if (heldGate)
+                gate.CredentialGate.Release();
+            throw;
+        }
+    }
+
+    private async Task<Dictionary<string, DockerSecret>> LoadApplicationSecretsAsync(
+        string swarm, string appName, string intentId, CancellationToken cancellation)
+    {
+        try
+        {
+            var secrets = await docker.ListSecretsAsync(
+                new Dictionary<string, string[]>
+                {
+                    ["label"] = [$"{SwarmLabel}={swarm}", $"{ApplicationLabel}={appName}", $"{IntentLabel}={intentId}"]
+                },
+                cancellation);
+            var map = new Dictionary<string, DockerSecret>(secrets.Length, StringComparer.Ordinal);
+            foreach (var secret in secrets)
+            {
+                if (secret.Spec.Labels?.GetValueOrDefault(SwarmLabel) == swarm &&
+                    secret.Spec.Labels?.GetValueOrDefault(ApplicationLabel) == appName &&
+                    secret.Spec.Labels?.GetValueOrDefault(IntentLabel) == intentId)
+                {
+                    map[secret.Id] = secret;
+                }
+            }
+
+            return map;
+        }
+        catch (HttpRequestException error) when (isRemote && error.StatusCode == HttpStatusCode.BadRequest)
+        {
+            throw new ApplicationProblem(502,
+                "The remote UnHost agent does not support Swarm secrets yet. Upgrade the agent on this cluster and try again.");
+        }
+        catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.NotFound)
+        {
+            throw new ApplicationProblem(502, "Docker Swarm could not list application secrets.");
+        }
+    }
+
+    private static int NextSecretVersion(
+        string logicalName,
+        DockerSecretReference[] currentRefs,
+        IReadOnlyDictionary<string, DockerSecret> swarmSecrets)
+    {
+        var highest = 0;
+        foreach (var secret in swarmSecrets.Values)
+        {
+            if (!string.Equals(secret.Spec.Labels?.GetValueOrDefault(ApplicationSettings.SecretNameLabel), logicalName, StringComparison.Ordinal))
+                continue;
+            if (int.TryParse(secret.Spec.Labels?.GetValueOrDefault(ApplicationSettings.SecretVersionLabel), out var parsed) && parsed > highest)
+                highest = parsed;
+        }
+
+        foreach (var reference in currentRefs)
+        {
+            var (name, _, version, _, managed) = ApplicationSettings.ResolveSecretMetadata(reference, swarmSecrets);
+            if (managed && string.Equals(name, logicalName, StringComparison.Ordinal) && version > highest)
+                highest = version;
+        }
+
+        return checked(highest + 1);
+    }
+
+    private static (int Index, string Target) FindUniqueManagedSecretReference(
+        DockerSecretReference[] currentRefs,
+        IReadOnlyDictionary<string, DockerSecret> swarmSecrets,
+        string logicalName)
+    {
+        var matchIndex = -1;
+        string? target = null;
+        var hasExternalMatch = false;
+
+        for (var i = 0; i < currentRefs.Length; i++)
+        {
+            var (existingName, existingTarget, _, _, managed) = ApplicationSettings.ResolveSecretMetadata(currentRefs[i], swarmSecrets);
+            if (!string.Equals(existingName, logicalName, StringComparison.Ordinal))
+                continue;
+
+            if (!managed)
+            {
+                hasExternalMatch = true;
+                continue;
+            }
+
+            if (matchIndex >= 0)
+            {
+                throw new ApplicationProblem(409,
+                    $"Multiple UnHost-managed secrets match '{logicalName}'. Resolve the duplicate attachment before modifying it.");
+            }
+
+            matchIndex = i;
+            target = existingTarget;
+        }
+
+        if (matchIndex >= 0 && target is not null)
+            return (matchIndex, target);
+
+        if (hasExternalMatch)
+            throw new ApplicationProblem(403, $"Secret '{logicalName}' is managed outside UnHost and cannot be modified here.");
+
+        throw new ApplicationProblem(404, $"Secret '{logicalName}' was not found on this application.");
+    }
+
+    private static bool HasEvictedPreviousSecrets(DockerServiceListItem previousService, DockerServiceSpec updatedSpec)
+    {
+        var previousSecrets = previousService.PreviousSpec?.TaskTemplate?.ContainerSpec?.Secrets;
+        if (previousSecrets is not { Length: > 0 })
+            return false;
+
+        var retained = new HashSet<string>(StringComparer.Ordinal);
+        AddReferencedSecretIds(retained, previousService.Spec.TaskTemplate?.ContainerSpec?.Secrets);
+        AddReferencedSecretIds(retained, updatedSpec.TaskTemplate?.ContainerSpec?.Secrets);
+
+        foreach (var reference in previousSecrets)
+        {
+            if (!string.IsNullOrWhiteSpace(reference.SecretID) && !retained.Contains(reference.SecretID))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool HasIntroducedSecrets(DockerServiceListItem previousService, DockerServiceSpec updatedSpec)
+    {
+        var updatedSecrets = updatedSpec.TaskTemplate?.ContainerSpec?.Secrets;
+        if (updatedSecrets is not { Length: > 0 })
+            return false;
+
+        var current = new HashSet<string>(StringComparer.Ordinal);
+        AddReferencedSecretIds(current, previousService.Spec.TaskTemplate?.ContainerSpec?.Secrets);
+
+        foreach (var reference in updatedSecrets)
+        {
+            if (!string.IsNullOrWhiteSpace(reference.SecretID) && !current.Contains(reference.SecretID))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool HasNativeRollbackSecretChanges(DockerServiceListItem originalService, DockerServiceListItem rolledBackService)
+    {
+        if (HasIntroducedSecrets(originalService, rolledBackService.Spec))
+            return true;
+
+        var originalSecrets = originalService.Spec.TaskTemplate?.ContainerSpec?.Secrets;
+        if (originalSecrets is not { Length: > 0 })
+            return false;
+
+        var retained = new HashSet<string>(StringComparer.Ordinal);
+        AddReferencedSecretIds(retained, rolledBackService.Spec.TaskTemplate?.ContainerSpec?.Secrets);
+        AddReferencedSecretIds(retained, rolledBackService.PreviousSpec?.TaskTemplate?.ContainerSpec?.Secrets);
+
+        foreach (var reference in originalSecrets)
+        {
+            if (!string.IsNullOrWhiteSpace(reference.SecretID) && !retained.Contains(reference.SecretID))
+                return true;
+        }
+
+        return false;
+    }
+
+    private async Task<(bool PrePersisted, long? PriorHoldExpiresAt)> PrepareEvictingUpdateHoldAsync(
+        SwarmApplication? application, bool hasEvictedSecrets, CancellationToken cancellation)
+    {
+        var priorHold = application?.SecretHoldExpiresAt;
+        if (!hasEvictedSecrets || application is null)
+            return (false, priorHold);
+
+        var deadline = NextHoldDeadlineMs();
+        application.SecretHoldExpiresAt = priorHold is { } existing && existing > deadline
+            ? existing
+            : deadline;
+        await store.SaveAsync(cancellation);
+        return (true, priorHold);
+    }
+
+    private async Task ResolvePostUpdateSecretHoldAsync(
+        string swarm,
+        DockerServiceListItem previousService,
+        DockerServiceSpec currentSpec,
+        DockerServiceSpec? retainedPreviousSpec,
+        SwarmApplication? applicationRecord,
+        long? priorHoldExpiresAt,
+        bool requireSettledRollout = false)
+    {
+        var intentId = previousService.Spec.Labels?.GetValueOrDefault(IntentLabel);
+        var appName = previousService.Spec.Name;
+        if (string.IsNullOrWhiteSpace(intentId) || string.IsNullOrWhiteSpace(appName))
+            return;
+
+        applicationRecord ??= await store.FindAsync(swarm, appName, CancellationToken.None);
+        var pruneStartedAtMs = NowMs();
+        var pruned = await PruneUnreferencedSecretsAsync(
+            swarm, appName, intentId, previousService.Id, currentSpec, retainedPreviousSpec,
+            CancellationToken.None, requireSettledRollout: requireSettledRollout);
+        var nextHold = pruned
+            ? (priorHoldExpiresAt is null || pruneStartedAtMs >= priorHoldExpiresAt
+                ? null
+                : priorHoldExpiresAt)
+            : (priorHoldExpiresAt ?? 0);
+        await SetSecretHoldAsync(applicationRecord, nextHold, CancellationToken.None);
+    }
+
+    private async Task RefreshEvictingUpdateHoldAsync(
+        string swarm, string appName, SwarmApplication? applicationRecord, long? priorHoldExpiresAt)
+    {
+        try
+        {
+            applicationRecord ??= await store.FindAsync(swarm, appName, CancellationToken.None);
+            if (applicationRecord is null)
+                return;
+
+            var deadline = NextHoldDeadlineMs();
+            var nextHold = priorHoldExpiresAt is { } existing && existing > deadline
+                ? existing
+                : deadline;
+            await SetSecretHoldAsync(applicationRecord, nextHold, CancellationToken.None);
+        }
+        catch
+        {
+            // Best-effort hold refresh after an ambiguous service update failure; pre-dispatch hold remains persisted.
+        }
+    }
+
+    internal async Task<IngressAttachmentRollback> AttachIngressWithSecretCleanupAsync(
+        string swarm, DockerServiceListItem service, string network, string alias, CancellationToken cancellation,
+        bool overridePriorHold = false, long? priorHoldOverride = null, bool forceResolveHold = false, bool requireSettledRollout = false)
+    {
+        if (IngressAttachment(service, alias)?.Target == network)
+            return new(false, false);
+
+        var existing = (service.Spec.TaskTemplate?.Networks ?? service.Spec.Networks)?
+            .FirstOrDefault(item => item.Target == network);
+        var ingress = (existing ?? new() { Target = network }) with
+        {
+            Aliases = [.. (existing?.Aliases ?? []).Where(value => value != alias), alias]
+        };
+        var updatedSpec = AttachIngress(service.Spec, ingress);
+
+        var application = service.Spec.Name is { } appName
+            ? await store.FindAsync(swarm, appName, cancellation)
+            : null;
+        var hasEvictedSecrets = HasEvictedPreviousSecrets(service, updatedSpec);
+        cancellation.ThrowIfCancellationRequested();
+        var (prePersistedHold, detectedPriorHold) = await PrepareEvictingUpdateHoldAsync(application, hasEvictedSecrets, cancellation);
+        var priorHold = overridePriorHold ? priorHoldOverride : detectedPriorHold;
+
+        try
+        {
+            await docker.UpdateServiceAsync(
+                service.Id, service.Version!.Index, updatedSpec,
+                registryAuthFrom: "spec", cancellationToken: CancellationToken.None);
+        }
+        catch (HttpRequestException error) when (error.StatusCode is { } status && (int)status is >= 400 and < 500)
+        {
+            if (prePersistedHold)
+                await SetSecretHoldAsync(application, detectedPriorHold, CancellationToken.None);
+            throw;
+        }
+        catch
+        {
+            if (hasEvictedSecrets && service.Spec.Name is { } name)
+                await RefreshEvictingUpdateHoldAsync(swarm, name, application, priorHold);
+            throw;
+        }
+
+        if (hasEvictedSecrets || priorHold is not null || forceResolveHold)
+        {
+            await ResolvePostUpdateSecretHoldAsync(
+                swarm, service, updatedSpec, service.Spec, application, priorHold,
+                requireSettledRollout: requireSettledRollout);
+        }
+        else if (overridePriorHold)
+        {
+            await SetSecretHoldAsync(application, priorHold, CancellationToken.None);
+        }
+
+        return new(true, existing is null);
+    }
+
+    internal async Task<bool> RemoveIngressAliasWithSecretCleanupAsync(
+        string swarm, string serviceId, string? network, bool removeEmptyAttachment, string alias, CancellationToken cancellation,
+        bool overridePriorHold = false, long? priorHoldOverride = null, bool forceResolveHold = false, bool requireSettledRollout = false)
+    {
+        var service = await docker.InspectIfPresentAsync(serviceId, cancellation);
+        if (service?.Version is null)
+            return false;
+
+        if (RemoveIngressAliasFromSpec(service.Spec, network, removeEmptyAttachment, alias) is not { } updatedSpec)
+            return false;
+
+        var application = service.Spec.Name is { } appName
+            ? await store.FindAsync(swarm, appName, cancellation)
+            : null;
+        var hasEvictedSecrets = HasEvictedPreviousSecrets(service, updatedSpec);
+        cancellation.ThrowIfCancellationRequested();
+        var (prePersistedHold, detectedPriorHold) = await PrepareEvictingUpdateHoldAsync(application, hasEvictedSecrets, cancellation);
+        var priorHold = overridePriorHold ? priorHoldOverride : detectedPriorHold;
+
+        try
+        {
+            await docker.UpdateServiceAsync(
+                service.Id, service.Version.Index, updatedSpec,
+                registryAuthFrom: "spec", cancellationToken: CancellationToken.None);
+        }
+        catch (HttpRequestException error) when (error.StatusCode is { } status && (int)status is >= 400 and < 500)
+        {
+            if (prePersistedHold)
+                await SetSecretHoldAsync(application, detectedPriorHold, CancellationToken.None);
+            throw;
+        }
+        catch
+        {
+            if (hasEvictedSecrets && service.Spec.Name is { } name)
+                await RefreshEvictingUpdateHoldAsync(swarm, name, application, priorHold);
+            throw;
+        }
+
+        if (hasEvictedSecrets || priorHold is not null || forceResolveHold)
+        {
+            await ResolvePostUpdateSecretHoldAsync(
+                swarm, service, updatedSpec, service.Spec, application, priorHold,
+                requireSettledRollout: requireSettledRollout);
+        }
+        else if (overridePriorHold)
+        {
+            await SetSecretHoldAsync(application, priorHold, CancellationToken.None);
+        }
+
+        return true;
+    }
+
+    private async Task<bool> PruneUnreferencedSecretsAsync(
+        string swarm,
+        string appName,
+        string intentId,
+        string serviceId,
+        DockerServiceSpec currentSpec,
+        DockerServiceSpec? retainedPreviousSpec,
+        CancellationToken cancellation,
+        bool requireSettledRollout = false,
+        DockerServiceListItem? liveService = null)
+    {
+        try
+        {
+            await CheckClusterAsync(swarm, cancellation);
+            var swarmSecrets = await LoadApplicationSecretsAsync(swarm, appName, intentId, cancellation);
+            if (swarmSecrets.Count == 0)
+            {
+                await CheckClusterAsync(swarm, cancellation);
+                return true;
+            }
+
+            var specReferenced = new HashSet<string>(StringComparer.Ordinal);
+            AddReferencedSecretIds(specReferenced, currentSpec.TaskTemplate?.ContainerSpec?.Secrets);
+            AddReferencedSecretIds(specReferenced, retainedPreviousSpec?.TaskTemplate?.ContainerSpec?.Secrets);
+
+            DockerSwarmTask[] tasks;
+            var taskReferenced = new HashSet<string>(StringComparer.Ordinal);
+            try
+            {
+                tasks = await docker.ListTasksAsync(serviceId, cancellation);
+                foreach (var task in tasks)
+                {
+                    var isActive = task.Status?.State is "new" or "allocated" or "pending" or "assigned" or "accepted" or "preparing" or "ready" or "starting" or "running"
+                        || (string.IsNullOrWhiteSpace(task.Status?.State) && string.Equals(task.DesiredState, "running", StringComparison.Ordinal));
+                    if (!isActive)
+                        continue;
+
+                    // If any active task lacks container spec data, we cannot prove which secrets it still mounts.
+                    if (task.Spec?.ContainerSpec is null)
+                        return false;
+
+                    AddReferencedSecretIds(taskReferenced, task.Spec.ContainerSpec.Secrets);
+                }
+            }
+            catch
+            {
+                // Best-effort task inspection; skip pruning if tasks could not be listed safely.
+                return false;
+            }
+
+            var hasTaskOnlySecrets = swarmSecrets.Keys.Any(
+                secretId => !specReferenced.Contains(secretId) && taskReferenced.Contains(secretId));
+            var toRemove = swarmSecrets.Keys
+                .Where(secretId => !specReferenced.Contains(secretId) && !taskReferenced.Contains(secretId))
+                .ToArray();
+
+            var allRemoved = true;
+            foreach (var secretId in toRemove)
+            {
+                if (!await TryRemoveSecretAsync(secretId, cancellation))
+                    allRemoved = false;
+            }
+
+            await CheckClusterAsync(swarm, cancellation);
+            if (!allRemoved || hasTaskOnlySecrets)
+                return false;
+
+            if (requireSettledRollout)
+            {
+                var inspected = liveService ?? await docker.InspectIfPresentAsync(serviceId, cancellation);
+                if (inspected is null || !IsSecretRolloutSettled(inspected, currentSpec, tasks, swarmSecrets))
+                    return false;
+            }
+
+            return true;
+        }
+        catch
+        {
+            // Secret pruning is best-effort after the service update has already succeeded.
+            return false;
+        }
+    }
+
+    private static bool IsSecretRolloutSettled(
+        DockerServiceListItem liveService,
+        DockerServiceSpec currentSpec,
+        DockerSwarmTask[] tasks,
+        IReadOnlyDictionary<string, DockerSecret> swarmSecrets)
+    {
+        var desiredSecrets = currentSpec.TaskTemplate?.ContainerSpec?.Secrets;
+        if (!ApplicationSettings.SecretRefsEqual(
+            liveService.Spec.TaskTemplate?.ContainerSpec?.Secrets, desiredSecrets, swarmSecrets))
+        {
+            return false;
+        }
+
+        var desiredReplicas = liveService.Spec.Mode?.Replicated?.Replicas ?? 1;
+        if (desiredReplicas == 0)
+            return true;
+
+        if (liveService.UpdateStatus?.State is "updating" or "paused" or "rollback_started" or "rollback_paused")
+            return false;
+
+        var runningTasks = tasks
+            .Where(task => string.Equals(task.Status?.State, "running", StringComparison.Ordinal))
+            .ToArray();
+        if (runningTasks.Length == 0)
+            return false;
+
+        if (liveService.ServiceStatus is { DesiredTasks: > 0 } status)
+        {
+            if (status.RunningTasks < status.DesiredTasks)
+                return false;
+        }
+        else if ((ulong)runningTasks.Length < desiredReplicas)
+        {
+            return false;
+        }
+
+        foreach (var task in runningTasks)
+        {
+            if (task.Spec?.ContainerSpec is not { } containerSpec)
+                return false;
+
+            if (!ApplicationSettings.SecretRefsEqual(containerSpec.Secrets, desiredSecrets, swarmSecrets))
+                return false;
+        }
+
+        return true;
+    }
+
+    private async Task SetSecretHoldAsync(
+        SwarmApplication? application, long? nextSecretHoldExpiresAt, CancellationToken cancellation)
+    {
+        if (application is null)
+            return;
+
+        try
+        {
+            if (application.SecretHoldExpiresAt != nextSecretHoldExpiresAt)
+            {
+                application.SecretHoldExpiresAt = nextSecretHoldExpiresAt;
+                await store.SaveAsync(cancellation);
+            }
+        }
+        catch
+        {
+            // Best-effort update of hold timestamp; pre-dispatch hold remains persisted on failure.
+        }
+    }
+
+    private async Task<bool> TryRemoveSecretOnVerifiedSwarmAsync(
+        string swarm, string secretId, CancellationToken cancellation)
+    {
+        try
+        {
+            await CheckClusterAsync(swarm, cancellation);
+            var removed = await TryRemoveSecretAsync(secretId, cancellation);
+            if (!removed)
+                return false;
+            await CheckClusterAsync(swarm, cancellation);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private async Task<bool> TryRemoveSecretAsync(string secretId, CancellationToken cancellation)
+    {
+        try
+        {
+            await docker.RemoveSecretAsync(secretId, cancellation);
+            return true;
+        }
+        catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.NotFound)
+        {
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private async Task RemoveOwnedApplicationSecretsAsync(
+        SwarmApplication application,
+        CancellationToken cancellation)
+    {
+        // Only delete Swarm secrets whose ownership labels match this application's swarm, name, and intent.
+        // Service spec references are never treated as proof of ownership.
+        var ownedSecrets = await LoadApplicationSecretsAsync(
+            application.SwarmId,
+            application.Name,
+            application.IntentId,
+            cancellation);
+        if (ownedSecrets.Count == 0)
+            return;
+
+        var remainingFailures = 0;
+        foreach (var secretId in ownedSecrets.Keys)
+        {
+            var deleted = false;
+            for (var attempt = 1; attempt <= 3; attempt++)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                try
+                {
+                    await docker.RemoveSecretAsync(secretId, cancellation);
+                    deleted = true;
+                    break;
+                }
+                catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.NotFound)
+                {
+                    deleted = true;
+                    break;
+                }
+                catch (HttpRequestException) when (attempt < 3)
+                {
+                    await Task.Delay(150 * attempt, cancellation);
+                }
+                catch (HttpRequestException)
+                {
+                    break;
+                }
+            }
+
+            if (!deleted)
+                remainingFailures++;
+        }
+
+        if (remainingFailures > 0)
+        {
+            throw new ApplicationProblem(503,
+                "Could not delete all application secrets from Docker Swarm. Removal remains pending and will retry automatically.");
+        }
+    }
+
+    private static void AddReferencedSecretIds(HashSet<string> target, DockerSecretReference[]? references)
+    {
+        if (references is null)
+            return;
+
+        foreach (var reference in references)
+        {
+            if (!string.IsNullOrWhiteSpace(reference.SecretID))
+                target.Add(reference.SecretID);
+        }
+    }
+
+    private static string ComputeCreateRequestHash(
+        byte[] serializedSpec,
+        string? registryCredentialId,
+        ApplicationSettings.ValidatedSecretInput[] initialSecrets)
+    {
+        if (initialSecrets.Length == 0)
+        {
+            return string.IsNullOrWhiteSpace(registryCredentialId)
+                ? Convert.ToHexString(SHA256.HashData(serializedSpec))
+                : Convert.ToHexString(SHA256.HashData([.. serializedSpec, .. System.Text.Encoding.UTF8.GetBytes($"\0{registryCredentialId.Trim()}")]));
+        }
+
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hash.AppendData(serializedSpec);
+        if (!string.IsNullOrWhiteSpace(registryCredentialId))
+            hash.AppendData(System.Text.Encoding.UTF8.GetBytes($"\0{registryCredentialId.Trim()}"));
+        foreach (var secret in initialSecrets.OrderBy(s => s.Name, StringComparer.Ordinal))
+        {
+            hash.AppendData(System.Text.Encoding.UTF8.GetBytes($"\0secret:{secret.Name}\0{secret.Target}\0"));
+            hash.AppendData(SHA256.HashData(secret.ValueBytes));
+        }
+
+        return Convert.ToHexString(hash.GetHashAndReset());
+    }
+
     public async Task ChangeAsync(string swarm, string id, ulong? replicas, string? restartKey, CancellationToken cancellation)
     {
         var swarmGate = gate.ForSwarm(swarm);
@@ -927,9 +2373,33 @@ public sealed partial class SwarmApplications(
                 changeAuthFrom = null;
             }
 
-            await docker.UpdateServiceAsync(id, service.Version!.Index, spec, changeAuthFrom, registryAuth: changeRegistryAuth, cancellationToken: cancellation);
+            var hasEvictedSecrets = HasEvictedPreviousSecrets(service, spec);
+            await CheckClusterAsync(swarm, cancellation);
+            cancellation.ThrowIfCancellationRequested();
+            var (prePersistedHold, priorHold) = await PrepareEvictingUpdateHoldAsync(application, hasEvictedSecrets, cancellation);
+
+            try
+            {
+                await docker.UpdateServiceAsync(id, service.Version!.Index, spec, changeAuthFrom, registryAuth: changeRegistryAuth, cancellationToken: CancellationToken.None);
+            }
+            catch (HttpRequestException error) when (error.StatusCode is { } status && (int)status is >= 400 and < 500)
+            {
+                if (prePersistedHold)
+                    await SetSecretHoldAsync(application, priorHold, CancellationToken.None);
+                throw;
+            }
+            catch
+            {
+                if (hasEvictedSecrets)
+                    await RefreshEvictingUpdateHoldAsync(swarm, service.Spec.Name!, application, priorHold);
+                throw;
+            }
+
             if (completedBaseline is { } applied)
                 gate.RestartBaselines.TryRemove(applied, out _);
+
+            if (hasEvictedSecrets || priorHold is not null)
+                await ResolvePostUpdateSecretHoldAsync(swarm, service, spec, service.Spec, application, priorHold);
         }
         finally
         {
@@ -955,9 +2425,7 @@ public sealed partial class SwarmApplications(
                     catch (Exception) when (!cancellation.IsCancellationRequested) { }
                 }
 
-                byIntent.Removing = true;
-                await store.SaveAsync(cancellation);
-                await FinishRemovalAsync(byIntent, cancellation);
+                await BeginRemovalAsync(byIntent, cancellation);
                 return;
             }
 
@@ -995,9 +2463,7 @@ public sealed partial class SwarmApplications(
             if (application is null)
                 return;
 
-            application.Removing = true;
-            await store.SaveAsync(cancellation);
-            await FinishRemovalAsync(application, cancellation);
+            await BeginRemovalAsync(application, cancellation);
         }
         finally
         {
@@ -1005,7 +2471,18 @@ public sealed partial class SwarmApplications(
         }
     }
 
-    private async Task FinishRemovalAsync(SwarmApplication application, CancellationToken cancellation)
+    private async Task BeginRemovalAsync(SwarmApplication application, CancellationToken cancellation)
+    {
+        if (isRemote)
+            await LoadApplicationSecretsAsync(application.SwarmId, application.Name, application.IntentId, cancellation);
+
+        application.Removing = true;
+        await store.SaveAsync(cancellation);
+        await FinishRemovalAsync(application, cancellation);
+    }
+
+    private async Task FinishRemovalAsync(
+        SwarmApplication application, CancellationToken cancellation, bool fromReconciler = false)
     {
         await CheckClusterAsync(application.SwarmId, cancellation);
         var target = application.ServiceId is { } id
@@ -1016,6 +2493,9 @@ public sealed partial class SwarmApplications(
             application.ServiceId = target.Id;
             await store.SaveAsync(cancellation);
         }
+
+        if (isRemote)
+            await LoadApplicationSecretsAsync(application.SwarmId, application.Name, application.IntentId, cancellation);
 
         var pinnedSpec = JsonSerializer.Deserialize(application.PinnedSpec, Json.DockerServiceSpec);
         var kind = (target is not null && IsOwned(application, target)
@@ -1051,6 +2531,21 @@ public sealed partial class SwarmApplications(
             {
                 // A previous request completed the deletion.
             }
+        }
+
+        await CheckClusterAsync(application.SwarmId, cancellation);
+        // Record scan start time BEFORE listing secrets so a slow scan started before expiry cannot
+        // miss a late Docker commit and still allow ownership deletion.
+        var scanStartedAtMs = NowMs();
+        await RemoveOwnedApplicationSecretsAsync(application, cancellation);
+
+        if (application.SecretHoldExpiresAt is { } holdUntil && scanStartedAtMs < holdUntil)
+        {
+            if (fromReconciler)
+                return;
+
+            throw new ApplicationProblem(409,
+                "An interrupted secret creation may still be settling in Docker Swarm. Removal will complete automatically once the hold window elapses.");
         }
 
         await CheckClusterAsync(application.SwarmId, cancellation);
@@ -1094,24 +2589,44 @@ public sealed partial class SwarmApplications(
                 try
                 {
                     if (application.Removing)
-                        await FinishRemovalAsync(application, cancellation);
+                        await FinishRemovalAsync(application, cancellation, fromReconciler: true);
                     else if (application.ServiceId is not null)
                     {
                         if (application.PreviousRegistryCredentialId is not null ||
                             application.PendingRegistryCredentialId is not null ||
-                            application.PendingUpdateVersion is not null)
+                            application.PendingUpdateVersion is not null ||
+                            application.SecretHoldExpiresAt is not null)
                         {
+                            // Capture timestamp BEFORE inspecting Docker so a slow inspection started before hold expiry
+                            // cannot return pre-commit specs after expiry and clear the hold ahead of a delayed commit.
+                            var inspectStartedAtMs = NowMs();
                             var live = await docker.InspectIfPresentAsync(application.ServiceId, cancellation);
-                            if (live is not null && IsOwned(application, live) && HasCredentialLabelMismatch(swarm.Id, application, live))
+                            if (live is not null && IsOwned(application, live))
                             {
-                                await gate.CredentialGate.WaitAsync(cancellation);
-                                try
+                                if (HasCredentialLabelMismatch(swarm.Id, application, live))
                                 {
-                                    await SyncCredentialFromSpecLabelAsync(application, live, cancellation);
+                                    await gate.CredentialGate.WaitAsync(cancellation);
+                                    try
+                                    {
+                                        await SyncCredentialFromSpecLabelAsync(application, live, cancellation);
+                                    }
+                                    finally
+                                    {
+                                        gate.CredentialGate.Release();
+                                    }
                                 }
-                                finally
+
+                                if (application.SecretHoldExpiresAt is { } secretHoldUntil &&
+                                    inspectStartedAtMs >= secretHoldUntil)
                                 {
-                                    gate.CredentialGate.Release();
+                                    var pruned = await PruneUnreferencedSecretsAsync(
+                                        swarm.Id, application.Name, application.IntentId, live.Id, live.Spec, live.PreviousSpec,
+                                        cancellation, requireSettledRollout: true, liveService: live);
+                                    if (pruned)
+                                    {
+                                        application.SecretHoldExpiresAt = null;
+                                        await store.SaveAsync(cancellation);
+                                    }
                                 }
                             }
                         }

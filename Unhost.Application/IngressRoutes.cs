@@ -50,7 +50,7 @@ public sealed class IngressRoutes(SwarmApplications applications, ApplicationMut
             var caddyWriteAttempted = false;
             try
             {
-                rollback = await docker.AttachIngressAsync(service, network, id, cancellation);
+                rollback = await applications.AttachIngressWithSecretCleanupAsync(swarm, service, network, id, cancellation);
                 caddyWriteAttempted = true;
                 await caddy.UpsertRouteAsync(CaddyService.IngressServer, route, cancellation, allowExisting: alreadyPublished);
             }
@@ -84,7 +84,7 @@ public sealed class IngressRoutes(SwarmApplications applications, ApplicationMut
                     }
                     if (rollback.Changed)
                     {
-                        try { await docker.RemoveIngressAliasAsync(service.Id, network, rollback.CreatedNewAttachment, id, CancellationToken.None); }
+                        try { await applications.RemoveIngressAliasWithSecretCleanupAsync(swarm, service.Id, network, rollback.CreatedNewAttachment, id, CancellationToken.None); }
                         catch { /* Best-effort rollback of newly added ingress attachment. */ }
                     }
                 }
@@ -187,7 +187,7 @@ public sealed class IngressRoutes(SwarmApplications applications, ApplicationMut
             await caddy.DeleteIngressRouteIfPresentAsync(RouteId(resolvedServiceId), cancellation);
             var removeEmptyAttachment = await applications.IsIngressAttachmentOwnedAsync(swarm, name, cancellation);
             var network = await docker.FindIngressNetworkAsync(swarm, cancellation);
-            await docker.RemoveIngressAliasAsync(resolvedServiceId, network, removeEmptyAttachment, RouteId(resolvedServiceId), cancellation);
+            await applications.RemoveIngressAliasWithSecretCleanupAsync(swarm, resolvedServiceId, network, removeEmptyAttachment, RouteId(resolvedServiceId), cancellation);
             await applications.ClearRoutePublishedAsync(swarm, name, cancellation);
         }
         finally

@@ -57,7 +57,8 @@ public sealed class SwarmApplicationStore(UnhostDbContext context) : ISwarmAppli
                 application.Removing ||
                 application.PreviousRegistryCredentialId != null ||
                 application.PendingRegistryCredentialId != null ||
-                application.PendingUpdateVersion != null, cancellation);
+                application.PendingUpdateVersion != null ||
+                application.SecretHoldExpiresAt != null, cancellation);
     }
 
     public Task<SwarmApplication[]> PendingAsync(string swarmId, CancellationToken cancellationToken)
@@ -71,7 +72,8 @@ public sealed class SwarmApplicationStore(UnhostDbContext context) : ISwarmAppli
              application.Removing ||
              application.PreviousRegistryCredentialId != null ||
              application.PendingRegistryCredentialId != null ||
-             application.PendingUpdateVersion != null))
+             application.PendingUpdateVersion != null ||
+             application.SecretHoldExpiresAt != null))
             .ToArrayAsync(cancellation);
     }
 

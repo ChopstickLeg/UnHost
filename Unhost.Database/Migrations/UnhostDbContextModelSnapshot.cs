@@ -15,7 +15,7 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261221005314_AddRegistryCredentials";
+    public override string LastMigrationId => "20261224040717_AddApplicationSecretHold";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -262,6 +262,9 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.Property<string>("RequestHash")
                     .IsRequired()
                     .HasColumnType("TEXT");
+
+                b.Property<long?>("SecretHoldExpiresAt")
+                    .HasColumnType("INTEGER");
 
                 b.Property<string>("ServiceId")
                     .HasColumnType("TEXT");
