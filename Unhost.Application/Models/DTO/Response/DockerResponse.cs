@@ -10,11 +10,43 @@ public sealed record CreateServiceResponse(string Id, string[]? Warnings);
 
 public sealed record UpdateServiceResponse(string[]? Warnings);
 
+public sealed record EnvironmentVariableResponse(
+    string Name,
+    string Value,
+    string? ActiveStatus = null,
+    string[]? RunningValues = null);
+
+public sealed record ApplicationSecretResponse(
+    string Name,
+    string Target,
+    string MountPath,
+    int Version,
+    long? UpdatedAt,
+    string SecretId,
+    bool ActiveOnRunningTasks,
+    int? ActiveVersion = null,
+    bool Managed = true);
+
+public sealed record ApplicationSecretMutationResponse(
+    ApplicationSecretResponse Secret,
+    string[]? Warnings);
+
+public sealed record ApplicationSettingsResponse(
+    EnvironmentVariableResponse[] EnvironmentVariables,
+    ApplicationSecretResponse[] Secrets,
+    EnvironmentVariableResponse[]? ActiveEnvironmentVariables,
+    ApplicationSecretResponse[]? ActiveSecrets,
+    bool InSync,
+    int RunningTaskCount,
+    bool RunningTasksConsistent,
+    bool TaskSpecsComplete = true);
+
 public sealed record ServiceListItemResponse(
     string Id, string Name, string? Image, ulong? Version = null,
     string? Digest = null, ulong? DesiredReplicas = null, ulong? RunningReplicas = null,
     string? RolloutStatus = null, string? RolloutMessage = null, ServiceTaskError[]? TaskErrors = null,
-    bool Managed = false, string? Kind = null, string? RegistryCredentialId = null);
+    bool Managed = false, string? Kind = null, string? RegistryCredentialId = null,
+    ApplicationSettingsResponse? Settings = null);
 
 public sealed record ServiceTaskError(string TaskId, string? State, string? Message, string? Error);
 

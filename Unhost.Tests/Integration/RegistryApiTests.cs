@@ -660,6 +660,7 @@ public sealed class RegistryApiTests
                     }
                 });
             });
+            app.MapGet("/v1.47/secrets", () => Results.Json(Array.Empty<object>()));
             app.MapGet("/v1.47/services", (HttpContext ctx) =>
             {
                 var items = new List<object>();

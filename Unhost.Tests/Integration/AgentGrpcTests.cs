@@ -412,7 +412,8 @@ public sealed class AgentGrpcTests
         {
             "/v1.47/containers/create",
             "/v1.47/containers/abc/exec",
-            "/v1.47/secrets",
+            "/v1.47/configs",
+            "/v1.47/secrets_evil",
             "/v1.47/%2e%2e/containers/create",
             "/services_evil",
             "/v1.47/services#frag"
@@ -434,7 +435,7 @@ public sealed class AgentGrpcTests
             Assert.Equal("forbidden_path", reply.Error.Code);
         }
 
-        foreach (var allowedPath in new[] { "/v1.47/services", "/v1.47/distribution/nginx/json" })
+        foreach (var allowedPath in new[] { "/v1.47/services", "/v1.47/secrets", "/v1.47/secrets/create", "/v1.47/distribution/nginx/json" })
         {
             var reply = await handler.HandleAsync(new AgentApp::Unhost.Agent.V1.ControlMessage
             {
@@ -684,6 +685,179 @@ public sealed class AgentGrpcTests
         finally
         {
             holdResponse.TrySetResult();
+            cts.Cancel();
+            await running;
+        }
+    }
+
+    [Fact]
+    public async Task Remote_agent_supports_env_and_secrets_lifecycle_over_mtls_proxy()
+    {
+        await using var server = await TestGrpcControlPlane.StartAsync();
+        await using var engine = await ApplicationSettingsApiTests.SettingsMockDockerEngine.StartAsync();
+        using var agentDir = new TempDirectory();
+        var token = await server.CreateTokenAsync("remote-settings");
+
+        using var docker = new DockerService(engine.SocketPath);
+        using var caddy = CaddyService.ConnectToSocket(engine.SocketPath);
+        var runner = CreateRunner(server, agentDir.Path, token.Token, new AgentCommandHandler(docker, caddy));
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var running = runner.RunAsync(ct: cts.Token);
+        try
+        {
+            while (!server.Sessions.TryGet(token.ClusterId, out _))
+                await Task.Delay(50, cts.Token);
+
+            using var factory = new ApiFactory();
+            using var api = factory.WithWebHostBuilder(builder =>
+                builder.ConfigureServices(services => services.AddSingleton(server.Sessions)));
+            using (var seedScope = api.Services.CreateScope())
+            {
+                var store = seedScope.ServiceProvider.GetRequiredService<IAgentEnrollmentStore>();
+                await store.RecordEnrollmentAsync(token.ClusterId, "remote-node", "0.1.0-test", "REM-SER", DateTimeOffset.UtcNow.AddDays(90));
+            }
+
+            using var client = api.CreateClient(new WebApplicationFactoryClientOptions { BaseAddress = new Uri("https://localhost") });
+            await DockerApiTests.SignInAsync(client);
+
+            using var setup = await client.PostAsync($"/api/agents/{token.ClusterId}/ingress/setup", null);
+            Assert.True(setup.IsSuccessStatusCode, await setup.Content.ReadAsStringAsync());
+
+            const string remoteSecretV1 = "remote-secret-value-1";
+            const string remoteSecretV2 = "remote-secret-value-2";
+            var prefix = $"/api/agents/{token.ClusterId}/docker";
+            var scope = $"?swarmId={ApplicationSettingsApiTests.SwarmId}";
+
+            using var create = await client.PostAsJsonAsync($"{prefix}/service{scope}", new
+            {
+                name = "remote-app",
+                kind = "web",
+                image = $"{ApplicationSettingsApiTests.ImageRepo}@{ApplicationSettingsApiTests.Digest}",
+                environmentVariables = new[] { new { name = "ENV_A", value = "one" } },
+                secrets = new[] { new { name = "remote_key", value = remoteSecretV1 } }
+            });
+            Assert.Equal(HttpStatusCode.OK, create.StatusCode);
+
+            using var envUpdate = await client.PutAsJsonAsync(
+                $"{prefix}/service/svc-1/env{scope}&version={engine.ServiceVersion}",
+                new { variables = new[] { new { name = "ENV_A", value = "two" } } });
+            Assert.Equal(HttpStatusCode.OK, envUpdate.StatusCode);
+
+            using var rotate = await client.PostAsJsonAsync(
+                $"{prefix}/service/svc-1/secrets/remote_key/rotate{scope}&version={engine.ServiceVersion}",
+                new { value = remoteSecretV2 });
+            Assert.Equal(HttpStatusCode.OK, rotate.StatusCode);
+            Assert.Equal("no-store", rotate.Headers.CacheControl?.ToString());
+            var rotateBody = await rotate.Content.ReadAsStringAsync();
+            Assert.DoesNotContain(remoteSecretV2, rotateBody, StringComparison.Ordinal);
+
+            using var addRemoteSecret = await client.PostAsJsonAsync(
+                $"{prefix}/service/svc-1/secrets{scope}&version={engine.ServiceVersion}",
+                new { name = "remote_extra", value = "remote-extra-secret" });
+            Assert.Equal(HttpStatusCode.Created, addRemoteSecret.StatusCode);
+            Assert.Equal($"{prefix}/service/svc-1{scope}", addRemoteSecret.Headers.Location?.ToString());
+            using var followLocation = await client.GetAsync(addRemoteSecret.Headers.Location!);
+            Assert.Equal(HttpStatusCode.OK, followLocation.StatusCode);
+
+            // Upstream secret-create error echoing base64 secret data over the remote agent must be sanitized.
+            const string remoteEchoSecret = "remote-echo-sensitive-payload";
+            var remoteEchoBase64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(remoteEchoSecret));
+            engine.EchoPayloadInNextSecretCreateError = HttpStatusCode.BadRequest;
+            using var sanitizedRemoteError = await client.PostAsJsonAsync(
+                $"{prefix}/service/svc-1/secrets{scope}&version={engine.ServiceVersion}",
+                new { name = "remote_sanitized", value = remoteEchoSecret });
+            Assert.Equal(HttpStatusCode.BadRequest, sanitizedRemoteError.StatusCode);
+            var sanitizedRemoteBody = await sanitizedRemoteError.Content.ReadAsStringAsync();
+            Assert.DoesNotContain(remoteEchoSecret, sanitizedRemoteBody, StringComparison.Ordinal);
+            Assert.DoesNotContain(remoteEchoBase64, sanitizedRemoteBody, StringComparison.Ordinal);
+            Assert.Contains("Docker Swarm rejected the secret creation request.", sanitizedRemoteBody, StringComparison.Ordinal);
+
+            using var inspect = await client.GetAsync($"{prefix}/service/svc-1{scope}");
+            Assert.Equal(HttpStatusCode.OK, inspect.StatusCode);
+            var inspectBody = await inspect.Content.ReadAsStringAsync();
+            Assert.DoesNotContain(remoteSecretV1, inspectBody, StringComparison.Ordinal);
+            Assert.DoesNotContain(remoteSecretV2, inspectBody, StringComparison.Ordinal);
+            Assert.Contains("/run/secrets/remote_key", inspectBody, StringComparison.Ordinal);
+            Assert.Contains("\"version\":2", inspectBody, StringComparison.Ordinal);
+
+            using var removeSecret = await client.DeleteAsync(
+                $"{prefix}/service/svc-1/secrets/remote_key{scope}&version={engine.ServiceVersion}");
+            Assert.Equal(HttpStatusCode.OK, removeSecret.StatusCode);
+
+            // Simulate an older remote agent that rejects /secrets with HTTP 400 (forbidden_path):
+            // application removal (by service ID AND by intent ID) must fail BEFORE persisting Removing=true or deleting the remote service.
+            engine.NextSecretListStatus = HttpStatusCode.BadRequest;
+            using var incompatibleRemove = await client.DeleteAsync($"{prefix}/service/svc-1{scope}");
+            Assert.Equal(HttpStatusCode.BadGateway, incompatibleRemove.StatusCode);
+            var incompatibleBody = await incompatibleRemove.Content.ReadAsStringAsync();
+            Assert.Contains("Upgrade the agent", incompatibleBody, StringComparison.OrdinalIgnoreCase);
+            Assert.NotNull(engine.CurrentServiceSpec);
+
+            string intentId;
+            using (var checkScope = api.Services.CreateScope())
+            {
+                var appStore = checkScope.ServiceProvider.GetRequiredService<ISwarmApplicationStore>();
+                var record = await appStore.FindAsync(ApplicationSettingsApiTests.SwarmId, "remote-app", CancellationToken.None);
+                Assert.NotNull(record);
+                Assert.False(record!.Removing);
+                intentId = record.IntentId;
+            }
+
+            engine.NextSecretListStatus = HttpStatusCode.BadRequest;
+            using var incompatibleRemoveByIntent = await client.DeleteAsync($"{prefix}/service/{intentId}{scope}");
+            Assert.Equal(HttpStatusCode.BadGateway, incompatibleRemoveByIntent.StatusCode);
+            var incompatibleByIntentBody = await incompatibleRemoveByIntent.Content.ReadAsStringAsync();
+            Assert.Contains("Upgrade the agent", incompatibleByIntentBody, StringComparison.OrdinalIgnoreCase);
+            Assert.NotNull(engine.CurrentServiceSpec);
+
+            using (var checkScope = api.Services.CreateScope())
+            {
+                var appStore = checkScope.ServiceProvider.GetRequiredService<ISwarmApplicationStore>();
+                var record = await appStore.FindByIntentIdAsync(ApplicationSettingsApiTests.SwarmId, intentId, CancellationToken.None);
+                Assert.NotNull(record);
+                Assert.False(record!.Removing);
+            }
+
+            using var listAfterBlockedRemove = await client.GetAsync($"{prefix}/services{scope}");
+            Assert.Equal(HttpStatusCode.OK, listAfterBlockedRemove.StatusCode);
+            var listJson = await listAfterBlockedRemove.Content.ReadAsStringAsync();
+            Assert.DoesNotContain("\"removing\"", listJson, StringComparison.OrdinalIgnoreCase);
+
+            // Clean up remote-app so we can also test a rejected secret-free deploy on an older remote agent
+            // that rejects /secrets with HTTP 400: the rejected deploy must release its name instead of sticking in Removing.
+            using var removeApp = await client.DeleteAsync($"{prefix}/service/svc-1{scope}");
+            Assert.Equal(HttpStatusCode.NoContent, removeApp.StatusCode);
+
+            engine.NextCreateStatus = HttpStatusCode.BadRequest;
+            engine.NextSecretListStatus = HttpStatusCode.BadRequest;
+            using var rejectedCreate = await client.PostAsJsonAsync($"{prefix}/service{scope}", new
+            {
+                name = "retryable-legacy-app",
+                kind = "worker",
+                image = $"{ApplicationSettingsApiTests.ImageRepo}@{ApplicationSettingsApiTests.Digest}"
+            });
+            Assert.Equal(HttpStatusCode.BadRequest, rejectedCreate.StatusCode);
+            // Secret list endpoint must not have been called for a fresh secret-free deployment.
+            Assert.Equal(HttpStatusCode.BadRequest, engine.NextSecretListStatus);
+            engine.NextSecretListStatus = HttpStatusCode.OK;
+
+            using (var checkScope = api.Services.CreateScope())
+            {
+                var appStore = checkScope.ServiceProvider.GetRequiredService<ISwarmApplicationStore>();
+                Assert.Null(await appStore.FindAsync(ApplicationSettingsApiTests.SwarmId, "retryable-legacy-app", CancellationToken.None));
+            }
+
+            using var retriedCreate = await client.PostAsJsonAsync($"{prefix}/service{scope}", new
+            {
+                name = "retryable-legacy-app",
+                kind = "worker",
+                image = $"{ApplicationSettingsApiTests.ImageRepo}@{ApplicationSettingsApiTests.Digest}"
+            });
+            Assert.Equal(HttpStatusCode.OK, retriedCreate.StatusCode);
+        }
+        finally
+        {
             cts.Cancel();
             await running;
         }

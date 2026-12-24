@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { workspaceLink, type SwarmTarget } from '@/lib/target'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Check, Copy, RefreshCw, Plus, Waypoints } from '@lucide/vue'
+import { Check, Copy, RefreshCw, Plus, Trash2, Waypoints } from '@lucide/vue'
 import ApplicationLogs from './ApplicationLogs.vue'
+import ApplicationSettings from './ApplicationSettings.vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -10,7 +11,7 @@ import {
   ApplicationRequestError, deployApplication, inspectApplication, listApplications, removeApplication,
   restartApplication, scaleApplication, updateApplicationImage,
 } from '@/lib/applications'
-import type { Application, ApplicationKind } from '@/lib/applications'
+import type { Application, ApplicationKind, EnvironmentVariable, InitialSecret } from '@/lib/applications'
 import { copyText } from '@/lib/clipboard'
 import type { LocalCluster } from '@/lib/cluster'
 import { listRegistries, type RegistryCredential } from '@/lib/registries'
@@ -37,6 +38,12 @@ const registriesError = ref('')
 const kinds: ApplicationKind[] = ['web', 'worker']
 const kind = ref<ApplicationKind>('web')
 const replicas = ref<string | number>(1)
+interface DraftDeployEnv { id: number; name: string; value: string }
+interface DraftDeploySecret { id: number; name: string; target: string; value: string; multiline: boolean }
+let nextDeployRowId = 1
+const deploySettingsOpen = ref(false)
+const deployEnvRows = ref<DraftDeployEnv[]>([])
+const deploySecretRows = ref<DraftDeploySecret[]>([])
 const desired = ref<string | number>('')
 const updateOpen = ref(false)
 const updateImage = ref('')
@@ -87,6 +94,7 @@ function isTransitioning(application: Application) {
     application.rolloutStatus === 'deploying' ||
     application.rolloutStatus === 'updating' ||
     application.rolloutStatus === 'rollback_started' ||
+    (application.settings !== undefined && application.settings !== null && !application.settings.inSync) ||
     (application.desiredReplicas !== null && application.runningReplicas !== application.desiredReplicas)
   )
 }
@@ -228,18 +236,66 @@ async function refresh(silent = false) {
   }
 }
 
+function clearDeploySecrets() {
+  for (const row of deploySecretRows.value) {
+    row.value = ''
+  }
+  deploySecretRows.value = []
+}
+
+function toggleDeployOpen() {
+  deployOpen.value = !deployOpen.value
+  if (!deployOpen.value) {
+    clearDeploySecrets()
+    deploySettingsOpen.value = false
+  }
+}
+
+const configuredInitialSettingsLabel = computed(() => {
+  const envCount = deployEnvRows.value.filter(row => row.name.trim() || row.value).length
+  const secretCount = deploySecretRows.value.filter(row => row.name.trim() || row.target.trim() || row.value).length
+  const parts: string[] = []
+  if (envCount > 0) parts.push(`${envCount} ${envCount === 1 ? 'var' : 'vars'}`)
+  if (secretCount > 0) parts.push(`${secretCount} ${secretCount === 1 ? 'secret' : 'secrets'}`)
+  return parts.length ? ` (${parts.join(', ')} configured)` : ''
+})
+
+function toggleDeploySettings() {
+  deploySettingsOpen.value = !deploySettingsOpen.value
+}
+
 document.addEventListener('visibilitychange', onVisibilityChange)
-watch(() => props.cluster, () => { void refresh() }, { immediate: true })
+watch([() => props.cluster, () => props.swarmId], () => {
+  clearDeploySecrets()
+  void refresh()
+}, { immediate: true })
 onMounted(() => { void refreshRegistries() })
 onBeforeUnmount(() => {
   active = false
   clearTimeout(pollTimer)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   clearCopiedState()
+  clearDeploySecrets()
   listRequest?.abort()
   inspectRequest?.abort()
   registriesRequest?.abort()
 })
+
+function addDeployEnvRow() {
+  deployEnvRows.value.push({ id: nextDeployRowId++, name: '', value: '' })
+}
+
+function removeDeployEnvRow(id: number) {
+  deployEnvRows.value = deployEnvRows.value.filter(row => row.id !== id)
+}
+
+function addDeploySecretRow() {
+  deploySecretRows.value.push({ id: nextDeployRowId++, name: '', target: '', value: '', multiline: false })
+}
+
+function removeDeploySecretRow(id: number) {
+  deploySecretRows.value = deploySecretRows.value.filter(row => row.id !== id)
+}
 
 async function deploy() {
   if (busy.value) return
@@ -249,6 +305,46 @@ async function deploy() {
     deployError.value = 'Enter an application name, an image reference, and a non-negative whole number of replicas.'
     return
   }
+
+  const initialEnv: EnvironmentVariable[] = []
+  const seenEnv = new Set<string>()
+  for (const row of deployEnvRows.value) {
+    const trimmedName = row.name.trim()
+    if (!trimmedName && !row.value) continue
+    if (!trimmedName) {
+      deployError.value = 'Every environment variable needs a name.'
+      return
+    }
+    if (seenEnv.has(trimmedName)) {
+      deployError.value = `Duplicate environment variable '${trimmedName}'.`
+      return
+    }
+    seenEnv.add(trimmedName)
+    initialEnv.push({ name: trimmedName, value: row.value })
+  }
+
+  const initialSecrets: InitialSecret[] = []
+  const seenSecretNames = new Set<string>()
+  for (const row of deploySecretRows.value) {
+    const trimmedName = row.name.trim()
+    const trimmedTarget = row.target.trim()
+    if (!trimmedName && !trimmedTarget && !row.value) continue
+    if (!trimmedName || !row.value) {
+      deployError.value = 'Every initial secret needs a name and value.'
+      return
+    }
+    if (seenSecretNames.has(trimmedName)) {
+      deployError.value = `Duplicate secret name '${trimmedName}'.`
+      return
+    }
+    seenSecretNames.add(trimmedName)
+    initialSecrets.push({
+      name: trimmedName,
+      value: row.value,
+      ...(trimmedTarget ? { target: trimmedTarget } : {}),
+    })
+  }
+
   deploying.value = true
   try {
     const id = await deployApplication(props.swarmId, {
@@ -257,12 +353,17 @@ async function deploy() {
       kind: kind.value,
       replicas: count,
       registryCredentialId: registryCredentialId.value || null,
+      ...(initialEnv.length ? { environmentVariables: initialEnv } : {}),
+      ...(initialSecrets.length ? { secrets: initialSecrets } : {}),
     })
     if (!active) return
     name.value = ''
     image.value = ''
     registryCredentialId.value = ''
     replicas.value = 1
+    deployEnvRows.value = []
+    clearDeploySecrets()
+    deploySettingsOpen.value = false
     deployOpen.value = false
     await Promise.all([refreshList(), inspect(id)])
     await nextTick()
@@ -427,7 +528,7 @@ function statusColor(status: string | null) {
           <RefreshCw aria-hidden="true" /> Refresh applications
         </Button>
         <Button aria-controls="deploy-application" :aria-expanded="deployOpen"
-          :disabled="deploying" @click="deployOpen = !deployOpen">
+          :disabled="deploying" @click="toggleDeployOpen">
           <Plus v-if="!deployOpen" aria-hidden="true" /> {{ deployOpen ? 'Hide deploy form' : 'Deploy application' }}
         </Button>
       </div>
@@ -483,6 +584,78 @@ function statusColor(status: string | null) {
             <span>Could not load saved registries: {{ registriesError }}</span>
             <button type="button" class="underline hover:text-foreground" @click="refreshRegistries">Retry</button>
           </p>
+        </div>
+        <div class="space-y-3 border-t border-border pt-3">
+          <button type="button" :aria-expanded="deploySettingsOpen" :disabled="busy"
+            class="text-sm font-medium text-muted-foreground underline hover:text-foreground"
+            @click="toggleDeploySettings">
+            {{ deploySettingsOpen ? 'Hide initial environment variables & secrets' : `Add initial environment variables or secrets${configuredInitialSettingsLabel || ' (optional)'}` }}
+          </button>
+          <div v-if="deploySettingsOpen" class="space-y-4 rounded-lg border border-border bg-muted/20 p-4">
+            <div class="space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-xs font-medium">Environment variables</span>
+                <Button type="button" variant="outline" size="sm" :disabled="busy" @click="addDeployEnvRow">
+                  <Plus aria-hidden="true" /> Add variable
+                </Button>
+              </div>
+              <div v-for="(row, index) in deployEnvRows" :key="row.id" class="grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_auto] sm:items-end">
+                <div class="space-y-1">
+                  <Label :for="`deploy-env-name-${row.id}`" class="text-xs">Name</Label>
+                  <Input :id="`deploy-env-name-${row.id}`" v-model="row.name" class="font-mono text-xs" placeholder="LOG_LEVEL" :disabled="busy" />
+                </div>
+                <div class="space-y-1">
+                  <Label :for="`deploy-env-value-${row.id}`" class="text-xs">Value</Label>
+                  <Input :id="`deploy-env-value-${row.id}`" v-model="row.value" class="font-mono text-xs" placeholder="info" :disabled="busy" />
+                </div>
+                <Button type="button" variant="ghost" size="icon-sm" :aria-label="`Remove initial variable ${row.name || index + 1}`"
+                  :disabled="busy" @click="removeDeployEnvRow(row.id)">
+                  <Trash2 aria-hidden="true" />
+                </Button>
+              </div>
+            </div>
+            <div class="space-y-2 border-t border-border pt-3">
+              <div class="flex items-center justify-between gap-2">
+                <div>
+                  <span class="text-xs font-medium">Secrets (mounted at /run/secrets/&lt;target&gt;)</span>
+                  <p class="text-xs text-muted-foreground">Write-only Swarm secrets delivered as files. Never shown again.</p>
+                </div>
+                <Button type="button" variant="outline" size="sm" :disabled="busy" @click="addDeploySecretRow">
+                  <Plus aria-hidden="true" /> Add secret
+                </Button>
+              </div>
+              <div v-for="(row, index) in deploySecretRows" :key="row.id" class="space-y-2 rounded-md border border-border/70 bg-background/40 p-3">
+                <div class="grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end">
+                  <div class="space-y-1">
+                    <Label :for="`deploy-secret-name-${row.id}`" class="text-xs">Secret name</Label>
+                    <Input :id="`deploy-secret-name-${row.id}`" v-model="row.name" class="font-mono text-xs" placeholder="db_password" :disabled="busy" />
+                  </div>
+                  <div class="space-y-1">
+                    <Label :for="`deploy-secret-target-${row.id}`" class="text-xs">Target filename</Label>
+                    <Input :id="`deploy-secret-target-${row.id}`" v-model="row.target" class="font-mono text-xs" :placeholder="row.name.trim() || 'db_password'" :disabled="busy" />
+                  </div>
+                  <Button type="button" variant="ghost" size="icon-sm" :aria-label="`Remove initial secret ${row.name || index + 1}`"
+                    :disabled="busy" @click="removeDeploySecretRow(row.id)">
+                    <Trash2 aria-hidden="true" />
+                  </Button>
+                </div>
+                <div class="space-y-1">
+                  <div class="flex items-center justify-between gap-2">
+                    <Label :for="`deploy-secret-value-${row.id}`" class="text-xs">Value</Label>
+                    <button type="button" class="text-xs text-muted-foreground underline hover:text-foreground" :disabled="busy"
+                      @click="row.multiline = !row.multiline">
+                      {{ row.multiline ? 'Use single-line masked input' : 'Use multiline input (PEM / JSON)' }}
+                    </button>
+                  </div>
+                  <textarea v-if="row.multiline" :id="`deploy-secret-value-${row.id}`" v-model="row.value" rows="3"
+                    autocomplete="off" spellcheck="false" :disabled="busy"
+                    class="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-xs text-foreground shadow-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-60"
+                    placeholder="Paste multiline secret value" />
+                  <Input v-else :id="`deploy-secret-value-${row.id}`" v-model="row.value" type="password" autocomplete="new-password" class="text-xs" placeholder="Enter secret value" :disabled="busy" />
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
         <p v-if="deployError" role="alert" class="text-sm text-red-300">{{ deployError }}</p>
         <Button type="submit" :disabled="busy">{{ deploying ? 'Deploying…' : 'Deploy application' }}</Button>
@@ -627,6 +800,15 @@ function statusColor(status: string | null) {
             </div>
             <p v-if="actionError" role="alert" class="text-sm text-red-300">{{ actionError }}</p>
           </section>
+
+          <ApplicationSettings
+            v-if="selected.managed && hasLiveService"
+            :key="`settings-${selected.id}`"
+            :swarm-id="swarmId"
+            :application="selected"
+            :disabled="busy || inspecting"
+            @updated="refresh()"
+          />
 
           <ApplicationLogs v-if="hasLiveService" :key="selected.id" :swarm-id="swarmId" :id="selected.id" />
         </article>
