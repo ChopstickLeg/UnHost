@@ -140,6 +140,12 @@ public sealed class SwarmApplicationStore(UnhostDbContext context) : ISwarmAppli
         if (gitSource is not null)
             context.Remove(gitSource);
 
+        var deployments = await database.ApplicationDeployments
+            .Where(deployment => deployment.SwarmId == cluster && deployment.ApplicationName == appName)
+            .ToArrayAsync(cancellation);
+        if (deployments.Length > 0)
+            context.RemoveRange(deployments);
+
         Remove(application);
         await SaveAsync(cancellationToken);
     }

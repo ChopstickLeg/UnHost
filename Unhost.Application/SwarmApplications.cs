@@ -19,7 +19,9 @@ public sealed partial class SwarmApplications(
     DockerService docker, ILocalSwarmStore clusters, ISwarmApplicationStore store, ApplicationMutationGate gate,
     CaddyService caddy, bool isRemote = false, RegistryCredentials? registries = null,
     TimeSpan? ambiguousSecretHoldDuration = null, TimeProvider? timeProvider = null,
-    IGitBuildStore? gitBuildStore = null, Func<string, string, bool>? hasActiveGitBuild = null)
+    IGitBuildStore? gitBuildStore = null, Func<string, string, bool>? hasActiveGitBuild = null,
+    IApplicationDeploymentStore? deploymentStore = null, string? clusterId = null,
+    DeploymentTrackingOptions? deploymentOptions = null)
 {
     private static readonly TimeSpan DefaultAmbiguousSecretHold = TimeSpan.FromSeconds(65);
     private TimeSpan AmbiguousSecretHold => ambiguousSecretHoldDuration ?? DefaultAmbiguousSecretHold;
@@ -51,7 +53,8 @@ public sealed partial class SwarmApplications(
     }
 
     public async Task<CreateServiceResponse> CreateAsync(
-        string swarm, CreateServiceRequest request, string? registryAuth, CancellationToken cancellation)
+        string swarm, CreateServiceRequest request, string? registryAuth, CancellationToken cancellation,
+        DeploymentSourceMetadata? deploymentSource = null)
     {
         if (request.Name is not { } name || !ApplicationName().IsMatch(name))
             throw new ApplicationProblem(400, "Enter an application name of up to 63 lowercase letters, digits or hyphens. Start and end with a letter or digit.");
@@ -132,7 +135,9 @@ public sealed partial class SwarmApplications(
                     return new(serviceId, null);
                 }
 
-                return await DeployAsync(application, resolvedAuth.EncodedHeader, cancellation);
+                return await DeployAsync(
+                    application, resolvedAuth.EncodedHeader, cancellation,
+                    deploymentSource: deploymentSource);
             }
 
             if (await docker.InspectByExactNameAsync(name, cancellation) is not null)
@@ -155,6 +160,7 @@ public sealed partial class SwarmApplications(
             var readyToDeploy = false;
             var createOutcomeAmbiguous = false;
             SwarmApplication? persistedIntent = null;
+            Dictionary<string, DockerSecret>? initialSecretMetadata = null;
             try
             {
                 if (initialSecrets.Length > 0)
@@ -181,6 +187,7 @@ public sealed partial class SwarmApplications(
 
                     var nowMs = NowMs();
                     var references = new DockerSecretReference[initialSecrets.Length];
+                    initialSecretMetadata = new Dictionary<string, DockerSecret>(initialSecrets.Length, StringComparer.Ordinal);
                     for (var i = 0; i < initialSecrets.Length; i++)
                     {
                         cancellation.ThrowIfCancellationRequested();
@@ -218,6 +225,11 @@ public sealed partial class SwarmApplications(
                         }
 
                         references[i] = ApplicationSettings.BuildSecretReference(created.Id, dockerSecretName, secret.Target);
+                        initialSecretMetadata[created.Id] = new DockerSecret(
+                            created.Id, null,
+                            DateTimeOffset.FromUnixTimeMilliseconds(nowMs),
+                            DateTimeOffset.FromUnixTimeMilliseconds(nowMs),
+                            new DockerSecretSpec(dockerSecretName, labels));
                     }
 
                     cancellation.ThrowIfCancellationRequested();
@@ -260,7 +272,10 @@ public sealed partial class SwarmApplications(
 
                 await store.SaveAsync(cancellation);
                 readyToDeploy = true;
-                return await DeployAsync(application, resolvedAuth.EncodedHeader, cancellation);
+                return await DeployAsync(
+                    application, resolvedAuth.EncodedHeader, cancellation,
+                    initialSecretMetadata: initialSecretMetadata,
+                    deploymentSource: deploymentSource);
             }
             catch
             {
@@ -309,7 +324,9 @@ public sealed partial class SwarmApplications(
     }
 
     private async Task<CreateServiceResponse> DeployAsync(
-        SwarmApplication application, string? registryAuth, CancellationToken cancellation)
+        SwarmApplication application, string? registryAuth, CancellationToken cancellation,
+        IReadOnlyDictionary<string, DockerSecret>? initialSecretMetadata = null,
+        DeploymentSourceMetadata? deploymentSource = null)
     {
         await CheckClusterAsync(application.SwarmId, cancellation);
         var key = (application.SwarmId, application.Name);
@@ -321,10 +338,40 @@ public sealed partial class SwarmApplications(
 
         var service = await docker.InspectByExactNameAsync(application.Name, cancellation);
         DockerServiceCreateResponse result;
+        ApplicationDeployment? trackedAttempt = null;
         if (service is null)
         {
             await CheckClusterAsync(application.SwarmId, cancellation);
             var spec = JsonSerializer.Deserialize(application.PinnedSpec, Json.DockerServiceSpec)!;
+            var secretMetadata = initialSecretMetadata;
+            if (secretMetadata is null && spec.TaskTemplate?.ContainerSpec?.Secrets is { Length: > 0 })
+                secretMetadata = await LoadApplicationSecretsAsync(application.SwarmId, application.Name, application.IntentId, cancellation);
+
+            List<SupersededPriorAttempt>? initialPriors = null;
+            if (deploymentStore is not null)
+            {
+                var latestForIntent = await deploymentStore.FindLatestForIntentAsync(
+                    application.SwarmId, application.Name, application.IntentId, cancellation);
+                if (latestForIntent is not null &&
+                    latestForIntent.Status == "deploying" &&
+                    string.IsNullOrEmpty(latestForIntent.ServiceId))
+                {
+                    // Resume an active pre-dispatch attempt that crashed before Docker received the create.
+                    trackedAttempt = latestForIntent;
+                }
+                else
+                {
+                    // No active pre-dispatch attempt exists (fresh create, or prior attempt already finished or
+                    // belonged to a vanished service): persist a fresh attempt before dispatching to Docker.
+                    (trackedAttempt, initialPriors) = await BeginDeploymentAttemptAsync(
+                        application.SwarmId, application, serviceId: null, spec, secretMetadata,
+                        trigger: "deploy", registryCredentialId: application.RegistryCredentialId,
+                        previousServiceVersion: null, baselineUpdateStartedAt: null,
+                        source: deploymentSource, sourceDeploymentId: null, sourceConfigVersion: null,
+                        notes: null, cancellation: cancellation);
+                }
+            }
+
             var createTask = CreateAndVerifyInSwarmAsync(application.SwarmId, spec, registryAuth);
             gate.InFlightCreates[key] = createTask;
             _ = createTask.ContinueWith(_ => gate.InFlightCreates.TryRemove(KeyValuePair.Create(key, (Task)createTask)), TaskScheduler.Default);
@@ -345,6 +392,9 @@ public sealed partial class SwarmApplications(
                 HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound or
                 HttpStatusCode.RequestEntityTooLarge or HttpStatusCode.UnprocessableEntity)
             {
+                await RecordDefinitiveDispatchFailureAsync(
+                    trackedAttempt, error, initialPriors,
+                    recoveryMessage: "Initial deployment was rejected before creating the service.");
                 // Docker rejected the specification. Verify cluster identity before cleaning up any
                 // application-owned Swarm secrets and removing the record; on mismatch or transient
                 // secret-deletion failure, mark Removing so reconciliation finishes cleanup on the original Swarm.
@@ -375,12 +425,38 @@ public sealed partial class SwarmApplications(
         }
         else
         {
+            // Adopting an existing owned Docker service without issuing a Docker create mutation:
+            // reuse any existing deployment record for this intent regardless of terminal status
+            // (deploying, succeeded, failed, or superseded) instead of creating a phantom version.
             RequireOwnership(application, service);
             result = new(service.Id, null);
+            if (deploymentStore is not null)
+            {
+                var latestForIntent = await deploymentStore.FindLatestForIntentAsync(
+                    application.SwarmId, application.Name, application.IntentId, cancellation);
+                if (latestForIntent is not null)
+                {
+                    trackedAttempt = latestForIntent;
+                }
+                else
+                {
+                    var secretMetadata = initialSecretMetadata;
+                    if (secretMetadata is null && service.Spec.TaskTemplate?.ContainerSpec?.Secrets is { Length: > 0 })
+                        secretMetadata = await LoadApplicationSecretsAsync(application.SwarmId, application.Name, application.IntentId, cancellation);
+                    (trackedAttempt, _) = await BeginDeploymentAttemptAsync(
+                        application.SwarmId, application, serviceId: service.Id, service.Spec, secretMetadata,
+                        trigger: "deploy", registryCredentialId: application.RegistryCredentialId,
+                        previousServiceVersion: null, baselineUpdateStartedAt: null,
+                        source: deploymentSource, sourceDeploymentId: null, sourceConfigVersion: null,
+                        notes: null, cancellation: cancellation);
+                }
+            }
         }
 
         await CheckClusterAsync(application.SwarmId, cancellation);
         application.ServiceId = result.Id;
+        if (trackedAttempt is not null && string.IsNullOrEmpty(trackedAttempt.ServiceId))
+            trackedAttempt.ServiceId = result.Id;
         await store.SaveAsync(cancellation);
         return new(result.Id, result.Warnings);
     }
@@ -443,6 +519,8 @@ public sealed partial class SwarmApplications(
         application = await ReconcileLiveCredentialReadPathAsync(swarm, application, service, cancellation);
         ApplicationSettingsResponse? settings = null;
         ApplicationGitSourceResponse? gitSource = null;
+        ApplicationDeploymentResponse? latestDeployment = null;
+        ApplicationDeploymentResponse? lastWorkingDeployment = null;
         IReadOnlyDictionary<string, DockerSecret>? swarmSecrets = null;
         if (application is not null && IsOwned(application, service))
         {
@@ -460,9 +538,20 @@ public sealed partial class SwarmApplications(
                 if (source is not null)
                     gitSource = GitBuilds.ToSourceResponse(source);
             }
+            if (deploymentStore is not null)
+            {
+                await TryPromoteReadyDeploymentOnReadAsync(swarm, application, service, cancellation, tasks, swarmSecrets);
+                var latest = await deploymentStore.FindLatestAsync(swarm, application.Name, cancellation);
+                var lastWorking = await deploymentStore.FindLastWorkingAsync(swarm, application.Name, application.IntentId, beforeConfigVersion: null, cancellation);
+                var lastWorkingId = lastWorking?.Id;
+                if (latest is not null)
+                    latestDeployment = DeploymentSnapshots.ToResponse(latest, lastWorkingId);
+                if (lastWorking is not null)
+                    lastWorkingDeployment = DeploymentSnapshots.ToResponse(lastWorking, lastWorkingId);
+            }
         }
 
-        return Describe(service, tasks, application, settings, swarmSecrets, gitSource);
+        return Describe(service, tasks, application, settings, swarmSecrets, gitSource, latestDeployment, lastWorkingDeployment);
     }
 
     public async Task<ServiceListItemResponse[]> ListAsync(string swarm, CancellationToken cancellation)
@@ -570,7 +659,9 @@ public sealed partial class SwarmApplications(
         DockerServiceListItem service, DockerSwarmTask[] tasks, SwarmApplication? application,
         ApplicationSettingsResponse? settings = null,
         IReadOnlyDictionary<string, DockerSecret>? swarmSecrets = null,
-        ApplicationGitSourceResponse? gitSource = null)
+        ApplicationGitSourceResponse? gitSource = null,
+        ApplicationDeploymentResponse? latestDeployment = null,
+        ApplicationDeploymentResponse? lastWorkingDeployment = null)
     {
         var image = service.Spec.TaskTemplate?.ContainerSpec?.Image;
         var separator = image?.IndexOf('@') ?? -1;
@@ -629,12 +720,13 @@ public sealed partial class SwarmApplications(
         return new(service.Id, service.Spec.Name!, image, service.Version?.Index,
             separator < 0 ? null : image![(separator + 1)..], desired, running, status, service.UpdateStatus?.Message,
             errors, managed, managed ? service.Spec.Labels?.GetValueOrDefault(KindLabel) : null,
-            effectiveCredentialId, managed ? settings : null, managed ? gitSource : null);
+            effectiveCredentialId, managed ? settings : null, managed ? gitSource : null,
+            managed ? latestDeployment : null, managed ? lastWorkingDeployment : null);
     }
 
     public async Task<UpdateServiceResponse> UpdateAsync(string swarm, string id, ulong version, DockerServiceSpec spec,
         string? registryAuthFrom, string? rollback, string? registryAuth, CancellationToken cancellation,
-        string? registryCredentialId = null)
+        string? registryCredentialId = null, DeploymentSourceMetadata? deploymentSource = null)
     {
         var swarmGate = gate.ForSwarm(swarm);
         await swarmGate.WaitAsync(cancellation);
@@ -673,6 +765,9 @@ public sealed partial class SwarmApplications(
             var imageChanged = !string.IsNullOrWhiteSpace(incomingImage) &&
                 !string.Equals(incomingImage, current.TaskTemplate?.ContainerSpec?.Image, StringComparison.Ordinal);
 
+            if (!isRollback && spec.TaskTemplate?.ContainerSpec?.Mounts is not null)
+                RejectUnsupportedMounts(spec);
+
             spec = MergeSpec(current, spec);
             if (spec.TaskTemplate?.ContainerSpec?.Env is { Length: 0 })
             {
@@ -692,7 +787,6 @@ public sealed partial class SwarmApplications(
             var ingress = IngressAttachment(service, ManagedRoute.RouteId(service.Id));
             if (ingress is not null)
                 spec = AttachIngress(spec, ingress);
-            RejectUnsupportedMounts(spec);
 
             var application = await store.FindAsync(swarm, current.Name!, cancellation);
             var targetImage = spec.TaskTemplate?.ContainerSpec?.Image;
@@ -811,7 +905,6 @@ public sealed partial class SwarmApplications(
                         if (RemoveIngressAliasFromSpec(spec, restoredIngress.Target, removeEmpty, ManagedRoute.RouteId(service.Id)) is { } detachedSpec)
                             spec = detachedSpec;
                     }
-                    RejectUnsupportedMounts(spec);
                     effectiveRollback = null;
                 }
             }
@@ -881,6 +974,34 @@ public sealed partial class SwarmApplications(
             var hasEvictedSecrets = !usesNativeRollback && HasEvictedPreviousSecrets(service, spec);
             var hasIntroducedSecrets = !usesNativeRollback && HasIntroducedSecrets(service, spec);
             var trackSecretTransition = hasEvictedSecrets || hasIntroducedSecrets || usesNativeRollback;
+            IReadOnlyDictionary<string, DockerSecret>? preUpdateSecrets = null;
+            ApplicationDeployment? pendingAttempt = null;
+            List<SupersededPriorAttempt>? pendingPriors = null;
+            if (deploymentStore is not null && application is not null)
+            {
+                var needsSecrets =
+                    service.Spec.TaskTemplate?.ContainerSpec?.Secrets is { Length: > 0 } ||
+                    spec.TaskTemplate?.ContainerSpec?.Secrets is { Length: > 0 };
+                preUpdateSecrets = needsSecrets
+                    ? await LoadApplicationSecretsAsync(swarm, application.Name, application.IntentId, cancellation)
+                    : new Dictionary<string, DockerSecret>(StringComparer.Ordinal);
+                await PreparePreUpdateDeploymentStateAsync(swarm, application, service, preUpdateSecrets, cancellation);
+                var attemptCredId = usesNativeRollback
+                    ? application.RegistryCredentialId
+                    : (updatingCredential ? nextCredentialId : application.RegistryCredentialId);
+                var expectsSwarmRollout = willRollout || (usesNativeRollback && previousReplicas > 0 && desiredReplicas > 0);
+                (pendingAttempt, pendingPriors) = await BeginDeploymentAttemptAsync(
+                    swarm, application, service.Id, spec, preUpdateSecrets,
+                    trigger: isRollback ? "rollback" : "image_update",
+                    registryCredentialId: attemptCredId,
+                    previousServiceVersion: checked((long)version),
+                    baselineUpdateStartedAt: expectsSwarmRollout ? service.UpdateStatus?.StartedAt?.ToUnixTimeMilliseconds() : null,
+                    source: deploymentSource,
+                    sourceDeploymentId: null,
+                    sourceConfigVersion: null,
+                    notes: null,
+                    cancellation: cancellation);
+            }
             var (prePersistedSecretHold, priorSecretHold) = await PrepareEvictingUpdateHoldAsync(application, trackSecretTransition, cancellation);
             DockerServiceUpdateResponse result;
             try
@@ -891,6 +1012,7 @@ public sealed partial class SwarmApplications(
             }
             catch (HttpRequestException error) when (error.StatusCode is { } status && (int)status is >= 400 and < 500)
             {
+                await RecordDefinitiveDispatchFailureAsync(pendingAttempt, error, pendingPriors);
                 if (prePersistedPending)
                 {
                     application!.PendingRegistryCredentialId = priorPendingCredentialId;
@@ -1008,6 +1130,10 @@ public sealed partial class SwarmApplications(
                 {
                     await SetSecretHoldAsync(application, priorSecretHold, CancellationToken.None);
                 }
+            }
+            if (usesNativeRollback && rolledBackService is not null && application is not null && pendingAttempt is not null)
+            {
+                await UpdateDeploymentSnapshotAfterNativeRollbackAsync(pendingAttempt, rolledBackService, application, preUpdateSecrets);
             }
             return new(result.Warnings);
         }
@@ -1219,6 +1345,29 @@ public sealed partial class SwarmApplications(
 
             await CheckClusterAsync(swarm, cancellation);
             cancellation.ThrowIfCancellationRequested();
+            IReadOnlyDictionary<string, DockerSecret>? envUpdateSecrets = null;
+            ApplicationDeployment? envAttempt = null;
+            List<SupersededPriorAttempt>? envPriors = null;
+            if (deploymentStore is not null && application is not null)
+            {
+                envUpdateSecrets = service.Spec.TaskTemplate?.ContainerSpec?.Secrets is { Length: > 0 }
+                    ? await LoadApplicationSecretsAsync(swarm, application.Name, application.IntentId, cancellation)
+                    : new Dictionary<string, DockerSecret>(StringComparer.Ordinal);
+                await PreparePreUpdateDeploymentStateAsync(swarm, application, service, envUpdateSecrets, cancellation);
+                var envWillRollout = !ApplicationSettings.EnvEquals(currentContainer.Env, effectiveEnv) &&
+                    (current.Mode?.Replicated?.Replicas ?? 1) > 0;
+                (envAttempt, envPriors) = await BeginDeploymentAttemptAsync(
+                    swarm, application, service.Id, updatedSpec, envUpdateSecrets,
+                    trigger: "env_update",
+                    registryCredentialId: application.RegistryCredentialId,
+                    previousServiceVersion: checked((long)version),
+                    baselineUpdateStartedAt: envWillRollout ? service.UpdateStatus?.StartedAt?.ToUnixTimeMilliseconds() : null,
+                    source: null,
+                    sourceDeploymentId: null,
+                    sourceConfigVersion: null,
+                    notes: null,
+                    cancellation: cancellation);
+            }
             var (prePersistedHold, priorHold) = await PrepareEvictingUpdateHoldAsync(application, hasEvictedSecrets, cancellation);
 
             DockerServiceUpdateResponse result;
@@ -1229,6 +1378,7 @@ public sealed partial class SwarmApplications(
             }
             catch (HttpRequestException error) when (error.StatusCode is { } status && (int)status is >= 400 and < 500)
             {
+                await RecordDefinitiveDispatchFailureAsync(envAttempt, error, envPriors);
                 if (prePersistedHold)
                     await SetSecretHoldAsync(application, priorHold, CancellationToken.None);
                 throw;
@@ -1307,6 +1457,10 @@ public sealed partial class SwarmApplications(
             // Persist a dedicated secret hold deadline before dispatching secret creation so a late commit
             // after a transport timeout or crash cannot be stranded by an immediate app deletion or missed by cleanup.
             applicationRecord = await store.FindAsync(swarm, service.Spec.Name!, cancellation);
+            if (deploymentStore is not null && applicationRecord is not null)
+            {
+                await PreparePreUpdateDeploymentStateAsync(swarm, applicationRecord, service, swarmSecrets, cancellation);
+            }
             if (applicationRecord is not null)
             {
                 priorSecretHoldExpiresAt = applicationRecord.SecretHoldExpiresAt;
@@ -1356,6 +1510,25 @@ public sealed partial class SwarmApplications(
             if (DockerService.MeasureServiceSpecBytes(updatedSpec) > 15 * 1024 * 1024)
                 throw new ApplicationProblem(413, "Application specification exceeds the 15 MiB limit.");
 
+            ApplicationDeployment? secretCreateAttempt = null;
+            List<SupersededPriorAttempt>? secretCreatePriors = null;
+            if (deploymentStore is not null && applicationRecord is not null)
+            {
+                var updatedSecretsMap = BuildSyntheticSecretMetadataMap(swarmSecrets, created.Id, dockerSecretName, labels);
+                var secretWillRollout = (service.Spec.Mode?.Replicated?.Replicas ?? 1) > 0;
+                (secretCreateAttempt, secretCreatePriors) = await BeginDeploymentAttemptAsync(
+                    swarm, applicationRecord, service.Id, updatedSpec, updatedSecretsMap,
+                    trigger: "secret_create",
+                    registryCredentialId: applicationRecord.RegistryCredentialId,
+                    previousServiceVersion: checked((long)version),
+                    baselineUpdateStartedAt: secretWillRollout ? service.UpdateStatus?.StartedAt?.ToUnixTimeMilliseconds() : null,
+                    source: null,
+                    sourceDeploymentId: null,
+                    sourceConfigVersion: null,
+                    notes: null,
+                    cancellation: cancellation);
+            }
+
             DockerServiceUpdateResponse result;
             try
             {
@@ -1364,6 +1537,7 @@ public sealed partial class SwarmApplications(
             }
             catch (HttpRequestException error) when (error.StatusCode is { } status && (int)status is >= 400 and < 500)
             {
+                await RecordDefinitiveDispatchFailureAsync(secretCreateAttempt, error, secretCreatePriors);
                 throw;
             }
             catch
@@ -1465,6 +1639,10 @@ public sealed partial class SwarmApplications(
             cancellation.ThrowIfCancellationRequested();
 
             applicationRecord = await store.FindAsync(swarm, service.Spec.Name!, cancellation);
+            if (deploymentStore is not null && applicationRecord is not null)
+            {
+                await PreparePreUpdateDeploymentStateAsync(swarm, applicationRecord, service, swarmSecrets, cancellation);
+            }
             if (applicationRecord is not null)
             {
                 priorSecretHoldExpiresAt = applicationRecord.SecretHoldExpiresAt;
@@ -1513,6 +1691,25 @@ public sealed partial class SwarmApplications(
             if (DockerService.MeasureServiceSpecBytes(updatedSpec) > 15 * 1024 * 1024)
                 throw new ApplicationProblem(413, "Application specification exceeds the 15 MiB limit.");
 
+            ApplicationDeployment? secretRotateAttempt = null;
+            List<SupersededPriorAttempt>? secretRotatePriors = null;
+            if (deploymentStore is not null && applicationRecord is not null)
+            {
+                var updatedSecretsMap = BuildSyntheticSecretMetadataMap(swarmSecrets, created.Id, dockerSecretName, labels);
+                var secretWillRollout = (service.Spec.Mode?.Replicated?.Replicas ?? 1) > 0;
+                (secretRotateAttempt, secretRotatePriors) = await BeginDeploymentAttemptAsync(
+                    swarm, applicationRecord, service.Id, updatedSpec, updatedSecretsMap,
+                    trigger: "secret_rotate",
+                    registryCredentialId: applicationRecord.RegistryCredentialId,
+                    previousServiceVersion: checked((long)version),
+                    baselineUpdateStartedAt: secretWillRollout ? service.UpdateStatus?.StartedAt?.ToUnixTimeMilliseconds() : null,
+                    source: null,
+                    sourceDeploymentId: null,
+                    sourceConfigVersion: null,
+                    notes: null,
+                    cancellation: cancellation);
+            }
+
             DockerServiceUpdateResponse result;
             try
             {
@@ -1521,6 +1718,7 @@ public sealed partial class SwarmApplications(
             }
             catch (HttpRequestException error) when (error.StatusCode is { } status && (int)status is >= 400 and < 500)
             {
+                await RecordDefinitiveDispatchFailureAsync(secretRotateAttempt, error, secretRotatePriors);
                 throw;
             }
             catch
@@ -1627,6 +1825,24 @@ public sealed partial class SwarmApplications(
 
             await CheckClusterAsync(swarm, cancellation);
             cancellation.ThrowIfCancellationRequested();
+            ApplicationDeployment? secretRemoveAttempt = null;
+            List<SupersededPriorAttempt>? secretRemovePriors = null;
+            if (deploymentStore is not null && applicationRecord is not null)
+            {
+                await PreparePreUpdateDeploymentStateAsync(swarm, applicationRecord, service, swarmSecrets, cancellation);
+                var secretWillRollout = (service.Spec.Mode?.Replicated?.Replicas ?? 1) > 0;
+                (secretRemoveAttempt, secretRemovePriors) = await BeginDeploymentAttemptAsync(
+                    swarm, applicationRecord, service.Id, updatedSpec, swarmSecrets,
+                    trigger: "secret_remove",
+                    registryCredentialId: applicationRecord.RegistryCredentialId,
+                    previousServiceVersion: checked((long)version),
+                    baselineUpdateStartedAt: secretWillRollout ? service.UpdateStatus?.StartedAt?.ToUnixTimeMilliseconds() : null,
+                    source: null,
+                    sourceDeploymentId: null,
+                    sourceConfigVersion: null,
+                    notes: null,
+                    cancellation: cancellation);
+            }
             var (prePersistedHold, priorHold) = await PrepareEvictingUpdateHoldAsync(applicationRecord, hasEvictedSecrets, cancellation);
 
             DockerServiceUpdateResponse result;
@@ -1637,6 +1853,7 @@ public sealed partial class SwarmApplications(
             }
             catch (HttpRequestException error) when (error.StatusCode is { } status && (int)status is >= 400 and < 500)
             {
+                await RecordDefinitiveDispatchFailureAsync(secretRemoveAttempt, error, secretRemovePriors);
                 if (prePersistedHold)
                     await SetSecretHoldAsync(applicationRecord, priorHold, CancellationToken.None);
                 throw;
@@ -2645,10 +2862,10 @@ public sealed partial class SwarmApplications(
                     }
                     else
                     {
+                        var pinnedSpec = JsonSerializer.Deserialize(application.PinnedSpec, Json.DockerServiceSpec);
                         string? auth = null;
                         if (!string.IsNullOrWhiteSpace(application.RegistryCredentialId) && registries is not null)
                         {
-                            var pinnedSpec = JsonSerializer.Deserialize(application.PinnedSpec, Json.DockerServiceSpec);
                             var pinnedImage = pinnedSpec?.TaskTemplate?.ContainerSpec?.Image;
                             var resolved = await registries.ResolveAuthForImageAsync(
                                 application.RegistryCredentialId, null, pinnedImage, cancellation);

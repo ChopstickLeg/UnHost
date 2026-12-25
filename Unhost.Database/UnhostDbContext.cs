@@ -17,6 +17,7 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
     public DbSet<RegistryCredential> RegistryCredentials => Set<RegistryCredential>();
     public DbSet<ApplicationGitSource> ApplicationGitSources => Set<ApplicationGitSource>();
     public DbSet<GitBuild> GitBuilds => Set<GitBuild>();
+    public DbSet<ApplicationDeployment> ApplicationDeployments => Set<ApplicationDeployment>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -106,6 +107,17 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
             build.Property(x => x.Id).ValueGeneratedNever();
             build.HasIndex(x => new { x.SwarmId, x.ApplicationName, x.CreatedAt });
             build.HasIndex(x => x.Status);
+        });
+
+        modelBuilder.Entity<ApplicationDeployment>(deployment =>
+        {
+            deployment.ToTable("ApplicationDeployments");
+            deployment.HasKey(x => x.Id);
+            deployment.Property(x => x.Id).ValueGeneratedNever();
+            deployment.HasOne<LocalSwarm>().WithMany().HasForeignKey(x => x.SwarmId).OnDelete(DeleteBehavior.NoAction);
+            deployment.HasIndex(x => new { x.SwarmId, x.ApplicationName, x.ConfigVersion }).IsUnique();
+            deployment.HasIndex(x => new { x.SwarmId, x.ApplicationName, x.Status, x.ConfigVersion });
+            deployment.HasIndex(x => new { x.Status, x.RecoveryStatus });
         });
     }
 }

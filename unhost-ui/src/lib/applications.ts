@@ -1,4 +1,5 @@
 import { request } from './auth'
+import { isApplicationDeployment, type ApplicationDeployment } from './deployments'
 import { isApplicationGitSource, type ApplicationGitSource } from './gitBuilds'
 import { swarmRequest, type SwarmTarget } from '@/lib/target'
 
@@ -65,6 +66,8 @@ export interface Application {
   registryCredentialId?: string | null
   settings?: ApplicationSettings | null
   gitSource?: ApplicationGitSource | null
+  latestDeployment?: ApplicationDeployment | null
+  lastWorkingDeployment?: ApplicationDeployment | null
 }
 
 interface Deployment {
@@ -152,6 +155,8 @@ function isApplication(value: unknown): value is Application {
     (value.registryCredentialId === undefined || isNullableString(value.registryCredentialId)) &&
     (value.settings === undefined || value.settings === null || isApplicationSettings(value.settings)) &&
     (value.gitSource === undefined || value.gitSource === null || isApplicationGitSource(value.gitSource)) &&
+    (value.latestDeployment === undefined || value.latestDeployment === null || isApplicationDeployment(value.latestDeployment)) &&
+    (value.lastWorkingDeployment === undefined || value.lastWorkingDeployment === null || isApplicationDeployment(value.lastWorkingDeployment)) &&
     isReplicaCount(value.desiredReplicas) && isReplicaCount(value.runningReplicas) &&
     isNullableString(value.rolloutStatus) && isNullableString(value.rolloutMessage) &&
     (value.taskErrors === null || (Array.isArray(value.taskErrors) && value.taskErrors.every(isTaskError)))

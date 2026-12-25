@@ -18,6 +18,10 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
     public bool? BuilderEnabled { get; init; }
     public string? CaddyAdminSocketPath { get; init; }
     public IRegistryValidator? RegistryValidator { get; init; }
+    public int? DeploymentPollIntervalMs { get; init; }
+    public int? DeploymentMinFailureAgeMs { get; init; }
+    public int? DeploymentRolloutTimeoutSeconds { get; init; }
+    public int? DeploymentRecoveryTimeoutSeconds { get; init; }
     public const string BootstrapSecret = "test-only-bootstrap-secret-with-enough-entropy";
 
     public ApiFactory(string? dataDirectory = null)
@@ -41,6 +45,14 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         if (BuilderEnabled is { } enabled) builder.UseSetting("UnHost:Builder:Enabled", enabled ? "true" : "false");
         if ((CaddyAdminSocketPath ?? DockerSocketPath) is { } caddySocket)
             builder.UseSetting("UnHost:CaddyAdminSocket", caddySocket);
+        if (DeploymentPollIntervalMs is { } pollMs)
+            builder.UseSetting("UnHost:Deployments:PollIntervalMs", pollMs.ToString());
+        if (DeploymentMinFailureAgeMs is { } minFailureAgeMs)
+            builder.UseSetting("UnHost:Deployments:MinFailureAgeMs", minFailureAgeMs.ToString());
+        if (DeploymentRolloutTimeoutSeconds is { } rolloutSec)
+            builder.UseSetting("UnHost:Deployments:RolloutTimeoutSeconds", rolloutSec.ToString());
+        if (DeploymentRecoveryTimeoutSeconds is { } recoverySec)
+            builder.UseSetting("UnHost:Deployments:RecoveryTimeoutSeconds", recoverySec.ToString());
         if (RegistryValidator is not null)
         {
             builder.ConfigureServices(services =>

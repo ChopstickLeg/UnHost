@@ -39,6 +39,8 @@ internal sealed class SwarmApplicationsResolver(AgentSessionRegistry sessions) :
         var registries = scopedServices.GetRequiredService<RegistryCredentials>();
         var gitBuildStore = scopedServices.GetRequiredService<IGitBuildStore>();
         var coordinator = scopedServices.GetRequiredService<GitBuildCoordinator>();
+        var deploymentStore = scopedServices.GetRequiredService<IApplicationDeploymentStore>();
+        var deploymentOptions = scopedServices.GetRequiredService<DeploymentTrackingOptions>();
 
         var apps = new SwarmApplications(
             docker,
@@ -49,7 +51,10 @@ internal sealed class SwarmApplicationsResolver(AgentSessionRegistry sessions) :
             isRemote: true,
             registries: registries,
             gitBuildStore: gitBuildStore,
-            hasActiveGitBuild: coordinator.HasActiveBuild);
+            hasActiveGitBuild: coordinator.HasActiveBuild,
+            deploymentStore: deploymentStore,
+            clusterId: clusterId,
+            deploymentOptions: deploymentOptions);
         await apps.CheckClusterAsync(swarmId, cancellationToken);
         return apps;
     }

@@ -341,7 +341,7 @@ public sealed class GitBuildCoordinator : IDisposable
             using (var deployCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token))
             {
                 deployCts.CancelAfter(_timeouts.EffectiveDeployTimeout);
-                deployedServiceId = await DeployPinnedImageAsync(plan, pinnedImage, deployCts.Token);
+                deployedServiceId = await DeployPinnedImageAsync(plan, pinnedImage, resolvedCommit, deployCts.Token);
             }
 
             await AppendRedactedLogAsync("deploy", $"Deployment submitted for service '{deployedServiceId}'.");
@@ -407,11 +407,17 @@ public sealed class GitBuildCoordinator : IDisposable
     private async Task<string> DeployPinnedImageAsync(
         GitBuildExecutionPlan plan,
         string pinnedImage,
+        string resolvedCommit,
         CancellationToken cancellationToken)
     {
         using var scope = _scopeFactory.CreateScope();
         var services = scope.ServiceProvider;
         var apps = await _swarmResolver.ResolveAsync(services, plan.ClusterId, plan.SwarmId, cancellationToken);
+        var deploymentSource = new DeploymentSourceMetadata(
+            Trigger: "git_deploy",
+            GitCommit: resolvedCommit,
+            GitRef: plan.GitRef,
+            GitBuildId: plan.BuildId);
 
         if (plan.IsNewApplication)
         {
@@ -429,7 +435,9 @@ public sealed class GitBuildCoordinator : IDisposable
                 Secrets = plan.InitialSecrets
             };
 
-            var created = await apps.CreateAsync(plan.SwarmId, createRequest, registryAuth: null, cancellationToken);
+            var created = await apps.CreateAsync(
+                plan.SwarmId, createRequest, registryAuth: null, cancellationToken,
+                deploymentSource: deploymentSource);
 
             // Persist the application's Git source now that the application exists in the cluster.
             var gitStore = services.GetRequiredService<IGitBuildStore>();
@@ -509,7 +517,8 @@ public sealed class GitBuildCoordinator : IDisposable
                     rollback: null,
                     registryAuth: null,
                     cancellationToken,
-                    registryCredentialId: plan.RegistryAuth.CredentialId ?? string.Empty);
+                    registryCredentialId: plan.RegistryAuth.CredentialId ?? string.Empty,
+                    deploymentSource: deploymentSource);
                 return inspected.Id;
             }
             catch (ApplicationProblem problem) when (problem.StatusCode == 409 && attempt == 0)
