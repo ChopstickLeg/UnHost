@@ -182,21 +182,19 @@ public sealed class ApplicationDeploymentStore(UnhostDbContext context) : IAppli
     {
         var database = context;
         var cancellation = cancellationToken;
-        var activeTargets = await database.ApplicationDeployments
+        var activeDeployments = await database.ApplicationDeployments
             .AsNoTracking()
             .Where(deployment => deployment.Status == "deploying" || deployment.RecoveryStatus == "recovering")
-            .Select(deployment => new ActiveDeploymentTarget(deployment.SwarmId, deployment.ClusterId))
-            .Distinct()
             .ToArrayAsync(cancellation);
 
-        if (activeTargets.Length == 0)
+        if (activeDeployments.Length == 0)
             return [];
 
         var hasLocal = false;
         var clusterIds = new HashSet<string>(StringComparer.Ordinal);
         HashSet<string>? remoteSwarmIds = null;
 
-        foreach (var target in activeTargets)
+        foreach (var target in activeDeployments)
         {
             if (string.IsNullOrWhiteSpace(target.ClusterId))
             {
@@ -217,11 +215,10 @@ public sealed class ApplicationDeploymentStore(UnhostDbContext context) : IAppli
             var activeAgents = await database.RemoteAgents
                 .AsNoTracking()
                 .Where(agent => agent.RevokedAt == null && agent.SwarmId != null)
-                .Select(agent => new ActiveAgentOwner(agent.ClusterId, agent.SwarmId!))
                 .ToArrayAsync(cancellation);
             foreach (var owner in activeAgents)
             {
-                if (remoteSwarmIds.Contains(owner.SwarmId))
+                if (owner.SwarmId is not null && remoteSwarmIds.Contains(owner.SwarmId))
                     clusterIds.Add(owner.ClusterId);
             }
         }
@@ -233,9 +230,6 @@ public sealed class ApplicationDeploymentStore(UnhostDbContext context) : IAppli
             result.Add(clusterId);
         return result.ToArray();
     }
-
-    private readonly record struct ActiveDeploymentTarget(string SwarmId, string? ClusterId);
-    private readonly record struct ActiveAgentOwner(string ClusterId, string SwarmId);
 
     public Task<ApplicationDeployment[]> ListActiveForSwarmAsync(
         string swarmId, CancellationToken cancellationToken)

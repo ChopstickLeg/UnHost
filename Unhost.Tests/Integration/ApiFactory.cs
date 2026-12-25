@@ -18,7 +18,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
     public bool? BuilderEnabled { get; init; }
     public string? CaddyAdminSocketPath { get; init; }
     public IRegistryValidator? RegistryValidator { get; init; }
-    public int? DeploymentPollIntervalMs { get; init; }
+    public int? DeploymentPollIntervalMs { get; init; } = 60_000;
     public int? DeploymentMinFailureAgeMs { get; init; }
     public int? DeploymentRolloutTimeoutSeconds { get; init; }
     public int? DeploymentRecoveryTimeoutSeconds { get; init; }
