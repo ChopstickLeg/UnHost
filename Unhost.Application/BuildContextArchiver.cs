@@ -76,7 +76,10 @@ public static class BuildContextArchiver
             var isSymlink = entry.LinkTarget is not null || (entry.Attributes & FileAttributes.ReparsePoint) != 0;
 
             var isDockerfileOrParent = !isSymlink && IsDockerfileOrAncestor(relativePath, dockerfilePath, isDirectory);
-            if (!isDockerfileOrParent && IsIgnored(relativePath, isDirectory, ignoreRules))
+            var entryIgnored = !isDockerfileOrParent && IsIgnored(relativePath, ignoreRules);
+            var traverseForNegations = isDirectory && !isSymlink && entryIgnored &&
+                CanContainNegatedDescendant(relativePath, ignoreRules);
+            if (entryIgnored && !traverseForNegations)
                 continue;
 
             if (isSymlink)
@@ -96,9 +99,12 @@ public static class BuildContextArchiver
 
             if (isDirectory)
             {
-                var dirEntry = new PaxTarEntry(TarEntryType.Directory, relativePath + "/");
-                ApplyUnixMode(dirEntry, fullPath, isDirectory: true);
-                await tarWriter.WriteEntryAsync(dirEntry, cancellationToken);
+                if (!entryIgnored)
+                {
+                    var dirEntry = new PaxTarEntry(TarEntryType.Directory, relativePath + "/");
+                    ApplyUnixMode(dirEntry, fullPath, isDirectory: true);
+                    await tarWriter.WriteEntryAsync(dirEntry, cancellationToken);
+                }
 
                 await WriteDirectoryEntriesAsync(
                     tarWriter,
@@ -208,8 +214,11 @@ public static class BuildContextArchiver
             return rules;
 
         var info = new FileInfo(ignoreFile);
-        if (info.LinkTarget is not null || info.Length > 256 * 1024)
-            return rules;
+        if (info.LinkTarget is not null || (info.Attributes & FileAttributes.ReparsePoint) != 0)
+            throw new ApplicationProblem(422, ".dockerignore cannot be a symlink.");
+
+        if (info.Length > 256 * 1024)
+            throw new ApplicationProblem(422, ".dockerignore exceeds the 256 KiB size limit.");
 
         foreach (var rawLine in File.ReadLines(ignoreFile))
         {
@@ -236,7 +245,7 @@ public static class BuildContextArchiver
         return rules;
     }
 
-    private static bool IsIgnored(string relativePath, bool isDirectory, IReadOnlyList<DockerIgnoreRule> rules)
+    private static bool IsIgnored(string relativePath, IReadOnlyList<DockerIgnoreRule> rules)
     {
         var ignored = false;
         foreach (var rule in rules)
@@ -245,18 +254,59 @@ public static class BuildContextArchiver
                 ignored = !rule.Negated;
         }
 
-        // If a directory has a negation rule matching a nested path inside it, don't prune the directory itself.
-        if (ignored && isDirectory)
-        {
-            var prefix = relativePath + "/";
-            if (rules.Any(r => r.Negated && (r.Pattern.StartsWith(prefix, StringComparison.Ordinal) || r.Pattern.StartsWith("**", StringComparison.Ordinal))))
-                return false;
-        }
-
         return ignored;
     }
 
+    private static bool CanContainNegatedDescendant(string dirRelativePath, IReadOnlyList<DockerIgnoreRule> rules)
+    {
+        foreach (var rule in rules)
+        {
+            if (rule.Negated && rule.MatchesAncestorDirectory(dirRelativePath))
+                return true;
+        }
+
+        return false;
+    }
+
     private static DockerIgnoreRule CompileRule(string pattern, bool negated)
+    {
+        var matcher = CompileGlobRegex(pattern, matchDescendants: true);
+        Regex[]? ancestorMatchers = null;
+        if (negated)
+        {
+            var segments = pattern.Split('/');
+            var list = new List<Regex>();
+            for (var i = 0; i < segments.Length; i++)
+            {
+                if (segments[i] == "**")
+                {
+                    if (i == 0)
+                    {
+                        list.Add(new Regex("^.*$", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking));
+                    }
+                    else
+                    {
+                        var prefixBeforeDoubleStar = string.Join('/', segments[..i]);
+                        list.Add(CompileGlobRegex(prefixBeforeDoubleStar, matchDescendants: true));
+                    }
+                    break;
+                }
+
+                if (i < segments.Length - 1)
+                {
+                    var prefix = string.Join('/', segments[..(i + 1)]);
+                    list.Add(CompileGlobRegex(prefix, matchDescendants: false));
+                }
+            }
+
+            if (list.Count > 0)
+                ancestorMatchers = list.ToArray();
+        }
+
+        return new DockerIgnoreRule(pattern, negated, matcher, ancestorMatchers);
+    }
+
+    private static Regex CompileGlobRegex(string pattern, bool matchDescendants)
     {
         var sb = new System.Text.StringBuilder("^");
         for (var i = 0; i < pattern.Length; i++)
@@ -333,8 +383,8 @@ public static class BuildContextArchiver
             }
         }
 
-        sb.Append("(?:/.*)?$");
-        return new DockerIgnoreRule(pattern, negated, new Regex(sb.ToString(), RegexOptions.CultureInvariant | RegexOptions.NonBacktracking));
+        sb.Append(matchDescendants ? "(?:/.*)?$" : "$");
+        return new Regex(sb.ToString(), RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
     }
 
     private static int FindClosingBracket(string pattern, int startIndex)
@@ -357,8 +407,20 @@ public static class BuildContextArchiver
         return -1;
     }
 
-    private sealed record DockerIgnoreRule(string Pattern, bool Negated, Regex Matcher)
+    private sealed record DockerIgnoreRule(string Pattern, bool Negated, Regex Matcher, Regex[]? AncestorMatchers)
     {
         public bool Matches(string relativePath) => Matcher.IsMatch(relativePath);
+
+        public bool MatchesAncestorDirectory(string dirRelativePath)
+        {
+            if (AncestorMatchers is null)
+                return false;
+            foreach (var ancestor in AncestorMatchers)
+            {
+                if (ancestor.IsMatch(dirRelativePath))
+                    return true;
+            }
+            return false;
+        }
     }
 }

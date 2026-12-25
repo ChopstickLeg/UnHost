@@ -241,6 +241,56 @@ public sealed class GitBuildTests
     }
 
     [Fact]
+    public async Task BuildContextArchiver_PreservesWildcardNegatedDescendantsAndFailsClosedOnInvalidDockerIgnore()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "unhost-tar-neg", Guid.NewGuid().ToString("N"));
+        var tarPath = Path.Combine(Path.GetTempPath(), $"unhost-neg-{Guid.NewGuid():N}.tar");
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(root, "src"));
+            Directory.CreateDirectory(Path.Combine(root, "other"));
+            await File.WriteAllTextAsync(Path.Combine(root, "Dockerfile"), "FROM scratch\nCOPY . /\n");
+            await File.WriteAllTextAsync(Path.Combine(root, ".dockerignore"), "*\n!*/keep.txt\n");
+            await File.WriteAllTextAsync(Path.Combine(root, "src", "keep.txt"), "keep-me");
+            await File.WriteAllTextAsync(Path.Combine(root, "src", "drop.txt"), "drop-me");
+            await File.WriteAllTextAsync(Path.Combine(root, "other", "secret.env"), "drop-me-too");
+
+            await BuildContextArchiver.CreateTarArchiveAsync(root, ".", "Dockerfile", tarPath, CancellationToken.None);
+
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            await using (var fs = File.OpenRead(tarPath))
+            using (var reader = new TarReader(fs))
+            {
+                while (await reader.GetNextEntryAsync() is { } entry)
+                    names.Add(entry.Name);
+            }
+
+            Assert.Contains("Dockerfile", names);
+            Assert.Contains("src/keep.txt", names);
+            Assert.DoesNotContain("src/drop.txt", names);
+            Assert.DoesNotContain("other/secret.env", names);
+
+            // Oversized .dockerignore fails closed rather than silently dropping exclusions.
+            await File.WriteAllTextAsync(Path.Combine(root, ".dockerignore"), new string('a', 260 * 1024));
+            var oversized = await Assert.ThrowsAsync<ApplicationProblem>(() =>
+                BuildContextArchiver.CreateTarArchiveAsync(root, ".", "Dockerfile", tarPath, CancellationToken.None));
+            Assert.Equal(422, oversized.StatusCode);
+
+            // Symlinked .dockerignore fails closed.
+            File.Delete(Path.Combine(root, ".dockerignore"));
+            File.CreateSymbolicLink(Path.Combine(root, ".dockerignore"), Path.Combine(root, "Dockerfile"));
+            var symlinked = await Assert.ThrowsAsync<ApplicationProblem>(() =>
+                BuildContextArchiver.CreateTarArchiveAsync(root, ".", "Dockerfile", tarPath, CancellationToken.None));
+            Assert.Equal(422, symlinked.StatusCode);
+        }
+        finally
+        {
+            if (File.Exists(tarPath)) File.Delete(tarPath);
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task DockerBuilderClient_StreamsBuildLogsExtractsPushDigestAndDetectsStreamErrors()
     {
         const string expectedDigest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
