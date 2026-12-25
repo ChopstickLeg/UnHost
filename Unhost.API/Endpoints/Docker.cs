@@ -64,7 +64,7 @@ public static class Docker
         applications.MapPost("/service/{id}/scale", ScaleService);
         applications.MapPost("/service/{id}/restart", RestartService);
         applications.MapDelete("/service/{id}", RemoveService);
-        GitBuildEndpoints.MapLocalGitBuildEndpoints(applications);
+        GitBuildEndpoints.MapLocalGitBuildEndpoints(docker, applications);
     }
 
     private static async Task<IResult> Cluster(ClusterOperations operations, CancellationToken cancellation) =>

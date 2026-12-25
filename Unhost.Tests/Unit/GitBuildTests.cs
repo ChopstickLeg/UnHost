@@ -282,6 +282,27 @@ public sealed class GitBuildTests
             var symlinked = await Assert.ThrowsAsync<ApplicationProblem>(() =>
                 BuildContextArchiver.CreateTarArchiveAsync(root, ".", "Dockerfile", tarPath, CancellationToken.None));
             Assert.Equal(422, symlinked.StatusCode);
+
+            // Dockerfile-specific ignore file takes precedence over root .dockerignore.
+            File.Delete(Path.Combine(root, ".dockerignore"));
+            Directory.CreateDirectory(Path.Combine(root, "docker"));
+            Directory.CreateDirectory(Path.Combine(root, "dist"));
+            await File.WriteAllTextAsync(Path.Combine(root, ".dockerignore"), "dist/\n");
+            await File.WriteAllTextAsync(Path.Combine(root, "docker", "app.Dockerfile"), "FROM scratch\nCOPY dist /dist\n");
+            await File.WriteAllTextAsync(Path.Combine(root, "docker", "app.Dockerfile.dockerignore"), "other/\n");
+            await File.WriteAllTextAsync(Path.Combine(root, "dist", "bundle.js"), "console.log('ok')");
+
+            await BuildContextArchiver.CreateTarArchiveAsync(root, ".", "docker/app.Dockerfile", tarPath, CancellationToken.None);
+            var specificNames = new HashSet<string>(StringComparer.Ordinal);
+            await using (var fs = File.OpenRead(tarPath))
+            using (var reader = new TarReader(fs))
+            {
+                while (await reader.GetNextEntryAsync() is { } entry)
+                    specificNames.Add(entry.Name);
+            }
+
+            Assert.Contains("dist/bundle.js", specificNames);
+            Assert.DoesNotContain("other/secret.env", specificNames);
         }
         finally
         {

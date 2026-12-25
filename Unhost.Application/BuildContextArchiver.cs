@@ -32,7 +32,7 @@ public static class BuildContextArchiver
 
         VerifyNoEscapingSymlink(contextDir, fullDockerfilePath, fullContextRoot, $"Dockerfile '{dockerfilePath}'");
 
-        var ignoreRules = LoadDockerIgnoreRules(contextDir);
+        var ignoreRules = LoadDockerIgnoreRules(contextDir, fullDockerfilePath);
 
         await using var fileStream = new FileStream(
             outputTarPath,
@@ -201,24 +201,29 @@ public static class BuildContextArchiver
         return false;
     }
 
-    private static IReadOnlyList<DockerIgnoreRule> LoadDockerIgnoreRules(string contextDir)
+    private static IReadOnlyList<DockerIgnoreRule> LoadDockerIgnoreRules(string contextDir, string fullDockerfilePath)
     {
-        var ignoreFile = Path.Combine(contextDir, ".dockerignore");
+        var dockerfileSpecificIgnore = fullDockerfilePath + ".dockerignore";
+        var rootIgnore = Path.Combine(contextDir, ".dockerignore");
+        var ignoreFile = PathExistsOrSymlink(dockerfileSpecificIgnore)
+            ? dockerfileSpecificIgnore
+            : rootIgnore;
+
         var rules = new List<DockerIgnoreRule>
         {
             // Exclude .git metadata by default to keep build contexts lean and fast.
             CompileRule(".git", negated: false)
         };
 
-        if (!File.Exists(ignoreFile))
+        if (!PathExistsOrSymlink(ignoreFile))
             return rules;
 
         var info = new FileInfo(ignoreFile);
         if (info.LinkTarget is not null || (info.Attributes & FileAttributes.ReparsePoint) != 0)
-            throw new ApplicationProblem(422, ".dockerignore cannot be a symlink.");
+            throw new ApplicationProblem(422, $"{Path.GetFileName(ignoreFile)} cannot be a symlink.");
 
         if (info.Length > 256 * 1024)
-            throw new ApplicationProblem(422, ".dockerignore exceeds the 256 KiB size limit.");
+            throw new ApplicationProblem(422, $"{Path.GetFileName(ignoreFile)} exceeds the 256 KiB size limit.");
 
         foreach (var rawLine in File.ReadLines(ignoreFile))
         {
@@ -244,6 +249,9 @@ public static class BuildContextArchiver
 
         return rules;
     }
+
+    private static bool PathExistsOrSymlink(string path) =>
+        File.Exists(path) || new FileInfo(path).LinkTarget is not null;
 
     private static bool IsIgnored(string relativePath, IReadOnlyList<DockerIgnoreRule> rules)
     {

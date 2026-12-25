@@ -29,3 +29,8 @@ public readonly record struct GitSourceCredentialRef(
     string SwarmId,
     string ApplicationName,
     string? RegistryCredentialId);
+
+public readonly record struct ActiveBuildCredentialRef(
+    string SwarmId,
+    string ApplicationName,
+    string? RegistryCredentialId);

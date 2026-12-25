@@ -234,15 +234,24 @@ public sealed partial class GitBuilds(
         var registryCredentialId = string.IsNullOrWhiteSpace(request.RegistryCredentialId)
             ? null
             : request.RegistryCredentialId.Trim();
-        var resolvedRegistry = await registries.ResolveBuildAuthAsync(registryCredentialId, targetRepository, cancellationToken);
 
         var buildId = Guid.NewGuid().ToString("N");
         if (!coordinator.TryReserveApplicationSlot(swarmId, rawName, buildId))
             throw new ApplicationProblem(409, $"A Git build is already in progress for '{rawName}'.");
 
         var started = false;
+        var credentialGateHeld = false;
         try
         {
+            // Serialize credential resolution + queued GitBuild persistence with RegistryCredentials.RemoveAsync / UpdateAsync
+            // so a referenced credential cannot be deleted or retargeted while the new-app build is active.
+            if (registryCredentialId is not null)
+            {
+                await gate.CredentialGate.WaitAsync(cancellationToken);
+                credentialGateHeld = true;
+            }
+
+            var resolvedRegistry = await registries.ResolveBuildAuthAsync(registryCredentialId, targetRepository, cancellationToken);
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var buildRecord = new GitBuild
             {
@@ -293,6 +302,8 @@ public sealed partial class GitBuilds(
         }
         finally
         {
+            if (credentialGateHeld)
+                gate.CredentialGate.Release();
             if (!started)
                 coordinator.ReleaseApplicationSlot(swarmId, rawName, buildId);
         }

@@ -372,6 +372,51 @@ public sealed class GitBuildsApiTests
         using var removeApp = await client.DeleteAsync($"/api/docker/service/{finishedBuild.ServiceId}?swarmId={SwarmId}");
         Assert.Equal(HttpStatusCode.NoContent, removeApp.StatusCode);
 
+        // 10. Active new-app build protects its registry credential from deletion (409) AND remains cancelable
+        //     even if the local Swarm manager becomes unavailable during the build!
+        var blockNewApp = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var enteredNewApp = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        builderEngine.BlockNextBuild = blockNewApp;
+        builderEngine.BuildEntered = enteredNewApp;
+        using var startProtected = await client.PostAsJsonAsync($"/api/docker/git-builds/deploy?swarmId={SwarmId}", new
+        {
+            name = "transient-app",
+            kind = "worker",
+            replicas = 1,
+            repositoryUrl = gitServer.PublicRepoUrl,
+            gitRef = "main",
+            dockerfilePath = "Dockerfile",
+            buildContext = ".",
+            targetRepository = "localhost:5000/team/transient",
+            registryCredentialId = registry.Id
+        });
+        Assert.Equal(HttpStatusCode.Accepted, startProtected.StatusCode);
+        var protectedBuild = (await startProtected.Content.ReadFromJsonAsync<GitBuildResponse>(JsonOptions))!;
+        await enteredNewApp.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Credential deletion must be blocked (409) while the active new-app build references it.
+        using var delDuringActiveBuild = await client.DeleteAsync($"/api/registries/{registry.Id}");
+        Assert.Equal(HttpStatusCode.Conflict, delDuringActiveBuild.StatusCode);
+
+        // Simulate local Swarm manager unavailability: coordinator-only read and cancel must still succeed!
+        swarmEngine.SimulateUnavailable = true;
+        try
+        {
+            using var readWhileSwarmDown = await client.GetAsync($"/api/docker/git-builds/{protectedBuild.Id}?swarmId={SwarmId}");
+            Assert.Equal(HttpStatusCode.OK, readWhileSwarmDown.StatusCode);
+            using var cancelWhileSwarmDown = await client.PostAsync($"/api/docker/git-builds/{protectedBuild.Id}/cancel?swarmId={SwarmId}", null);
+            Assert.Equal(HttpStatusCode.OK, cancelWhileSwarmDown.StatusCode);
+            blockNewApp.TrySetResult();
+
+            var (_, protectedCanceled) = await ReadBuildStreamAsync(client, SwarmId, protectedBuild.Id);
+            Assert.Equal("canceled", protectedCanceled!.Status);
+        }
+        finally
+        {
+            swarmEngine.SimulateUnavailable = false;
+        }
+
+        // Once the new-app build terminates (canceled), completed history must NOT block deleting the credential.
         using var delRegAfter = await client.DeleteAsync($"/api/registries/{registry.Id}");
         Assert.Equal(HttpStatusCode.NoContent, delRegAfter.StatusCode);
     }
@@ -783,6 +828,7 @@ public sealed class GitBuildsApiTests
         public int BuildCount { get; private set; }
         public int PushCount { get; private set; }
         public string? LastServiceAuthHeader { get; private set; }
+        public bool SimulateUnavailable { get; set; }
 
         private MockSwarmDockerEngine(WebApplication app, string dir, string socketPath, string swarmId)
         {
@@ -815,8 +861,12 @@ public sealed class GitBuildsApiTests
             var instance = new MockSwarmDockerEngine(app, dir, socketPath, swarmId);
 
             app.MapGet("/version", () => Results.Text("""{"Version":"28.5.0","ApiVersion":"1.48","MinAPIVersion":"1.40"}""", "application/json"));
-            app.MapGet("/v1.48/info", () => Results.Text("""{"ServerVersion":"28.5.0","Swarm":{"LocalNodeState":"active","ControlAvailable":true,"NodeID":"node-1"}}""", "application/json"));
-            app.MapGet("/v1.48/swarm", () => Results.Text($$$"""{"ID":"{{{swarmId}}}"}""", "application/json"));
+            app.MapGet("/v1.48/info", () => instance.SimulateUnavailable
+                ? Results.StatusCode(503)
+                : Results.Text("""{"ServerVersion":"28.5.0","Swarm":{"LocalNodeState":"active","ControlAvailable":true,"NodeID":"node-1"}}""", "application/json"));
+            app.MapGet("/v1.48/swarm", () => instance.SimulateUnavailable
+                ? Results.StatusCode(503)
+                : Results.Text($$$"""{"ID":"{{{swarmId}}}"}""", "application/json"));
             app.MapGet("/v1.48/nodes", () => Results.Text("""[{"ID":"node-1","Description":{"Hostname":"mgr-1"},"Spec":{"Role":"manager","Availability":"active"},"Status":{"State":"ready"}}]""", "application/json"));
 
             // Track if build/push ever accidentally hits Swarm instead of dedicated builder.

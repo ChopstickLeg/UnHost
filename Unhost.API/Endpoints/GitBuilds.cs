@@ -25,8 +25,59 @@ public static class GitBuildEndpoints
         }).RequireAuthorization();
     }
 
-    internal static void MapLocalGitBuildEndpoints(RouteGroupBuilder applications)
+    internal static void MapLocalGitBuildEndpoints(RouteGroupBuilder docker, RouteGroupBuilder applications)
     {
+        // Coordinator-only read/stream/cancel routes validate saved local Swarm ownership without
+        // requiring a live Swarm manager connection so builds on a dedicated builder remain observable and cancelable.
+        var coordinatorBuilds = docker.MapGroup("/git-builds").AddEndpointFilter(async (context, next) =>
+        {
+            var http = context.HttpContext;
+            var swarmId = http.Request.Query["swarmId"].ToString();
+            var swarmStore = http.RequestServices.GetRequiredService<ILocalSwarmStore>();
+            if (string.IsNullOrWhiteSpace(swarmId) ||
+                !await swarmStore.ContainsAsync(swarmId, http.RequestAborted, isRemote: false))
+            {
+                return Results.Problem("Import this Swarm before managing its applications.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            http.Items[typeof(SwarmApplications)] = swarmId;
+            return await next(context);
+        });
+
+        coordinatorBuilds.MapGet("/{buildId}", async (
+            string buildId,
+            [FromServices] GitBuilds builds,
+            HttpContext context,
+            CancellationToken cancellation) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            var swarmId = (string)context.Items[typeof(SwarmApplications)]!;
+            return TypedResults.Ok(await builds.GetBuildAsync(swarmId, buildId, cancellation));
+        });
+
+        coordinatorBuilds.MapGet("/{buildId}/stream", async (
+            string buildId,
+            [FromServices] GitBuilds builds,
+            [FromServices] GitBuildCoordinator coordinator,
+            HttpContext context,
+            CancellationToken cancellation) =>
+        {
+            var swarmId = (string)context.Items[typeof(SwarmApplications)]!;
+            return await StreamBuildAsync(swarmId, buildId, builds, coordinator, context, cancellation);
+        });
+
+        coordinatorBuilds.MapPost("/{buildId}/cancel", async (
+            string buildId,
+            [FromServices] GitBuilds builds,
+            HttpContext context,
+            CancellationToken cancellation) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            var swarmId = (string)context.Items[typeof(SwarmApplications)]!;
+            return TypedResults.Ok(await builds.CancelBuildAsync(swarmId, buildId, cancellation));
+        });
+
         applications.MapPost("/git-builds/deploy", async (
             [FromBody] CreateGitApplicationRequest request,
             [FromServices] SwarmApplications apps,
@@ -38,39 +89,6 @@ public static class GitBuildEndpoints
             var swarmId = (string)context.Items[typeof(SwarmApplications)]!;
             var created = await builds.StartNewApplicationBuildAsync(apps, swarmId, clusterId: null, request, cancellation);
             return TypedResults.Accepted($"/api/docker/git-builds/{Uri.EscapeDataString(created.Id)}?swarmId={Uri.EscapeDataString(swarmId)}", created);
-        });
-
-        applications.MapGet("/git-builds/{buildId}", async (
-            string buildId,
-            [FromServices] GitBuilds builds,
-            HttpContext context,
-            CancellationToken cancellation) =>
-        {
-            context.Response.Headers.CacheControl = "no-store";
-            var swarmId = (string)context.Items[typeof(SwarmApplications)]!;
-            return TypedResults.Ok(await builds.GetBuildAsync(swarmId, buildId, cancellation));
-        });
-
-        applications.MapGet("/git-builds/{buildId}/stream", async (
-            string buildId,
-            [FromServices] GitBuilds builds,
-            [FromServices] GitBuildCoordinator coordinator,
-            HttpContext context,
-            CancellationToken cancellation) =>
-        {
-            var swarmId = (string)context.Items[typeof(SwarmApplications)]!;
-            return await StreamBuildAsync(swarmId, buildId, builds, coordinator, context, cancellation);
-        });
-
-        applications.MapPost("/git-builds/{buildId}/cancel", async (
-            string buildId,
-            [FromServices] GitBuilds builds,
-            HttpContext context,
-            CancellationToken cancellation) =>
-        {
-            context.Response.Headers.CacheControl = "no-store";
-            var swarmId = (string)context.Items[typeof(SwarmApplications)]!;
-            return TypedResults.Ok(await builds.CancelBuildAsync(swarmId, buildId, cancellation));
         });
 
         applications.MapGet("/service/{id}/git-source", async (

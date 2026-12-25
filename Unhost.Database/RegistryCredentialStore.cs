@@ -43,6 +43,16 @@ public sealed class RegistryCredentialStore(UnhostDbContext context) : IRegistry
                 source.RegistryCredentialId))
             .ToArrayAsync(cancellation);
 
+        var activeBuildRefs = await database.GitBuilds
+            .AsNoTracking()
+            .Where(build => build.RegistryCredentialId != null &&
+                (build.Status == "queued" || build.Status == "running"))
+            .Select(build => new ActiveBuildCredentialRef(
+                build.SwarmId,
+                build.ApplicationName,
+                build.RegistryCredentialId))
+            .ToArrayAsync(cancellation);
+
         var appsByCredential = new Dictionary<string, HashSet<(string SwarmId, string Name)>>(StringComparer.Ordinal);
         void Record(string? credentialId, string swarmId, string appName)
         {
@@ -64,6 +74,11 @@ public sealed class RegistryCredentialStore(UnhostDbContext context) : IRegistry
         }
 
         foreach (var row in gitRefs)
+        {
+            Record(row.RegistryCredentialId, row.SwarmId, row.ApplicationName);
+        }
+
+        foreach (var row in activeBuildRefs)
         {
             Record(row.RegistryCredentialId, row.SwarmId, row.ApplicationName);
         }
