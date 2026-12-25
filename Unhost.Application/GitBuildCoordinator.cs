@@ -8,6 +8,7 @@ using Unhost.Application.Models.DTO.Request;
 using Unhost.Application.Models.DTO.Response;
 using Unhost.Docker;
 using Unhost.Docker.Models;
+using Unhost.Git;
 
 namespace Unhost.Application;
 
@@ -369,6 +370,7 @@ public sealed class GitBuildCoordinator : IDisposable
             {
                 ApplicationProblem problem => problem.Message,
                 DockerOperationException dockerError => dockerError.Message,
+                GitOperationException gitError => gitError.Message,
                 _ => $"The {currentStage} stage failed unexpectedly."
             };
             var safeMessage = redactor.Redact(rawMessage);

@@ -3,6 +3,7 @@ using Unhost.Application.Models.Database;
 using Unhost.Application.Models.DTO.Request;
 using Unhost.Application.Models.DTO.Response;
 using Unhost.Docker.Models;
+using Unhost.Registry;
 
 namespace Unhost.Application;
 

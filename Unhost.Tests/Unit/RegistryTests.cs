@@ -5,6 +5,7 @@ using System.Text.Json;
 using Unhost.Application;
 using Unhost.Application.Models.DTO.Request;
 using Unhost.Docker.Models;
+using Unhost.Registry;
 
 namespace Unhost.Tests.Unit;
 
@@ -157,7 +158,7 @@ public sealed class RegistryTests
         });
 
         var validator = new RegistryValidator(new HttpClient(handler));
-        var error = await Assert.ThrowsAsync<ApplicationProblem>(() =>
+        var error = await Assert.ThrowsAsync<RegistryOperationException>(() =>
             validator.ValidateAsync("ghcr.io", "alice", "expired-token", CancellationToken.None));
 
         Assert.Equal(422, error.StatusCode);
@@ -178,7 +179,7 @@ public sealed class RegistryTests
         });
 
         var validator = new RegistryValidator(new HttpClient(handler));
-        var error = await Assert.ThrowsAsync<ApplicationProblem>(() =>
+        var error = await Assert.ThrowsAsync<RegistryOperationException>(() =>
             validator.ValidateAsync("ghcr.io", "alice", "secret", CancellationToken.None));
 
         Assert.Equal(502, error.StatusCode);
@@ -207,7 +208,7 @@ public sealed class RegistryTests
     public async Task RegistryValidator_DistinguishesAnonymousV2AndRejectsNonRegistry200()
     {
         var nonRegistry = new RegistryValidator(new HttpClient(new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK))));
-        var error = await Assert.ThrowsAsync<ApplicationProblem>(() =>
+        var error = await Assert.ThrowsAsync<RegistryOperationException>(() =>
             nonRegistry.ValidateAsync("ghcr.io", "alice", "secret", CancellationToken.None));
         Assert.Equal(422, error.StatusCode);
 

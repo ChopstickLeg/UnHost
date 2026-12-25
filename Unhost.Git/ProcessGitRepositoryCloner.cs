@@ -1,12 +1,13 @@
 using System.Diagnostics;
 using System.Text;
 
-namespace Unhost.Application;
+namespace Unhost.Git;
 
 public sealed class ProcessGitRepositoryCloner : IGitRepositoryCloner
 {
     private const int MaxDiagnosticChars = 64 * 1024;
     private const int MaxLineChars = 16 * 1024;
+
     public async Task<string> CloneAndResolveCommitAsync(
         GitCloneRequest request,
         Func<string, Task> onLogLine,
@@ -39,14 +40,14 @@ public sealed class ProcessGitRepositoryCloner : IGitRepositoryCloner
 
                 if (fullFetch.ExitCode != 0)
                 {
-                    throw new ApplicationProblem(422, ClassifyGitFailure(fullFetch.CombinedOutput, request.GitRef));
+                    throw new GitOperationException(422, ClassifyGitFailure(fullFetch.CombinedOutput, request.GitRef));
                 }
 
                 checkoutTarget = request.GitRef;
             }
             else
             {
-                throw new ApplicationProblem(422, ClassifyGitFailure(shallowResult.CombinedOutput, request.GitRef));
+                throw new GitOperationException(422, ClassifyGitFailure(shallowResult.CombinedOutput, request.GitRef));
             }
         }
 
@@ -57,7 +58,7 @@ public sealed class ProcessGitRepositoryCloner : IGitRepositoryCloner
             cancellationToken);
         if (checkout.ExitCode != 0)
         {
-            throw new ApplicationProblem(422, ClassifyGitFailure(checkout.CombinedOutput, request.GitRef));
+            throw new GitOperationException(422, ClassifyGitFailure(checkout.CombinedOutput, request.GitRef));
         }
 
         var revParse = await RunGitRawAsync(
@@ -67,13 +68,13 @@ public sealed class ProcessGitRepositoryCloner : IGitRepositoryCloner
             cancellationToken);
         if (revParse.ExitCode != 0)
         {
-            throw new ApplicationProblem(422, "Could not resolve the checked-out Git commit SHA.");
+            throw new GitOperationException(422, "Could not resolve the checked-out Git commit SHA.");
         }
 
         var commit = revParse.StandardOutput.Trim().ToLowerInvariant();
         if (!GitBuildValidation.IsFullCommitSha(commit))
         {
-            throw new ApplicationProblem(502, "Git returned an unexpected commit SHA format.");
+            throw new GitOperationException(502, "Git returned an unexpected commit SHA format.");
         }
 
         await onLogLine($"Checked out commit {commit}.");
@@ -89,7 +90,7 @@ public sealed class ProcessGitRepositoryCloner : IGitRepositoryCloner
         var result = await RunGitRawAsync(request, args, onLogLine, cancellationToken);
         if (result.ExitCode != 0)
         {
-            throw new ApplicationProblem(422, ClassifyGitFailure(result.CombinedOutput, request.GitRef));
+            throw new GitOperationException(422, ClassifyGitFailure(result.CombinedOutput, request.GitRef));
         }
     }
 
@@ -147,11 +148,11 @@ public sealed class ProcessGitRepositoryCloner : IGitRepositoryCloner
         try
         {
             if (!process.Start())
-                throw new ApplicationProblem(503, "Could not start the git process on the builder.");
+                throw new GitOperationException(503, "Could not start the git process on the builder.");
         }
         catch (System.ComponentModel.Win32Exception)
         {
-            throw new ApplicationProblem(503, "Git is not installed on the UnHost builder host.");
+            throw new GitOperationException(503, "Git is not installed on the UnHost builder host.");
         }
 
         // Close stdin immediately so git can never block waiting for interactive input.

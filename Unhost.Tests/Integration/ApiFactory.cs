@@ -4,6 +4,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Unhost.Application;
+using Unhost.Registry;
 
 namespace Unhost.Tests.Integration;
 

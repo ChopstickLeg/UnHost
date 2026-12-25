@@ -12,6 +12,8 @@
 
     <ProjectReference Include="../Unhost.Docker/Unhost.Docker.csproj" />
     <ProjectReference Include="../Unhost.Caddy/Unhost.Caddy.csproj" />
+    <ProjectReference Include="../Unhost.Git/Unhost.Git.csproj" />
+    <ProjectReference Include="../Unhost.Registry/Unhost.Registry.csproj" />
   </ItemGroup>
 
 </Project>

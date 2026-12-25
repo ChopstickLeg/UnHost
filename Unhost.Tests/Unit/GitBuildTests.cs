@@ -4,6 +4,7 @@ using System.Text;
 using Unhost.Application;
 using Unhost.Docker;
 using Unhost.Docker.Models;
+using Unhost.Git;
 
 namespace Unhost.Tests.Unit;
 
@@ -38,7 +39,7 @@ public sealed class GitBuildTests
     [InlineData("https://github.com/org/../repo.git")]
     public void ValidateRepositoryUrl_RejectsUnsafeOrInvalidUrls(string input)
     {
-        var ex = Assert.Throws<ApplicationProblem>(() => GitBuildValidation.ValidateRepositoryUrl(input));
+        var ex = Assert.Throws<GitOperationException>(() => GitBuildValidation.ValidateRepositoryUrl(input));
         Assert.Equal(400, ex.StatusCode);
     }
 
@@ -65,7 +66,7 @@ public sealed class GitBuildTests
     [InlineData("main\ninjected")]
     public void ValidateGitRef_RejectsOptionInjectionAndInvalidSyntax(string gitRef)
     {
-        var ex = Assert.Throws<ApplicationProblem>(() => GitBuildValidation.ValidateGitRef(gitRef));
+        var ex = Assert.Throws<GitOperationException>(() => GitBuildValidation.ValidateGitRef(gitRef));
         Assert.Equal(400, ex.StatusCode);
     }
 
@@ -85,7 +86,7 @@ public sealed class GitBuildTests
     [InlineData(".")]
     public void ValidateDockerfilePath_RejectsTraversalAndAbsolutePaths(string input)
     {
-        var ex = Assert.Throws<ApplicationProblem>(() => GitBuildValidation.ValidateDockerfilePath(input));
+        var ex = Assert.Throws<GitOperationException>(() => GitBuildValidation.ValidateDockerfilePath(input));
         Assert.Equal(400, ex.StatusCode);
     }
 
@@ -107,7 +108,7 @@ public sealed class GitBuildTests
     [InlineData("")]
     public void ValidateTargetRepository_RejectsTagsDigestsAndInvalidNames(string repo)
     {
-        var ex = Assert.Throws<ApplicationProblem>(() => GitBuildValidation.ValidateTargetRepository(repo));
+        var ex = Assert.Throws<GitOperationException>(() => GitBuildValidation.ValidateTargetRepository(repo));
         Assert.Equal(400, ex.StatusCode);
     }
 
@@ -227,7 +228,7 @@ public sealed class GitBuildTests
             await File.WriteAllTextAsync(outsideFile, "FROM scratch\n");
             File.CreateSymbolicLink(Path.Combine(root, "Dockerfile"), outsideFile);
 
-            var ex = await Assert.ThrowsAsync<ApplicationProblem>(() =>
+            var ex = await Assert.ThrowsAsync<GitOperationException>(() =>
                 BuildContextArchiver.CreateTarArchiveAsync(root, ".", "Dockerfile", tarPath, CancellationToken.None));
             Assert.Equal(422, ex.StatusCode);
             Assert.Contains("symlink", ex.Message, StringComparison.OrdinalIgnoreCase);
@@ -272,14 +273,14 @@ public sealed class GitBuildTests
 
             // Oversized .dockerignore fails closed rather than silently dropping exclusions.
             await File.WriteAllTextAsync(Path.Combine(root, ".dockerignore"), new string('a', 260 * 1024));
-            var oversized = await Assert.ThrowsAsync<ApplicationProblem>(() =>
+            var oversized = await Assert.ThrowsAsync<GitOperationException>(() =>
                 BuildContextArchiver.CreateTarArchiveAsync(root, ".", "Dockerfile", tarPath, CancellationToken.None));
             Assert.Equal(422, oversized.StatusCode);
 
             // Symlinked .dockerignore fails closed.
             File.Delete(Path.Combine(root, ".dockerignore"));
             File.CreateSymbolicLink(Path.Combine(root, ".dockerignore"), Path.Combine(root, "Dockerfile"));
-            var symlinked = await Assert.ThrowsAsync<ApplicationProblem>(() =>
+            var symlinked = await Assert.ThrowsAsync<GitOperationException>(() =>
                 BuildContextArchiver.CreateTarArchiveAsync(root, ".", "Dockerfile", tarPath, CancellationToken.None));
             Assert.Equal(422, symlinked.StatusCode);
 

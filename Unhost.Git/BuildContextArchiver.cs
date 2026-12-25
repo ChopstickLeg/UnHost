@@ -1,7 +1,7 @@
 using System.Formats.Tar;
 using System.Text.RegularExpressions;
 
-namespace Unhost.Application;
+namespace Unhost.Git;
 
 public static class BuildContextArchiver
 {
@@ -18,7 +18,7 @@ public static class BuildContextArchiver
             : Path.GetFullPath(Path.Combine(repoRootDirectory, buildContext.Replace('/', Path.DirectorySeparatorChar)));
 
         if (!IsWithinRoot(contextDir, fullRepoRoot) || !Directory.Exists(contextDir))
-            throw new ApplicationProblem(422, $"Build context directory '{buildContext}' was not found in the checked-out repository.");
+            throw new GitOperationException(422, $"Build context directory '{buildContext}' was not found in the checked-out repository.");
 
         // Ensure buildContext itself is not a symlink escaping the repository.
         VerifyNoEscapingSymlink(repoRootDirectory, contextDir, fullRepoRoot, $"Build context '{buildContext}'");
@@ -28,7 +28,7 @@ public static class BuildContextArchiver
             Path.Combine(contextDir, dockerfilePath.Replace('/', Path.DirectorySeparatorChar)));
 
         if (!IsWithinRoot(fullDockerfilePath, fullContextRoot) || !File.Exists(fullDockerfilePath))
-            throw new ApplicationProblem(422, $"Dockerfile '{dockerfilePath}' was not found in build context '{buildContext}'.");
+            throw new GitOperationException(422, $"Dockerfile '{dockerfilePath}' was not found in build context '{buildContext}'.");
 
         VerifyNoEscapingSymlink(contextDir, fullDockerfilePath, fullContextRoot, $"Dockerfile '{dockerfilePath}'");
 
@@ -176,7 +176,7 @@ public static class BuildContextArchiver
             {
                 var resolved = info.ResolveLinkTarget(returnFinalTarget: true);
                 if (resolved is null || !IsWithinRoot(Path.GetFullPath(resolved.FullName), rootWithSeparator))
-                    throw new ApplicationProblem(422, $"{label} resolves to a symlink outside the repository.");
+                    throw new GitOperationException(422, $"{label} resolves to a symlink outside the repository.");
             }
         }
     }
@@ -220,10 +220,10 @@ public static class BuildContextArchiver
 
         var info = new FileInfo(ignoreFile);
         if (info.LinkTarget is not null || (info.Attributes & FileAttributes.ReparsePoint) != 0)
-            throw new ApplicationProblem(422, $"{Path.GetFileName(ignoreFile)} cannot be a symlink.");
+            throw new GitOperationException(422, $"{Path.GetFileName(ignoreFile)} cannot be a symlink.");
 
         if (info.Length > 256 * 1024)
-            throw new ApplicationProblem(422, $"{Path.GetFileName(ignoreFile)} exceeds the 256 KiB size limit.");
+            throw new GitOperationException(422, $"{Path.GetFileName(ignoreFile)} exceeds the 256 KiB size limit.");
 
         foreach (var rawLine in File.ReadLines(ignoreFile))
         {

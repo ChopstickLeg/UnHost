@@ -1,6 +1,6 @@
 using System.Text.RegularExpressions;
 
-namespace Unhost.Application;
+namespace Unhost.Git;
 
 public readonly record struct NormalizedGitRepository(
     string Url,
@@ -16,44 +16,44 @@ public static partial class GitBuildValidation
     public static NormalizedGitRepository ValidateRepositoryUrl(string? input)
     {
         if (string.IsNullOrWhiteSpace(input))
-            throw new ApplicationProblem(400, "Enter an HTTPS Git repository URL.");
+            throw new GitOperationException(400, "Enter an HTTPS Git repository URL.");
 
         var trimmed = input.Trim();
         if (trimmed.Length > 1024)
-            throw new ApplicationProblem(400, "Git repository URL cannot exceed 1024 characters.");
+            throw new GitOperationException(400, "Git repository URL cannot exceed 1024 characters.");
 
         if (trimmed.Any(char.IsControl) || trimmed.Any(char.IsWhiteSpace))
-            throw new ApplicationProblem(400, "Git repository URL cannot contain whitespace or control characters.");
+            throw new GitOperationException(400, "Git repository URL cannot contain whitespace or control characters.");
 
         if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
-            throw new ApplicationProblem(400, "Enter a valid HTTPS Git repository URL, such as https://github.com/org/repo.git.");
+            throw new GitOperationException(400, "Enter a valid HTTPS Git repository URL, such as https://github.com/org/repo.git.");
 
         if (!string.IsNullOrEmpty(uri.UserInfo))
-            throw new ApplicationProblem(400, "Do not include credentials in the repository URL. Use the Git username and access token fields instead.");
+            throw new GitOperationException(400, "Do not include credentials in the repository URL. Use the Git username and access token fields instead.");
 
         var isHttps = uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
         var isLoopbackHttp = uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
-            RegistryAddress.IsLoopbackUri(uri);
+            IsLoopbackUri(uri);
 
         if (!isHttps && !isLoopbackHttp)
-            throw new ApplicationProblem(400, "Only HTTPS Git repository URLs are supported (HTTP is only allowed for localhost).");
+            throw new GitOperationException(400, "Only HTTPS Git repository URLs are supported (HTTP is only allowed for localhost).");
 
         if (string.IsNullOrEmpty(uri.Host) || uri.Port <= 0)
-            throw new ApplicationProblem(400, "Enter a valid HTTPS Git repository URL with a host.");
+            throw new GitOperationException(400, "Enter a valid HTTPS Git repository URL with a host.");
 
         if (!string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment))
-            throw new ApplicationProblem(400, "Git repository URL cannot include a query string or fragment.");
+            throw new GitOperationException(400, "Git repository URL cannot include a query string or fragment.");
 
         var path = uri.AbsolutePath;
         if (string.IsNullOrEmpty(path) || path == "/")
-            throw new ApplicationProblem(400, "Git repository URL must include a repository path.");
+            throw new GitOperationException(400, "Git repository URL must include a repository path.");
 
         var schemeEnd = trimmed.IndexOf("://", StringComparison.Ordinal);
         var pathStart = schemeEnd >= 0 ? trimmed.IndexOf('/', schemeEnd + 3) : -1;
         var rawPath = pathStart >= 0 ? trimmed[pathStart..] : string.Empty;
         if (rawPath.Contains('\\', StringComparison.Ordinal) ||
             rawPath.Split('/').Any(segment => segment is "." or ".."))
-            throw new ApplicationProblem(400, "Git repository URL contains an invalid path segment.");
+            throw new GitOperationException(400, "Git repository URL contains an invalid path segment.");
 
         var host = uri.Host.ToLowerInvariant();
         if (uri.HostNameType == UriHostNameType.IPv6 && !host.StartsWith('['))
@@ -88,17 +88,17 @@ public static partial class GitBuildValidation
         {
             if (allowDefault)
                 return DefaultGitRef;
-            throw new ApplicationProblem(400, "Enter a Git branch, tag, or commit revision.");
+            throw new GitOperationException(400, "Enter a Git branch, tag, or commit revision.");
         }
 
         if (trimmed.Length > 255)
-            throw new ApplicationProblem(400, "Git revision cannot exceed 255 characters.");
+            throw new GitOperationException(400, "Git revision cannot exceed 255 characters.");
 
         if (trimmed.StartsWith('-') || trimmed.StartsWith('/') || trimmed.EndsWith('/') || trimmed.EndsWith('.'))
-            throw new ApplicationProblem(400, "Git revision contains invalid leading or trailing characters.");
+            throw new GitOperationException(400, "Git revision contains invalid leading or trailing characters.");
 
         if (trimmed.Any(char.IsControl) || trimmed.Any(char.IsWhiteSpace))
-            throw new ApplicationProblem(400, "Git revision cannot contain whitespace or control characters.");
+            throw new GitOperationException(400, "Git revision cannot contain whitespace or control characters.");
 
         if (trimmed.Contains("..", StringComparison.Ordinal) ||
             trimmed.Contains("//", StringComparison.Ordinal) ||
@@ -106,7 +106,7 @@ public static partial class GitBuildValidation
             trimmed.EndsWith(".lock", StringComparison.Ordinal) ||
             trimmed.IndexOfAny(['~', '^', ':', '?', '*', '[', '\\']) >= 0)
         {
-            throw new ApplicationProblem(400, "Git revision contains unsupported characters.");
+            throw new GitOperationException(400, "Git revision contains unsupported characters.");
         }
 
         return trimmed;
@@ -137,16 +137,16 @@ public static partial class GitBuildValidation
     private static string NormalizeRelativeRepoPath(string input, string fieldName, bool allowDot)
     {
         if (input.Length > 255)
-            throw new ApplicationProblem(400, $"{fieldName} cannot exceed 255 characters.");
+            throw new GitOperationException(400, $"{fieldName} cannot exceed 255 characters.");
 
         if (input.Any(char.IsControl) || input.Contains('\0'))
-            throw new ApplicationProblem(400, $"{fieldName} contains invalid control characters.");
+            throw new GitOperationException(400, $"{fieldName} contains invalid control characters.");
 
         if (input.Contains('\\', StringComparison.Ordinal))
-            throw new ApplicationProblem(400, $"{fieldName} must use forward slashes (/).");
+            throw new GitOperationException(400, $"{fieldName} must use forward slashes (/).");
 
         if (input.StartsWith('/') || (input.Length >= 2 && char.IsAsciiLetter(input[0]) && input[1] == ':'))
-            throw new ApplicationProblem(400, $"{fieldName} must be a relative path inside the repository.");
+            throw new GitOperationException(400, $"{fieldName} must be a relative path inside the repository.");
 
         var rawSegments = input.Split('/');
         var cleaned = new List<string>(rawSegments.Length);
@@ -155,7 +155,7 @@ public static partial class GitBuildValidation
             if (segment.Length == 0 || segment == ".")
                 continue;
             if (segment == "..")
-                throw new ApplicationProblem(400, $"{fieldName} cannot traverse parent directories ('..').");
+                throw new GitOperationException(400, $"{fieldName} cannot traverse parent directories ('..').");
             cleaned.Add(segment);
         }
 
@@ -163,7 +163,7 @@ public static partial class GitBuildValidation
         {
             if (allowDot)
                 return DefaultBuildContext;
-            throw new ApplicationProblem(400, $"Enter a valid relative {fieldName.ToLowerInvariant()}, such as Dockerfile.");
+            throw new GitOperationException(400, $"Enter a valid relative {fieldName.ToLowerInvariant()}, such as Dockerfile.");
         }
 
         return string.Join('/', cleaned);
@@ -173,19 +173,19 @@ public static partial class GitBuildValidation
     {
         var trimmed = input?.Trim();
         if (string.IsNullOrEmpty(trimmed) || trimmed.Length > 255)
-            throw new ApplicationProblem(400, "Enter a target image repository, such as ghcr.io/org/my-app.");
+            throw new GitOperationException(400, "Enter a target image repository, such as ghcr.io/org/my-app.");
 
         if (trimmed.Contains('@', StringComparison.Ordinal))
-            throw new ApplicationProblem(400, "Enter the target repository without a tag or digest (for example, ghcr.io/org/my-app). UnHost tags each build automatically and deploys by digest.");
+            throw new GitOperationException(400, "Enter the target repository without a tag or digest (for example, ghcr.io/org/my-app). UnHost tags each build automatically and deploys by digest.");
 
         // Check for an explicit tag after the last slash (distinguishing registry:port/repo from repo:tag).
         var lastSlash = trimmed.LastIndexOf('/');
         var lastColon = trimmed.LastIndexOf(':');
         if (lastColon > lastSlash)
-            throw new ApplicationProblem(400, "Enter the target repository without a tag or digest (for example, ghcr.io/org/my-app). UnHost tags each build automatically and deploys by digest.");
+            throw new GitOperationException(400, "Enter the target repository without a tag or digest (for example, ghcr.io/org/my-app). UnHost tags each build automatically and deploys by digest.");
 
         if (!TargetRepositoryPattern().IsMatch(trimmed))
-            throw new ApplicationProblem(400, "Enter a valid lowercase target image repository, such as ghcr.io/org/my-app or localhost:5000/my-app.");
+            throw new GitOperationException(400, "Enter a valid lowercase target image repository, such as ghcr.io/org/my-app or localhost:5000/my-app.");
 
         return trimmed;
     }
@@ -199,22 +199,25 @@ public static partial class GitBuildValidation
             return (null, null);
 
         if (hasToken && trimmedUser is null)
-            throw new ApplicationProblem(400, "Enter a Git username alongside the access token (for example, x-access-token or your Git username).");
+            throw new GitOperationException(400, "Enter a Git username alongside the access token (for example, x-access-token or your Git username).");
 
         if (trimmedUser is not null)
         {
             if (trimmedUser.Length > 255 || trimmedUser.Contains(':', StringComparison.Ordinal) || trimmedUser.Any(char.IsControl))
-                throw new ApplicationProblem(400, "Git username cannot exceed 255 characters or contain colons or control characters.");
+                throw new GitOperationException(400, "Git username cannot exceed 255 characters or contain colons or control characters.");
         }
 
         if (hasToken)
         {
             if (token!.Length > 4096 || token.Any(c => c is '\r' or '\n' or '\0'))
-                throw new ApplicationProblem(400, "Git access token cannot exceed 4096 characters or contain line breaks.");
+                throw new GitOperationException(400, "Git access token cannot exceed 4096 characters or contain line breaks.");
         }
 
         return (trimmedUser, token);
     }
+
+    private static bool IsLoopbackUri(Uri uri) =>
+        uri.IsLoopback || uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase);
 
     [GeneratedRegex(@"\A[0-9a-fA-F]{7,40}\z", RegexOptions.CultureInvariant)]
     private static partial Regex HexCommitShaPattern();

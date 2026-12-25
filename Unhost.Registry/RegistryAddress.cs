@@ -1,4 +1,4 @@
-namespace Unhost.Application;
+namespace Unhost.Registry;
 
 public static class RegistryAddress
 {

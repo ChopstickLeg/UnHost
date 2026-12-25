@@ -12,6 +12,8 @@ using Unhost.Application.Models.Database;
 using Unhost.Caddy;
 using Unhost.Database;
 using Unhost.Docker;
+using Unhost.Git;
+using Unhost.Registry;
 
 var builder = WebApplication.CreateSlimBuilder(args);
 var dataDirectory = Path.GetFullPath(builder.Configuration["UnHost:DataDirectory"] ?? ".");

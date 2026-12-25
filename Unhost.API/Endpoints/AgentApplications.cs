@@ -9,6 +9,7 @@ using Unhost.Application;
 using Unhost.Application.Models.DTO.Request;
 using Unhost.Caddy;
 using Unhost.Docker;
+using Unhost.Git;
 using DeployRequest = Unhost.Application.Models.DTO.Request.CreateServiceRequest;
 
 namespace Unhost.API.Endpoints;
@@ -255,6 +256,10 @@ internal static partial class Agents
         {
             return Results.Problem(problem.Message, statusCode: problem.StatusCode);
         }
+        catch (GitOperationException error)
+        {
+            return Results.Problem(error.Message, statusCode: error.StatusCode);
+        }
     }
 
     private static async Task<IResult> RunOnRemoteCluster(
@@ -305,6 +310,10 @@ internal static partial class Agents
             return Results.Problem(problem.Message, statusCode: problem.StatusCode);
         }
         catch (DockerOperationException operation)
+        {
+            return Results.Problem(operation.Message, statusCode: operation.StatusCode);
+        }
+        catch (GitOperationException operation)
         {
             return Results.Problem(operation.Message, statusCode: operation.StatusCode);
         }

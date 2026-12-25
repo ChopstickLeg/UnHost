@@ -1,7 +1,7 @@
 using System.Text;
 using System.Text.RegularExpressions;
 
-namespace Unhost.Application;
+namespace Unhost.Git;
 
 public sealed partial class SecretRedactor
 {
