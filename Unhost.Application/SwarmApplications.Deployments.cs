@@ -522,6 +522,10 @@ public sealed partial class SwarmApplications
                 deployment.RecoveryStatus = "none";
                 deployment.RecoveryMessage = "The running service was not modified.";
                 deployment.FinishedAt = now;
+
+                // Resume any prior active rollout or recovery that was optimistically superseded by this
+                // uncommitted replacement attempt so monitoring continues for the live rollout.
+                await RestorePriorsSupersededByUncommittedAsync(swarm, application, deployment);
                 await deploymentStore!.SaveAsync(CancellationToken.None);
             }
             return;
@@ -1522,6 +1526,52 @@ public sealed partial class SwarmApplications
         }
     }
 
+    private async Task RestorePriorsSupersededByUncommittedAsync(
+        string swarm,
+        SwarmApplication application,
+        ApplicationDeployment uncommitted)
+    {
+        if (deploymentStore is null)
+            return;
+
+        var marker = $"Superseded by deployment v{uncommitted.ConfigVersion}.";
+        var recent = await deploymentStore.ListAsync(swarm, application.Name, DefaultDeploymentHistoryLimit, CancellationToken.None);
+        foreach (var candidate in recent)
+        {
+            if (candidate.Id == uncommitted.Id ||
+                !string.Equals(candidate.IntentId, application.IntentId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var wasSupersededDeploy = candidate.Status == "superseded" &&
+                candidate.Notes is not null &&
+                candidate.Notes.Contains(marker, StringComparison.Ordinal);
+            var wasSupersededRecovery = candidate.RecoveryStatus == "superseded" &&
+                string.Equals(candidate.RecoveryMessage, marker, StringComparison.Ordinal);
+            if (!wasSupersededDeploy && !wasSupersededRecovery)
+                continue;
+
+            var tracked = await deploymentStore.FindAsync(candidate.Id, CancellationToken.None);
+            if (tracked is null)
+                continue;
+
+            if (wasSupersededDeploy)
+            {
+                tracked.Status = "deploying";
+                tracked.FinishedAt = null;
+                tracked.Notes = StripNote(tracked.Notes, marker);
+            }
+
+            if (wasSupersededRecovery)
+            {
+                tracked.RecoveryStatus = "recovering";
+                tracked.RecoveredAt = null;
+                tracked.RecoveryMessage = null;
+            }
+        }
+    }
+
     private async Task UpdateDeploymentSnapshotAfterNativeRollbackAsync(
         ApplicationDeployment? attempt,
         DockerServiceListItem rolledBackService,
@@ -1755,6 +1805,14 @@ public sealed partial class SwarmApplications
         return existing.Contains(addition, StringComparison.Ordinal)
             ? existing
             : $"{existing} {addition}";
+    }
+
+    private static string? StripNote(string? existing, string marker)
+    {
+        if (string.IsNullOrWhiteSpace(existing))
+            return null;
+        var cleaned = existing.Replace(marker, string.Empty, StringComparison.Ordinal).Trim();
+        return string.IsNullOrWhiteSpace(cleaned) ? null : cleaned;
     }
 
     private static string? ExtractSecretNote(string? message)

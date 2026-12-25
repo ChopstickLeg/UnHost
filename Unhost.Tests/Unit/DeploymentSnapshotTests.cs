@@ -317,5 +317,52 @@ public sealed class DeploymentSnapshotTests
             }
         };
         Assert.False(DeploymentSnapshots.SpecMatchesSnapshot(zeroDelayRestart, snapshot));
+
+        // Redeploying an initial snapshot (omitting Swarm defaults) onto a live Swarm service that has
+        // server-populated defaults must still recognize semantic equivalence and increment ForceUpdate.
+        var forcedRedeploy = DeploymentSnapshots.ApplyToLiveSpec(
+            liveSwarmSpec,
+            snapshot,
+            resolvedSecrets: null,
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["unhost.application"] = "demo-app" },
+            forceUpdateIfUnchanged: true);
+        Assert.Equal(1ul, forcedRedeploy.TaskTemplate!.ForceUpdate);
+    }
+
+    [Fact]
+    public void ResolveSecrets_PreservesUnchangedExternallyOwnedSecretReferences()
+    {
+        var externalRef = new DockerSecretReference
+        {
+            SecretID = "ext-sec-1",
+            SecretName = "corp-shared-tls",
+            File = new DockerFileTarget { Name = "tls.key", UID = "0", GID = "0", Mode = 292 }
+        };
+
+        var liveSpec = new DockerServiceSpec
+        {
+            Name = "billing",
+            TaskTemplate = new()
+            {
+                ContainerSpec = new()
+                {
+                    Image = $"ghcr.io/team/app@{DigestV2}",
+                    Secrets = [externalRef]
+                }
+            }
+        };
+
+        // Snapshot captured with the external secret, while LoadApplicationSecretsAsync returns only app-owned secrets (empty).
+        var snapshot = DeploymentSnapshots.Capture(liveSpec, swarmSecrets: null, null, "web");
+        var resolved = DeploymentSnapshots.ResolveSecrets(
+            snapshot.Secrets,
+            liveSpec,
+            liveSwarmSecrets: new Dictionary<string, DockerSecret>(StringComparer.Ordinal));
+
+        Assert.Null(resolved.MissingSecretError);
+        var preserved = Assert.Single(resolved.References!);
+        Assert.Equal("ext-sec-1", preserved.SecretID);
+        Assert.Equal("corp-shared-tls", preserved.SecretName);
+        Assert.Equal("tls.key", preserved.File!.Name);
     }
 }

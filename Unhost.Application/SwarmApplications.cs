@@ -784,6 +784,8 @@ public sealed partial class SwarmApplications(
                 Mode = ReplicatedMode(spec.Mode),
                 Labels = StampLabels(spec.Labels, current.Name!, current.Labels![KindLabel], swarm, current.Labels[IntentLabel])
             };
+            if (!isRollback && (spec.Mode?.Replicated?.Replicas ?? 1) > 1)
+                RejectUnsupportedMounts(spec);
             var ingress = IngressAttachment(service, ManagedRoute.RouteId(service.Id));
             if (ingress is not null)
                 spec = AttachIngress(spec, ingress);

@@ -182,9 +182,13 @@ public static class DeploymentSnapshots
             return new ResolvedSnapshotSecrets(null, [], null);
 
         var liveRefs = liveSpec.TaskTemplate?.ContainerSpec?.Secrets ?? [];
+        var liveBySecretId = new Dictionary<string, DockerSecretReference>(StringComparer.Ordinal);
         var liveByLogicalKey = new Dictionary<(string Name, string Target), (DockerSecretReference Ref, int Version)>();
         foreach (var liveRef in liveRefs)
         {
+            if (!string.IsNullOrWhiteSpace(liveRef.SecretID))
+                liveBySecretId[liveRef.SecretID] = liveRef;
+
             var (name, target, version, _, managed) = ApplicationSettings.ResolveSecretMetadata(liveRef, liveSwarmSecrets);
             if (managed)
                 liveByLogicalKey[(name, target)] = (liveRef, version);
@@ -211,6 +215,14 @@ public static class DeploymentSnapshots
                         Mode = item.Mode ?? ApplicationSettings.DefaultSecretFileMode
                     }
                 });
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(item.SecretId) && liveBySecretId.TryGetValue(item.SecretId, out var attachedRef))
+            {
+                // Preserve unchanged externally owned (or still-attached) secret references directly
+                // without requiring them to appear in application-owned secret listings.
+                references.Add(attachedRef);
                 continue;
             }
 
@@ -290,17 +302,12 @@ public static class DeploymentSnapshots
             LogDriver = snapshot.LogDriver
         };
 
-        if (forceUpdateIfUnchanged)
+        if (forceUpdateIfUnchanged && TaskTemplatesSemanticallyEqual(liveTask, restoredTask))
         {
-            var beforeBytes = JsonSerializer.SerializeToUtf8Bytes(liveTask, ApplicationJsonContext.Default.DockerServiceTaskTemplate);
-            var afterBytes = JsonSerializer.SerializeToUtf8Bytes(restoredTask, ApplicationJsonContext.Default.DockerServiceTaskTemplate);
-            if (beforeBytes.AsSpan().SequenceEqual(afterBytes))
+            restoredTask = restoredTask with
             {
-                restoredTask = restoredTask with
-                {
-                    ForceUpdate = checked(liveTask.ForceUpdate.GetValueOrDefault() + 1)
-                };
-            }
+                ForceUpdate = checked(liveTask.ForceUpdate.GetValueOrDefault() + 1)
+            };
         }
 
         var mode = liveSpec.Mode?.Replicated is not null
@@ -431,12 +438,37 @@ public static class DeploymentSnapshots
     private const long DefaultStopGracePeriodNs = 10_000_000_000L;
     private const long DefaultRestartDelayNs = 5_000_000_000L;
 
-    private static bool RuntimeSettingsEqual(
-        DockerServiceTaskTemplate template,
-        DockerServiceContainerSpec container,
-        DeploymentSpecSnapshot snapshot)
+    private static bool TaskTemplatesSemanticallyEqual(
+        DockerServiceTaskTemplate left,
+        DockerServiceTaskTemplate right)
     {
-        var actual = new DeploymentRuntimeComparable(
+        var leftContainer = left.ContainerSpec;
+        var rightContainer = right.ContainerSpec;
+        if (leftContainer is null && rightContainer is null)
+            return true;
+        if (leftContainer is null || rightContainer is null)
+            return false;
+
+        if (!string.Equals(leftContainer.Image, rightContainer.Image, StringComparison.Ordinal))
+            return false;
+
+        if (!ApplicationSettings.EnvEquals(leftContainer.Env, rightContainer.Env))
+            return false;
+
+        if (!ApplicationSettings.SecretRefsEqual(leftContainer.Secrets, rightContainer.Secrets, swarmSecrets: null))
+            return false;
+
+        var leftComparable = BuildRuntimeComparable(left, leftContainer);
+        var rightComparable = BuildRuntimeComparable(right, rightContainer);
+        var leftBytes = JsonSerializer.SerializeToUtf8Bytes(leftComparable, Json.DeploymentRuntimeComparable);
+        var rightBytes = JsonSerializer.SerializeToUtf8Bytes(rightComparable, Json.DeploymentRuntimeComparable);
+        return leftBytes.AsSpan().SequenceEqual(rightBytes);
+    }
+
+    private static DeploymentRuntimeComparable BuildRuntimeComparable(
+        DockerServiceTaskTemplate template,
+        DockerServiceContainerSpec container) =>
+        new(
             Command: NullIfEmpty(container.Command),
             Args: NullIfEmpty(container.Args),
             Dir: NullIfEmpty(container.Dir),
@@ -465,6 +497,13 @@ public static class DeploymentSnapshots
             RestartPolicy: NormalizeRestartPolicy(template.RestartPolicy),
             Runtime: NormalizeRuntime(template.Runtime),
             LogDriver: NormalizeLogDriver(template.LogDriver));
+
+    private static bool RuntimeSettingsEqual(
+        DockerServiceTaskTemplate template,
+        DockerServiceContainerSpec container,
+        DeploymentSpecSnapshot snapshot)
+    {
+        var actual = BuildRuntimeComparable(template, container);
 
         var expected = new DeploymentRuntimeComparable(
             Command: NullIfEmpty(snapshot.Command),

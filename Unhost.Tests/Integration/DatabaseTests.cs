@@ -158,6 +158,26 @@ public sealed class DatabaseTests : IDisposable
             Assert.True(await store.ClaimSwarmAsync(clusterId, "swarm-eu-1"));
             Assert.True(await store.IsSwarmOwnedByRemoteAsync("swarm-eu-1"));
 
+            // Seed an active deployment under the initial enrollment, then verify reclaiming the Swarm under
+            // a replacement agent rebinds monitoring to the new ClusterId.
+            var deploymentStore = new ApplicationDeploymentStore(reopened);
+            deploymentStore.Add(new Unhost.Application.Models.Database.ApplicationDeployment
+            {
+                Id = "dep-rebind-1",
+                SwarmId = "swarm-eu-1",
+                ApplicationName = "web",
+                IntentId = "intent-rebind",
+                ClusterId = clusterId,
+                ConfigVersion = 1,
+                Trigger = "deploy",
+                Status = "deploying",
+                RecoveryStatus = "none",
+                SpecSnapshotJson = "{}",
+                DesiredReplicas = 1,
+                CreatedAt = 1700000000000
+            });
+            await deploymentStore.SaveAsync(CancellationToken.None);
+
             Assert.True(await store.RevokeClusterAsync(clusterId));
             Assert.True(await store.IsRevokedAsync(clusterId));
             Assert.False(await store.IsActiveCertificateAsync(clusterId, "SERIAL123"));
@@ -177,6 +197,11 @@ public sealed class DatabaseTests : IDisposable
                 DateTimeOffset.UtcNow.AddDays(90),
                 consumedReplacement.Label);
             Assert.True(await store.ClaimSwarmAsync(replacement.ClusterId, "swarm-eu-1"));
+            var activeClusters = await deploymentStore.ListActiveClusterIdsAsync(CancellationToken.None);
+            Assert.Contains(replacement.ClusterId, activeClusters);
+            reopened.ChangeTracker.Clear();
+            var rebound = await deploymentStore.FindAsync("dep-rebind-1", CancellationToken.None);
+            Assert.Equal(replacement.ClusterId, rebound!.ClusterId);
 
             // A second active remote agent cannot steal an actively owned Swarm.
             var competing = await store.CreateTokenAsync("competing");

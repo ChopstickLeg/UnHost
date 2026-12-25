@@ -880,6 +880,71 @@ public sealed class DeploymentsApiTests
         }
     }
 
+    [Fact]
+    public async Task AmbiguousReplacementFailure_ResumesPriorActiveRollout_AndUpdateGuardsVolumeScaleUp()
+    {
+        await using var engine = await DeploymentMockDockerEngine.StartAsync();
+        using var factory = new ApiFactory
+        {
+            DockerSocketPath = engine.SocketPath,
+            CaddyAdminSocketPath = engine.SocketPath,
+            DeploymentPollIntervalMs = 50,
+            DeploymentMinFailureAgeMs = 100,
+            DeploymentRolloutTimeoutSeconds = 1,
+            DeploymentRecoveryTimeoutSeconds = 3
+        };
+        using var client = factory.NewClient();
+        await DockerApiTests.SignInAsync(client);
+        using var import = await client.PostAsync("/api/docker/import", null);
+        Assert.Equal(HttpStatusCode.NoContent, import.StatusCode);
+
+        using var create = await client.PostAsJsonAsync($"/api/docker/service?swarmId={SwarmId}", new
+        {
+            name = "guard-resume-app",
+            kind = "web",
+            image = $"{ImageRepo}@{DigestV1}",
+            mode = new { replicated = new { replicas = 1 } }
+        });
+        Assert.Equal(HttpStatusCode.OK, create.StatusCode);
+        var created = (await create.Content.ReadFromJsonAsync<CreateServiceResponse>(JsonOptions))!;
+        await WaitForDeploymentStatusAsync(client, created.Id, 1, "succeeded");
+
+        // 1. Attach an existing writable local named volume: scaling to 2 replicas via UpdateAsync must be
+        //    rejected with 400 (matching ChangeAsync), while a single-replica image update still succeeds.
+        engine.AttachVolumeMount("guard-data", "/data");
+        using var scaleUpViaUpdate = await client.PostAsJsonAsync(
+            $"/api/docker/service/{created.Id}/update?swarmId={SwarmId}&version={engine.ServiceVersion}",
+            new { mode = new { replicated = new { replicas = 2 } } });
+        Assert.Equal(HttpStatusCode.BadRequest, scaleUpViaUpdate.StatusCode);
+        var scaleErr = await scaleUpViaUpdate.Content.ReadAsStringAsync();
+        Assert.Contains("Writable local named volumes", scaleErr, StringComparison.OrdinalIgnoreCase);
+
+        // 2. Start a stalled v2 rollout, then submit a v3 replacement that returns an ambiguous 500 without
+        //    modifying Docker: once monitor detects v3 never committed, it must mark v3 failed AND resume v2
+        //    so v2 times out and automatically recovers back to v1!
+        engine.StallNextUpdateRollout = true;
+        using var updateV2 = await client.PostAsJsonAsync(
+            $"/api/docker/service/{created.Id}/update?swarmId={SwarmId}&version={engine.ServiceVersion}",
+            new { taskTemplate = new { containerSpec = new { image = $"{ImageRepo}@{DigestV2}" } } });
+        Assert.Equal(HttpStatusCode.OK, updateV2.StatusCode);
+
+        engine.RejectNextUpdateWithStatus = HttpStatusCode.InternalServerError;
+        using var ambiguousV3 = await client.PostAsJsonAsync(
+            $"/api/docker/service/{created.Id}/update?swarmId={SwarmId}&version={engine.ServiceVersion}",
+            new { taskTemplate = new { containerSpec = new { image = $"{ImageRepo}@{DigestV3}" } } });
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, ambiguousV3.StatusCode);
+
+        // v3 must fail as uncommitted, and v2 must be resumed (not stuck in superseded) and recover back to v1.
+        var v3 = await WaitForDeploymentAsync(client, created.Id, 3, d => d.Status == "failed" && d.RecoveryStatus == "none");
+        Assert.Contains("did not commit", v3.FailureReason!, StringComparison.OrdinalIgnoreCase);
+
+        var v2Recovered = await WaitForDeploymentAsync(
+            client, created.Id, 2,
+            d => d.Status == "failed" && d.RecoveryStatus == "succeeded" && d.RecoveryTargetConfigVersion == 1);
+        Assert.Equal($"{ImageRepo}@{DigestV1}", engine.CurrentImage);
+        Assert.Equal("guard-data", Assert.Single(engine.CurrentMounts).Source);
+    }
+
     private static Task<ApplicationDeploymentResponse> WaitForDeploymentStatusAsync(
         HttpClient client, string serviceId, int configVersion, string expectedStatus) =>
         WaitForDeploymentAsync(client, serviceId, configVersion, d => d.Status == expectedStatus);

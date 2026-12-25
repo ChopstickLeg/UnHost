@@ -178,17 +178,64 @@ public sealed class ApplicationDeploymentStore(UnhostDbContext context) : IAppli
             .FirstOrDefaultAsync(cancellation);
     }
 
-    public Task<string?[]> ListActiveClusterIdsAsync(CancellationToken cancellationToken)
+    public async Task<string?[]> ListActiveClusterIdsAsync(CancellationToken cancellationToken)
     {
         var database = context;
         var cancellation = cancellationToken;
-        return database.ApplicationDeployments
+        var activeTargets = await database.ApplicationDeployments
             .AsNoTracking()
             .Where(deployment => deployment.Status == "deploying" || deployment.RecoveryStatus == "recovering")
-            .Select(deployment => deployment.ClusterId)
+            .Select(deployment => new ActiveDeploymentTarget(deployment.SwarmId, deployment.ClusterId))
             .Distinct()
             .ToArrayAsync(cancellation);
+
+        if (activeTargets.Length == 0)
+            return [];
+
+        var hasLocal = false;
+        var clusterIds = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string>? remoteSwarmIds = null;
+
+        foreach (var target in activeTargets)
+        {
+            if (string.IsNullOrWhiteSpace(target.ClusterId))
+            {
+                hasLocal = true;
+            }
+            else
+            {
+                clusterIds.Add(target.ClusterId);
+                remoteSwarmIds ??= new HashSet<string>(StringComparer.Ordinal);
+                remoteSwarmIds.Add(target.SwarmId);
+            }
+        }
+
+        // Also include the currently active remote agent owning any active deployment's SwarmId so
+        // re-enrolling a revoked agent immediately resumes monitoring without waiting for a new deploy.
+        if (remoteSwarmIds is { Count: > 0 })
+        {
+            var activeAgents = await database.RemoteAgents
+                .AsNoTracking()
+                .Where(agent => agent.RevokedAt == null && agent.SwarmId != null)
+                .Select(agent => new ActiveAgentOwner(agent.ClusterId, agent.SwarmId!))
+                .ToArrayAsync(cancellation);
+            foreach (var owner in activeAgents)
+            {
+                if (remoteSwarmIds.Contains(owner.SwarmId))
+                    clusterIds.Add(owner.ClusterId);
+            }
+        }
+
+        var result = new List<string?>(clusterIds.Count + (hasLocal ? 1 : 0));
+        if (hasLocal)
+            result.Add(null);
+        foreach (var clusterId in clusterIds)
+            result.Add(clusterId);
+        return result.ToArray();
     }
+
+    private readonly record struct ActiveDeploymentTarget(string SwarmId, string? ClusterId);
+    private readonly record struct ActiveAgentOwner(string ClusterId, string SwarmId);
 
     public Task<ApplicationDeployment[]> ListActiveForSwarmAsync(
         string swarmId, CancellationToken cancellationToken)
