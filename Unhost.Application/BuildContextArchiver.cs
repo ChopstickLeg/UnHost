@@ -258,12 +258,103 @@ public static class BuildContextArchiver
 
     private static DockerIgnoreRule CompileRule(string pattern, bool negated)
     {
-        var regexPattern = "^" + Regex.Escape(pattern)
-            .Replace(@"\*\*/", "(?:.*/)?", StringComparison.Ordinal)
-            .Replace(@"\*\*", ".*", StringComparison.Ordinal)
-            .Replace(@"\*", "[^/]*", StringComparison.Ordinal)
-            .Replace(@"\?", "[^/]", StringComparison.Ordinal) + "(?:/.*)?$";
-        return new DockerIgnoreRule(pattern, negated, new Regex(regexPattern, RegexOptions.CultureInvariant | RegexOptions.NonBacktracking));
+        var sb = new System.Text.StringBuilder("^");
+        for (var i = 0; i < pattern.Length; i++)
+        {
+            var c = pattern[i];
+            if (c == '*')
+            {
+                if (i + 1 < pattern.Length && pattern[i + 1] == '*')
+                {
+                    i++;
+                    if (i + 1 < pattern.Length && pattern[i + 1] == '/')
+                    {
+                        i++;
+                        sb.Append("(?:.*/)?");
+                    }
+                    else
+                    {
+                        sb.Append(".*");
+                    }
+                }
+                else
+                {
+                    sb.Append("[^/]*");
+                }
+            }
+            else if (c == '?')
+            {
+                sb.Append("[^/]");
+            }
+            else if (c == '[')
+            {
+                var closeIdx = FindClosingBracket(pattern, i + 1);
+                if (closeIdx < 0)
+                {
+                    sb.Append(@"\[");
+                }
+                else
+                {
+                    var classBody = pattern[(i + 1)..closeIdx];
+                    sb.Append('[');
+                    var start = 0;
+                    if (classBody.Length > 0 && classBody[0] is '^' or '!')
+                    {
+                        sb.Append('^');
+                        start = 1;
+                    }
+                    for (var j = start; j < classBody.Length; j++)
+                    {
+                        var ch = classBody[j];
+                        if (ch == '\\' && j + 1 < classBody.Length)
+                        {
+                            sb.Append(Regex.Escape(classBody[++j].ToString()));
+                        }
+                        else if (ch is '\\' or '[')
+                        {
+                            sb.Append('\\').Append(ch);
+                        }
+                        else if (ch == ']' && j == start)
+                        {
+                            sb.Append(@"\]");
+                        }
+                        else
+                        {
+                            sb.Append(ch);
+                        }
+                    }
+                    sb.Append(']');
+                    i = closeIdx;
+                }
+            }
+            else
+            {
+                sb.Append(Regex.Escape(c.ToString()));
+            }
+        }
+
+        sb.Append("(?:/.*)?$");
+        return new DockerIgnoreRule(pattern, negated, new Regex(sb.ToString(), RegexOptions.CultureInvariant | RegexOptions.NonBacktracking));
+    }
+
+    private static int FindClosingBracket(string pattern, int startIndex)
+    {
+        var i = startIndex;
+        if (i < pattern.Length && pattern[i] is '^' or '!')
+            i++;
+        if (i < pattern.Length && pattern[i] == ']')
+            i++;
+        for (; i < pattern.Length; i++)
+        {
+            if (pattern[i] == '\\' && i + 1 < pattern.Length)
+            {
+                i++;
+                continue;
+            }
+            if (pattern[i] == ']')
+                return i;
+        }
+        return -1;
     }
 
     private sealed record DockerIgnoreRule(string Pattern, bool Negated, Regex Matcher)

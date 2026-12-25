@@ -10,6 +10,9 @@ namespace Unhost.API.Endpoints;
 
 public static class GitBuildEndpoints
 {
+    private static readonly AppJsonSerializerContext SseJsonContext =
+        new(new JsonSerializerOptions(JsonSerializerDefaults.Web));
+
     public static void MapBuilderEndpoints(this RouteGroupBuilder group)
     {
         group.MapGet("/builder", async (
@@ -163,7 +166,7 @@ public static class GitBuildEndpoints
         [EnumeratorCancellation] CancellationToken cancellation)
     {
         yield return new SseItem<string>(
-            JsonSerializer.Serialize(subscription.InitialSnapshot, AppJsonSerializerContext.Default.GitBuildResponse),
+            JsonSerializer.Serialize(subscription.InitialSnapshot, SseJsonContext.GitBuildResponse),
             "snapshot");
 
         var heartbeatInterval = TimeSpan.FromSeconds(15);
@@ -198,19 +201,19 @@ public static class GitBuildEndpoints
                 if (evt.EventType == "log" && evt.Log is not null)
                 {
                     yield return new SseItem<string>(
-                        JsonSerializer.Serialize(evt.Log, AppJsonSerializerContext.Default.GitBuildLogEvent),
+                        JsonSerializer.Serialize(evt.Log, SseJsonContext.GitBuildLogEvent),
                         "log");
                 }
                 else if (evt.EventType == "stage" && evt.Stage is not null)
                 {
                     yield return new SseItem<string>(
-                        JsonSerializer.Serialize(evt.Stage, AppJsonSerializerContext.Default.GitBuildStageEvent),
+                        JsonSerializer.Serialize(evt.Stage, SseJsonContext.GitBuildStageEvent),
                         "stage");
                 }
                 else if (evt.EventType == "done" && evt.FinalBuild is not null)
                 {
                     yield return new SseItem<string>(
-                        JsonSerializer.Serialize(evt.FinalBuild, AppJsonSerializerContext.Default.GitBuildResponse),
+                        JsonSerializer.Serialize(evt.FinalBuild, SseJsonContext.GitBuildResponse),
                         "done");
                     yield break;
                 }
@@ -220,7 +223,7 @@ public static class GitBuildEndpoints
 
     private static async IAsyncEnumerable<SseItem<string>> StreamCompletedBuild(GitBuildResponse build)
     {
-        var json = JsonSerializer.Serialize(build, AppJsonSerializerContext.Default.GitBuildResponse);
+        var json = JsonSerializer.Serialize(build, SseJsonContext.GitBuildResponse);
         yield return new SseItem<string>(json, "snapshot");
         yield return new SseItem<string>(json, "done");
         await Task.CompletedTask;

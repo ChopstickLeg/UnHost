@@ -146,19 +146,19 @@ internal static partial class Agents
         group.MapGet("/docker/git-builds/{buildId}", ([AsParameters] Target target, string buildId, HttpContext context) =>
         {
             context.Response.Headers.CacheControl = "no-store";
-            return RunApps(target, async (_, swarm, ct) =>
-                TypedResults.Ok(await target.GitBuilds.GetBuildAsync(swarm, buildId, ct)));
+            return RunRemoteBuildCoordinatorAsync(target, async ct =>
+                TypedResults.Ok(await target.GitBuilds.GetBuildAsync(target.SwarmId, buildId, ct)));
         });
 
         group.MapGet("/docker/git-builds/{buildId}/stream", ([AsParameters] Target target, string buildId, HttpContext context) =>
-            RunApps(target, (_, swarm, ct) =>
-                GitBuildEndpoints.StreamBuildAsync(swarm, buildId, target.GitBuilds, target.GitBuildCoordinator, context, ct)));
+            RunRemoteBuildCoordinatorAsync(target, ct =>
+                GitBuildEndpoints.StreamBuildAsync(target.SwarmId, buildId, target.GitBuilds, target.GitBuildCoordinator, context, ct)));
 
         group.MapPost("/docker/git-builds/{buildId}/cancel", ([AsParameters] Target target, string buildId, HttpContext context) =>
         {
             context.Response.Headers.CacheControl = "no-store";
-            return RunApps(target, async (_, swarm, ct) =>
-                TypedResults.Ok(await target.GitBuilds.CancelBuildAsync(swarm, buildId, ct)));
+            return RunRemoteBuildCoordinatorAsync(target, async ct =>
+                TypedResults.Ok(await target.GitBuilds.CancelBuildAsync(target.SwarmId, buildId, ct)));
         });
 
         group.MapGet("/docker/service/{id}/git-source", ([AsParameters] Target target, string id, HttpContext context) =>
@@ -239,6 +239,23 @@ internal static partial class Agents
         Target target,
         Func<IngressRoutes, string, CancellationToken, Task<IResult>> action) =>
         RunOnRemoteCluster(target, isCaddy: true, (_, routes, swarm, ct) => action(routes, swarm, ct));
+
+    private static async Task<IResult> RunRemoteBuildCoordinatorAsync(
+        Target target,
+        Func<CancellationToken, Task<IResult>> action)
+    {
+        if (!await target.EnrollmentStore.OwnsSwarmAsync(target.ClusterId, target.SwarmId, target.Cancellation))
+            return Results.Problem($"Swarm '{target.SwarmId}' is not owned by this cluster.", statusCode: 409);
+
+        try
+        {
+            return await action(target.Cancellation);
+        }
+        catch (ApplicationProblem problem)
+        {
+            return Results.Problem(problem.Message, statusCode: problem.StatusCode);
+        }
+    }
 
     private static async Task<IResult> RunOnRemoteCluster(
         Target target,

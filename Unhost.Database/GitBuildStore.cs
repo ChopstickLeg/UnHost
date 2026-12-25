@@ -19,6 +19,13 @@ public sealed class GitBuildStore(UnhostDbContext context) : IGitBuildStore
             cancellation);
     }
 
+    public Task<ApplicationGitSource?> ReloadSourceAsync(
+        ApplicationGitSource source, CancellationToken cancellationToken)
+    {
+        context.Entry(source).State = EntityState.Detached;
+        return FindSourceAsync(source.SwarmId, source.ApplicationName, cancellationToken);
+    }
+
     public Task<ApplicationGitSource[]> ListSourcesAsync(string swarmId, CancellationToken cancellationToken)
     {
         var database = context;

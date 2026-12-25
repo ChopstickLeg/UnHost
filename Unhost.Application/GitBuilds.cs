@@ -82,6 +82,8 @@ public sealed partial class GitBuilds(
             }
 
             var existing = await store.FindSourceAsync(swarmId, inspected.Name, cancellationToken);
+            if (existing is not null)
+                existing = await store.ReloadSourceAsync(existing, cancellationToken);
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
             string? finalUsername;

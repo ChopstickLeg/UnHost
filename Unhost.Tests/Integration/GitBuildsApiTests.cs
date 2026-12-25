@@ -133,6 +133,21 @@ public sealed class GitBuildsApiTests
         Assert.Contains(sseEvents, e => e.Event == "snapshot");
         Assert.Contains(sseEvents, e => e.Event == "done");
 
+        // Verify SSE JSON payloads are camelCase (matching frontend parser expectations).
+        var snapshotEvent = sseEvents.First(e => e.Event == "snapshot");
+        Assert.Contains("\"id\":", snapshotEvent.Data, StringComparison.Ordinal);
+        Assert.Contains("\"currentStage\":", snapshotEvent.Data, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"Id\":", snapshotEvent.Data, StringComparison.Ordinal);
+        var doneEvent = sseEvents.First(e => e.Event == "done");
+        Assert.Contains("\"resolvedCommit\":", doneEvent.Data, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"ResolvedCommit\":", doneEvent.Data, StringComparison.Ordinal);
+        if (sseEvents.FirstOrDefault(e => e.Event == "log") is { Event: "log", Data: var logData })
+        {
+            Assert.Contains("\"stage\":", logData, StringComparison.Ordinal);
+            Assert.Contains("\"text\":", logData, StringComparison.Ordinal);
+            Assert.DoesNotContain("\"Stage\":", logData, StringComparison.Ordinal);
+        }
+
         // Verify neither Git nor Registry secrets appear anywhere in SSE, persisted logs, or SQLite plaintext.
         var combinedSse = string.Join("\n", sseEvents.Select(e => e.Data));
         Assert.DoesNotContain(gitServer.PrivateToken, combinedSse, StringComparison.Ordinal);
@@ -316,9 +331,38 @@ public sealed class GitBuildsApiTests
         Assert.Equal("build", canceledDone.FailedStage);
         Assert.Equal($"localhost:5000/team/demo@{DigestV3}", swarmEngine.CurrentServiceImage("demo-app"));
 
-        // Verify remote agent Git build endpoint rejects offline/unknown cluster cleanly with 503.
-        using var remoteOffline = await client.GetAsync($"/api/agents/missing-cluster/docker/git-builds/{finishedBuild.Id}?swarmId={SwarmId}");
-        Assert.Equal(HttpStatusCode.ServiceUnavailable, remoteOffline.StatusCode);
+        // Verify remote agent coordinator-only build endpoints enforce ownership (409 for unowned cluster)
+        // and allow inspecting/canceling builds for an owned remote swarm even when the agent is offline.
+        using var remoteUnowned = await client.GetAsync($"/api/agents/missing-cluster/docker/git-builds/{finishedBuild.Id}?swarmId={SwarmId}");
+        Assert.Equal(HttpStatusCode.Conflict, remoteUnowned.StatusCode);
+
+        const string offlineClusterId = "offline-cluster-1";
+        const string offlineSwarmId = "remote-swarm-offline";
+        const string offlineBuildId = "remote-build-offline-1";
+        await using (var conn = new SqliteConnection($"Data Source={dbPath}"))
+        {
+            await conn.OpenAsync();
+            await using var cmd = conn.CreateCommand();
+            var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            cmd.CommandText = """
+                INSERT INTO LocalSwarms (Id, IsRemote) VALUES ($swarm, 1);
+                INSERT INTO RemoteAgents (ClusterId, Label, Hostname, AgentVersion, ImageDigest, SwarmId, CertificateSerial, CertificateExpiresAt, EnrolledAt)
+                VALUES ($cluster, 'offline-remote', 'remote-mgr', '0.1.0', '', $swarm, 'SER1', $exp, $now);
+                INSERT INTO GitBuilds (Id, SwarmId, ApplicationName, ClusterId, RepositoryUrl, RequestedRef, DockerfilePath, BuildContext, TargetRepository, Status, CurrentStage, LogText, LogTruncated, CreatedAt)
+                VALUES ($build, $swarm, 'remote-app', $cluster, 'https://example.com/repo.git', 'main', 'Dockerfile', '.', 'localhost:5000/remote-app', 'succeeded', 'completed', 'ok\n', 0, $now);
+                """;
+            cmd.Parameters.AddWithValue("$swarm", offlineSwarmId);
+            cmd.Parameters.AddWithValue("$cluster", offlineClusterId);
+            cmd.Parameters.AddWithValue("$build", offlineBuildId);
+            cmd.Parameters.AddWithValue("$now", nowMs);
+            cmd.Parameters.AddWithValue("$exp", nowMs + 86_400_000);
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        using var remoteOfflineRead = await client.GetAsync($"/api/agents/{offlineClusterId}/docker/git-builds/{offlineBuildId}?swarmId={offlineSwarmId}");
+        Assert.Equal(HttpStatusCode.OK, remoteOfflineRead.StatusCode);
+        using var remoteOfflineCancel = await client.PostAsync($"/api/agents/{offlineClusterId}/docker/git-builds/{offlineBuildId}/cancel?swarmId={offlineSwarmId}", null);
+        Assert.Equal(HttpStatusCode.OK, remoteOfflineCancel.StatusCode);
 
         // 9. Registry credential cannot be deleted while referenced by app or Git source (409),
         //    and removing the application frees the Git source & registry credential!

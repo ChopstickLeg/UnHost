@@ -153,9 +153,13 @@ public sealed class GitBuildTests
             Directory.CreateDirectory(Path.Combine(root, "app"));
             await File.WriteAllTextAsync(outsideFile, "HOST-SECRET-DO-NOT-ARCHIVE");
             await File.WriteAllTextAsync(Path.Combine(root, ".git", "HEAD"), "ref: refs/heads/main");
-            await File.WriteAllTextAsync(Path.Combine(root, ".dockerignore"), "ignored/\n*.tmp\n!ignored/keep.txt\n");
+            await File.WriteAllTextAsync(Path.Combine(root, ".dockerignore"), "ignored/\n*.tmp\n!ignored/keep.txt\nsecrets[0-9].json\nkeep[!0-9].txt\n");
             await File.WriteAllTextAsync(Path.Combine(root, "Dockerfile"), "FROM scratch\nCOPY . /\n");
             await File.WriteAllTextAsync(Path.Combine(root, "skip.tmp"), "ignore me");
+            await File.WriteAllTextAsync(Path.Combine(root, "secrets1.json"), "ignore secret digit");
+            await File.WriteAllTextAsync(Path.Combine(root, "secretsA.json"), "keep non-digit");
+            await File.WriteAllTextAsync(Path.Combine(root, "keepX.txt"), "ignore non-digit");
+            await File.WriteAllTextAsync(Path.Combine(root, "keep9.txt"), "keep digit");
             await File.WriteAllTextAsync(Path.Combine(root, "ignored", "drop.txt"), "drop");
             await File.WriteAllTextAsync(Path.Combine(root, "ignored", "keep.txt"), "keep");
             await File.WriteAllTextAsync(Path.Combine(root, "app", "hello.txt"), "hello");
@@ -185,8 +189,12 @@ public sealed class GitBuildTests
                 Assert.Contains("Dockerfile", entries.Keys);
                 Assert.Contains("app/hello.txt", entries.Keys);
                 Assert.Contains("ignored/keep.txt", entries.Keys);
+                Assert.Contains("secretsA.json", entries.Keys);
+                Assert.Contains("keep9.txt", entries.Keys);
                 Assert.DoesNotContain(".git/HEAD", entries.Keys);
                 Assert.DoesNotContain("skip.tmp", entries.Keys);
+                Assert.DoesNotContain("secrets1.json", entries.Keys);
+                Assert.DoesNotContain("keepX.txt", entries.Keys);
                 Assert.DoesNotContain("ignored/drop.txt", entries.Keys);
 
                 // Symlink must be preserved as a SymbolicLink entry and never dereference the host file contents.
