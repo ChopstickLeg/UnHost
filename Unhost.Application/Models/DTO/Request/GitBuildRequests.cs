@@ -1,0 +1,35 @@
+namespace Unhost.Application.Models.DTO.Request;
+
+public sealed record CreateGitApplicationRequest(
+    string? Name,
+    string? Kind,
+    ulong? Replicas,
+    string? RepositoryUrl,
+    string? GitRef,
+    string? DockerfilePath,
+    string? BuildContext,
+    string? TargetRepository,
+    string? RegistryCredentialId = null,
+    string? GitUsername = null,
+    string? GitToken = null,
+    EnvironmentVariableInput[]? EnvironmentVariables = null,
+    InitialSecretInput[]? Secrets = null)
+{
+    public override string ToString() => nameof(CreateGitApplicationRequest);
+}
+
+public sealed record UpsertApplicationGitSourceRequest(
+    string? RepositoryUrl,
+    string? DefaultRef,
+    string? DockerfilePath,
+    string? BuildContext,
+    string? TargetRepository,
+    string? RegistryCredentialId = null,
+    string? GitUsername = null,
+    string? GitToken = null,
+    bool ClearGitCredentials = false)
+{
+    public override string ToString() => nameof(UpsertApplicationGitSourceRequest);
+}
+
+public sealed record TriggerGitBuildRequest(string? GitRef = null);

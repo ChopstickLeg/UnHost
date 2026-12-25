@@ -1,4 +1,5 @@
 import { request } from './auth'
+import { isApplicationGitSource, type ApplicationGitSource } from './gitBuilds'
 import { swarmRequest, type SwarmTarget } from '@/lib/target'
 
 export type ApplicationKind = 'web' | 'worker'
@@ -63,6 +64,7 @@ export interface Application {
   taskErrors: TaskError[] | null
   registryCredentialId?: string | null
   settings?: ApplicationSettings | null
+  gitSource?: ApplicationGitSource | null
 }
 
 interface Deployment {
@@ -149,6 +151,7 @@ function isApplication(value: unknown): value is Application {
     (value.version === undefined || value.version === null || typeof value.version === 'number') &&
     (value.registryCredentialId === undefined || isNullableString(value.registryCredentialId)) &&
     (value.settings === undefined || value.settings === null || isApplicationSettings(value.settings)) &&
+    (value.gitSource === undefined || value.gitSource === null || isApplicationGitSource(value.gitSource)) &&
     isReplicaCount(value.desiredReplicas) && isReplicaCount(value.runningReplicas) &&
     isNullableString(value.rolloutStatus) && isNullableString(value.rolloutMessage) &&
     (value.taskErrors === null || (Array.isArray(value.taskErrors) && value.taskErrors.every(isTaskError)))

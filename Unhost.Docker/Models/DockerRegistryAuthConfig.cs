@@ -19,4 +19,10 @@ public sealed record DockerRegistryAuthConfig(
         var json = JsonSerializer.SerializeToUtf8Bytes(this, DockerJsonContext.Default.DockerRegistryAuthConfig);
         return Convert.ToBase64String(json).Replace('+', '-').Replace('/', '_');
     }
+
+    public static string EncodeRegistryConfigHeader(Dictionary<string, DockerRegistryAuthConfig> configs)
+    {
+        var json = JsonSerializer.SerializeToUtf8Bytes(configs, DockerJsonContext.Default.DictionaryStringDockerRegistryAuthConfig);
+        return Convert.ToBase64String(json).Replace('+', '-').Replace('/', '_');
+    }
 }

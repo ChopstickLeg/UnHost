@@ -21,6 +21,18 @@ public sealed class RegistryCredentials(
         public override string ToString() => nameof(ResolvedRegistryAuth);
     }
 
+    public readonly record struct ResolvedBuildRegistryAuth(
+        string? CredentialId,
+        string? CredentialName,
+        string? ServerAddress,
+        string? Username,
+        string? Secret,
+        string? PushAuthHeader,
+        string? BuildRegistryConfigHeader)
+    {
+        public override string ToString() => nameof(ResolvedBuildRegistryAuth);
+    }
+
     public async Task<RegistryCredentialResponse[]> ListAsync(CancellationToken cancellationToken)
     {
         var credentials = await store.ListAsync(cancellationToken);
@@ -225,6 +237,45 @@ public sealed class RegistryCredentials(
             return new ResolvedRegistryAuth(rawRegistryAuth, null, null, null);
 
         return default;
+    }
+
+    public async Task<ResolvedBuildRegistryAuth> ResolveBuildAuthAsync(
+        string? credentialId,
+        string targetRepository,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(credentialId))
+            return default;
+
+        var credential = await store.FindByIdAsync(credentialId.Trim(), cancellationToken)
+            ?? throw new ApplicationProblem(422,
+                "The selected registry credential was not found. Choose an existing credential in Registries.");
+
+        if (!RegistryAddress.MatchesImage(credential.ServerAddress, targetRepository))
+        {
+            var imageHost = RegistryAddress.ImageRegistryHostForScheme(credential.ServerAddress, targetRepository);
+            throw new ApplicationProblem(422,
+                $"Registry credential '{credential.Name}' is configured for '{credential.ServerAddress}', which does not match target repository registry '{imageHost}'. Choose a matching credential or update the target repository.");
+        }
+
+        var secret = UnprotectSecret(credential);
+        var dockerServer = RegistryAddress.ToDockerServerAddress(credential.ServerAddress);
+        var authConfig = new DockerRegistryAuthConfig(credential.Username, secret, dockerServer);
+        var pushHeader = authConfig.EncodeHeader();
+        var buildConfigHeader = DockerRegistryAuthConfig.EncodeRegistryConfigHeader(
+            new Dictionary<string, DockerRegistryAuthConfig>(StringComparer.Ordinal)
+            {
+                [dockerServer] = authConfig
+            });
+
+        return new ResolvedBuildRegistryAuth(
+            credential.Id,
+            credential.Name,
+            credential.ServerAddress,
+            credential.Username,
+            secret,
+            pushHeader,
+            buildConfigHeader);
     }
 
     private string UnprotectSecret(RegistryCredential credential)

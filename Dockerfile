@@ -11,6 +11,7 @@ COPY . .
 RUN dotnet publish Unhost.API/Unhost.API.csproj -c Release -o /publish -p:ShouldRunNpmInstall=false
 
 FROM mcr.microsoft.com/dotnet/runtime-deps:11.0-resolute
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
 ENV ASPNETCORE_HTTP_PORTS=8080 \
     ASPNETCORE_CONTENTROOT=/app \
     UnHost__AgentGrpcPort=8443

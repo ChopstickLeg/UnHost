@@ -15,7 +15,7 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261224040717_AddApplicationSecretHold";
+    public override string LastMigrationId => "20261224235500_AddGitBuilds";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -45,6 +45,149 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.HasIndex("ClusterId");
 
                 b.ToTable("AgentJoinTokens");
+            });
+
+        modelBuilder.Entity("Unhost.Application.Models.Database.ApplicationGitSource", b =>
+            {
+                b.Property<string>("SwarmId")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("ApplicationName")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("BuildContext")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<long>("CreatedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("DefaultRef")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("DockerfilePath")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("EncryptedGitSecret")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("GitUsername")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("RegistryCredentialId")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("RepositoryUrl")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("TargetRepository")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<long>("UpdatedAt")
+                    .HasColumnType("INTEGER");
+
+                b.HasKey("SwarmId", "ApplicationName");
+
+                b.HasIndex("RegistryCredentialId");
+
+                b.ToTable("ApplicationGitSources");
+            });
+
+        modelBuilder.Entity("Unhost.Application.Models.Database.GitBuild", b =>
+            {
+                b.Property<string>("Id")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("ApplicationName")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("BuildContext")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("ClusterId")
+                    .HasColumnType("TEXT");
+
+                b.Property<long>("CreatedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("CurrentStage")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("DockerfilePath")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("ErrorMessage")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("FailedStage")
+                    .HasColumnType("TEXT");
+
+                b.Property<long?>("FinishedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("ImageDigest")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("ImageReference")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("LogText")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<bool>("LogTruncated")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("RegistryCredentialId")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("RegistryCredentialName")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("RepositoryUrl")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("RequestedRef")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("ResolvedCommit")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("ServiceId")
+                    .HasColumnType("TEXT");
+
+                b.Property<long?>("StartedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("Status")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("SwarmId")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("TargetRepository")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.HasKey("Id");
+
+                b.HasIndex("Status");
+
+                b.HasIndex("SwarmId", "ApplicationName", "CreatedAt");
+
+                b.ToTable("GitBuilds");
             });
 
         modelBuilder.Entity("Unhost.Application.Models.Database.InstallationSetup", b =>
@@ -298,6 +441,26 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.HasKey("SwarmId", "ServiceId", "RequestKey");
 
                 b.ToTable("SwarmRestarts");
+            });
+
+        modelBuilder.Entity("Unhost.Application.Models.Database.ApplicationGitSource", b =>
+            {
+                b.HasOne("Unhost.Application.Models.Database.RegistryCredential", null)
+                    .WithMany()
+                    .HasForeignKey("RegistryCredentialId")
+                    .OnDelete(DeleteBehavior.Restrict);
+
+                b.HasOne("Unhost.Application.Models.Database.LocalSwarm", null)
+                    .WithMany()
+                    .HasForeignKey("SwarmId")
+                    .OnDelete(DeleteBehavior.NoAction)
+                    .IsRequired();
+
+                b.HasOne("Unhost.Application.Models.Database.SwarmApplication", null)
+                    .WithOne()
+                    .HasForeignKey("Unhost.Application.Models.Database.ApplicationGitSource", "SwarmId", "ApplicationName")
+                    .OnDelete(DeleteBehavior.Cascade)
+                    .IsRequired();
             });
 
         modelBuilder.Entity("Unhost.Application.Models.Database.SwarmApplication", b =>

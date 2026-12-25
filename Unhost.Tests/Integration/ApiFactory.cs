@@ -13,6 +13,8 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
     private readonly bool ownsDirectory;
     public string DataDirectory { get; }
     public string? DockerSocketPath { get; init; }
+    public string? BuilderDockerHost { get; init; }
+    public bool? BuilderEnabled { get; init; }
     public string? CaddyAdminSocketPath { get; init; }
     public IRegistryValidator? RegistryValidator { get; init; }
     public const string BootstrapSecret = "test-only-bootstrap-secret-with-enough-entropy";
@@ -34,6 +36,8 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         builder.UseSetting("UnHost:DataDirectory", DataDirectory);
         builder.UseSetting("UnHost:BootstrapSecretFile", Path.Combine(DataDirectory, "bootstrap.txt"));
         if (DockerSocketPath is not null) builder.UseSetting("UnHost:DockerSocketPath", DockerSocketPath);
+        if (BuilderDockerHost is not null) builder.UseSetting("UnHost:Builder:DockerHost", BuilderDockerHost);
+        if (BuilderEnabled is { } enabled) builder.UseSetting("UnHost:Builder:Enabled", enabled ? "true" : "false");
         if ((CaddyAdminSocketPath ?? DockerSocketPath) is { } caddySocket)
             builder.UseSetting("UnHost:CaddyAdminSocket", caddySocket);
         if (RegistryValidator is not null)

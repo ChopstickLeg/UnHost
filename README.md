@@ -194,6 +194,29 @@ With an authenticated operator session and CSRF token, pass `?swarmId=<id>` (or 
 - `POST /api/docker/service/{id}/secrets/{secretName}/rotate?swarmId=<id>&version=<index>` rotates an existing secret with `{"value":"..."}`.
 - `DELETE /api/docker/service/{id}/secrets/{secretName}?swarmId=<id>&version=<index>` detaches the secret from the service.
 
+## Build and deploy from a Git repository
+
+UnHost builds public and private HTTPS Git repositories on an installation-configured Docker builder, pushes the resulting image to an operator-configured registry, and deploys the pushed `sha256` digest through the standard Swarm image workflow so any cluster node can pull the artifact directly from the registry.
+
+### Builder configuration
+
+By default, UnHost uses its local Docker Engine (`UnHost__DockerSocketPath` or `/var/run/docker.sock`) as the builder. To isolate builds on a dedicated Docker builder daemon or disable builds:
+
+- `UnHost__Builder__Enabled`: set to `false` to disable Git builds (defaults to `true`).
+- `UnHost__Builder__DockerHost`: dedicated builder Docker Engine endpoint (`unix:///path/to/builder.sock`, `https://builder.internal:2376`, or loopback `http://127.0.0.1:2375` for local testing).
+- `UnHost__Builder__TlsCaFile`, `UnHost__Builder__TlsCertFile`, `UnHost__Builder__TlsKeyFile`: optional PEM files for authenticating to an HTTPS Docker builder daemon.
+
+### Git build workflow and security
+
+- **Public and private HTTPS repositories**: provide an `https://` repository URL (plaintext `http://` is restricted to loopback hosts for local testing). Do not embed credentials in the URL; supply the Git username and personal access token in the dedicated credential fields. Git tokens are encrypted at rest with ASP.NET Core Data Protection, scoped to the repository origin during clone, and redacted from all build logs, SSE streams, and error messages alongside registry credentials.
+- **Stage isolation**: builds execute in four stages (`clone`, `build`, `push`, `deploy`) and record the resolved 40-character Git commit SHA as soon as clone succeeds. A failure during `clone`, `build`, or `push` stops before touching Docker Swarm, leaves the running application in place, and reports which stage failed.
+- **Endpoints** (pass `?swarmId=<id>`, or prefix with `/api/agents/{clusterId}` for remote Swarms):
+  - `GET /api/builder` reports configured builder mode and reachability.
+  - `POST /api/docker/git-builds/deploy?swarmId=<id>` builds a new application from Git and deploys its pushed digest.
+  - `GET` / `PUT` / `DELETE /api/docker/service/{id}/git-source?swarmId=<id>` manages the saved Git source on an existing application.
+  - `GET` / `POST /api/docker/service/{id}/builds?swarmId=<id>` lists build history or starts a manual build for a branch, tag, or commit SHA.
+  - `GET /api/docker/git-builds/{buildId}?swarmId=<id>`, `GET /api/docker/git-builds/{buildId}/stream?swarmId=<id>` (SSE), and `POST /api/docker/git-builds/{buildId}/cancel?swarmId=<id>` inspect, stream, or cancel a build.
+
 ## Add a database migration
 
 From the repository root, restore the pinned EF Core CLI and scaffold a migration after changing the Unhost.Database model:

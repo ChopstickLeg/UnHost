@@ -1,0 +1,273 @@
+using System.Formats.Tar;
+using System.Text.RegularExpressions;
+
+namespace Unhost.Application;
+
+public static class BuildContextArchiver
+{
+    public static async Task<string> CreateTarArchiveAsync(
+        string repoRootDirectory,
+        string buildContext,
+        string dockerfilePath,
+        string outputTarPath,
+        CancellationToken cancellationToken)
+    {
+        var fullRepoRoot = EnsureTrailingSeparator(Path.GetFullPath(repoRootDirectory));
+        var contextDir = buildContext == "."
+            ? Path.GetFullPath(repoRootDirectory)
+            : Path.GetFullPath(Path.Combine(repoRootDirectory, buildContext.Replace('/', Path.DirectorySeparatorChar)));
+
+        if (!IsWithinRoot(contextDir, fullRepoRoot) || !Directory.Exists(contextDir))
+            throw new ApplicationProblem(422, $"Build context directory '{buildContext}' was not found in the checked-out repository.");
+
+        // Ensure buildContext itself is not a symlink escaping the repository.
+        VerifyNoEscapingSymlink(repoRootDirectory, contextDir, fullRepoRoot, $"Build context '{buildContext}'");
+
+        var fullContextRoot = EnsureTrailingSeparator(contextDir);
+        var fullDockerfilePath = Path.GetFullPath(
+            Path.Combine(contextDir, dockerfilePath.Replace('/', Path.DirectorySeparatorChar)));
+
+        if (!IsWithinRoot(fullDockerfilePath, fullContextRoot) || !File.Exists(fullDockerfilePath))
+            throw new ApplicationProblem(422, $"Dockerfile '{dockerfilePath}' was not found in build context '{buildContext}'.");
+
+        VerifyNoEscapingSymlink(contextDir, fullDockerfilePath, fullContextRoot, $"Dockerfile '{dockerfilePath}'");
+
+        var ignoreRules = LoadDockerIgnoreRules(contextDir);
+
+        await using var fileStream = new FileStream(
+            outputTarPath,
+            FileMode.Create,
+            FileAccess.Write,
+            FileShare.None,
+            bufferSize: 64 * 1024,
+            useAsync: true);
+        await using var tarWriter = new TarWriter(fileStream, TarEntryFormat.Pax, leaveOpen: true);
+
+        await WriteDirectoryEntriesAsync(
+            tarWriter,
+            contextDir,
+            fullContextRoot,
+            dockerfilePath,
+            ignoreRules,
+            cancellationToken);
+
+        return outputTarPath;
+    }
+
+    private static async Task WriteDirectoryEntriesAsync(
+        TarWriter tarWriter,
+        string currentDir,
+        string fullContextRoot,
+        string dockerfilePath,
+        IReadOnlyList<DockerIgnoreRule> ignoreRules,
+        CancellationToken cancellationToken)
+    {
+        var entries = new DirectoryInfo(currentDir)
+            .EnumerateFileSystemInfos()
+            .OrderBy(e => e.Name, StringComparer.Ordinal);
+
+        foreach (var entry in entries)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var fullPath = entry.FullName;
+            var relativePath = Path.GetRelativePath(fullContextRoot, fullPath).Replace('\\', '/');
+            var isDirectory = (entry.Attributes & FileAttributes.Directory) != 0;
+            var isSymlink = entry.LinkTarget is not null || (entry.Attributes & FileAttributes.ReparsePoint) != 0;
+
+            var isDockerfileOrParent = !isSymlink && IsDockerfileOrAncestor(relativePath, dockerfilePath, isDirectory);
+            if (!isDockerfileOrParent && IsIgnored(relativePath, isDirectory, ignoreRules))
+                continue;
+
+            if (isSymlink)
+            {
+                // Always emit symlink metadata without dereferencing host filesystem targets.
+                var linkTarget = entry.LinkTarget;
+                if (string.IsNullOrEmpty(linkTarget))
+                    continue;
+
+                var symlinkEntry = new PaxTarEntry(TarEntryType.SymbolicLink, relativePath)
+                {
+                    LinkName = linkTarget
+                };
+                await tarWriter.WriteEntryAsync(symlinkEntry, cancellationToken);
+                continue;
+            }
+
+            if (isDirectory)
+            {
+                var dirEntry = new PaxTarEntry(TarEntryType.Directory, relativePath + "/");
+                ApplyUnixMode(dirEntry, fullPath, isDirectory: true);
+                await tarWriter.WriteEntryAsync(dirEntry, cancellationToken);
+
+                await WriteDirectoryEntriesAsync(
+                    tarWriter,
+                    fullPath,
+                    fullContextRoot,
+                    dockerfilePath,
+                    ignoreRules,
+                    cancellationToken);
+            }
+            else
+            {
+                await using var dataStream = new FileStream(
+                    fullPath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.Read,
+                    bufferSize: 64 * 1024,
+                    useAsync: true);
+                var fileEntry = new PaxTarEntry(TarEntryType.RegularFile, relativePath)
+                {
+                    DataStream = dataStream
+                };
+                ApplyUnixMode(fileEntry, fullPath, isDirectory: false);
+                await tarWriter.WriteEntryAsync(fileEntry, cancellationToken);
+            }
+        }
+    }
+
+    private static void ApplyUnixMode(TarEntry entry, string path, bool isDirectory)
+    {
+        if (OperatingSystem.IsWindows())
+            return;
+
+        try
+        {
+            entry.Mode = File.GetUnixFileMode(path);
+        }
+        catch
+        {
+            entry.Mode = isDirectory
+                ? UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                  UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                  UnixFileMode.OtherRead | UnixFileMode.OtherExecute
+                : UnixFileMode.UserRead | UnixFileMode.UserWrite |
+                  UnixFileMode.GroupRead | UnixFileMode.OtherRead;
+        }
+    }
+
+    private static void VerifyNoEscapingSymlink(string baseDir, string targetPath, string rootWithSeparator, string label)
+    {
+        var relative = Path.GetRelativePath(baseDir, targetPath);
+        if (relative == ".")
+            return;
+
+        var segments = relative.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+        var probe = baseDir;
+        foreach (var segment in segments)
+        {
+            probe = Path.Combine(probe, segment);
+            FileSystemInfo? info = Directory.Exists(probe)
+                ? new DirectoryInfo(probe)
+                : File.Exists(probe)
+                    ? new FileInfo(probe)
+                    : null;
+            if (info is null)
+                break;
+
+            if (info.LinkTarget is not null)
+            {
+                var resolved = info.ResolveLinkTarget(returnFinalTarget: true);
+                if (resolved is null || !IsWithinRoot(Path.GetFullPath(resolved.FullName), rootWithSeparator))
+                    throw new ApplicationProblem(422, $"{label} resolves to a symlink outside the repository.");
+            }
+        }
+    }
+
+    private static bool IsWithinRoot(string fullPath, string rootWithSeparator)
+    {
+        var normalized = Path.GetFullPath(fullPath);
+        var rootWithoutSeparator = rootWithSeparator.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        return string.Equals(normalized, rootWithoutSeparator, StringComparison.Ordinal) ||
+               normalized.StartsWith(rootWithSeparator, StringComparison.Ordinal);
+    }
+
+    private static string EnsureTrailingSeparator(string path) =>
+        path.EndsWith(Path.DirectorySeparatorChar) ? path : path + Path.DirectorySeparatorChar;
+
+    private static bool IsDockerfileOrAncestor(string relativePath, string dockerfilePath, bool isDirectory)
+    {
+        if (string.Equals(relativePath, dockerfilePath, StringComparison.Ordinal))
+            return true;
+        if (isDirectory && dockerfilePath.StartsWith(relativePath + "/", StringComparison.Ordinal))
+            return true;
+        return false;
+    }
+
+    private static IReadOnlyList<DockerIgnoreRule> LoadDockerIgnoreRules(string contextDir)
+    {
+        var ignoreFile = Path.Combine(contextDir, ".dockerignore");
+        var rules = new List<DockerIgnoreRule>
+        {
+            // Exclude .git metadata by default to keep build contexts lean and fast.
+            CompileRule(".git", negated: false)
+        };
+
+        if (!File.Exists(ignoreFile))
+            return rules;
+
+        var info = new FileInfo(ignoreFile);
+        if (info.LinkTarget is not null || info.Length > 256 * 1024)
+            return rules;
+
+        foreach (var rawLine in File.ReadLines(ignoreFile))
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0 || line.StartsWith('#'))
+                continue;
+
+            var negated = line.StartsWith('!');
+            if (negated)
+                line = line[1..].Trim();
+            if (line.Length == 0)
+                continue;
+
+            line = line.Replace('\\', '/').TrimStart('/');
+            if (line.StartsWith("./", StringComparison.Ordinal))
+                line = line[2..];
+            line = line.TrimEnd('/');
+            if (line.Length == 0)
+                continue;
+
+            rules.Add(CompileRule(line, negated));
+        }
+
+        return rules;
+    }
+
+    private static bool IsIgnored(string relativePath, bool isDirectory, IReadOnlyList<DockerIgnoreRule> rules)
+    {
+        var ignored = false;
+        foreach (var rule in rules)
+        {
+            if (rule.Matches(relativePath))
+                ignored = !rule.Negated;
+        }
+
+        // If a directory has a negation rule matching a nested path inside it, don't prune the directory itself.
+        if (ignored && isDirectory)
+        {
+            var prefix = relativePath + "/";
+            if (rules.Any(r => r.Negated && (r.Pattern.StartsWith(prefix, StringComparison.Ordinal) || r.Pattern.StartsWith("**", StringComparison.Ordinal))))
+                return false;
+        }
+
+        return ignored;
+    }
+
+    private static DockerIgnoreRule CompileRule(string pattern, bool negated)
+    {
+        var regexPattern = "^" + Regex.Escape(pattern)
+            .Replace(@"\*\*/", "(?:.*/)?", StringComparison.Ordinal)
+            .Replace(@"\*\*", ".*", StringComparison.Ordinal)
+            .Replace(@"\*", "[^/]*", StringComparison.Ordinal)
+            .Replace(@"\?", "[^/]", StringComparison.Ordinal) + "(?:/.*)?$";
+        return new DockerIgnoreRule(pattern, negated, new Regex(regexPattern, RegexOptions.CultureInvariant | RegexOptions.NonBacktracking));
+    }
+
+    private sealed record DockerIgnoreRule(string Pattern, bool Negated, Regex Matcher)
+    {
+        public bool Matches(string relativePath) => Matcher.IsMatch(relativePath);
+    }
+}

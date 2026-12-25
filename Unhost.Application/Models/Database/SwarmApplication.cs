@@ -19,6 +19,13 @@ public class SwarmApplication
 }
 
 public readonly record struct ApplicationCredentialRef(
+    string SwarmId,
+    string Name,
     string? RegistryCredentialId,
     string? PreviousRegistryCredentialId,
     string? PendingRegistryCredentialId);
+
+public readonly record struct GitSourceCredentialRef(
+    string SwarmId,
+    string ApplicationName,
+    string? RegistryCredentialId);
