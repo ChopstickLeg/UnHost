@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.DataProtection;
 using Unhost.Application;
+using Unhost.Registry;
 
 namespace Unhost.API;
 

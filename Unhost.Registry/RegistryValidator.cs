@@ -5,7 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
-namespace Unhost.Application;
+namespace Unhost.Registry;
 
 public sealed partial class RegistryValidator(HttpClient http) : IRegistryValidator
 {
@@ -79,11 +79,11 @@ public sealed partial class RegistryValidator(HttpClient http) : IRegistryValida
         var firstScheme = initial.Headers.WwwAuthenticate.FirstOrDefault()?.Scheme;
         if (!string.IsNullOrWhiteSpace(firstScheme))
         {
-            throw new ApplicationProblem(422,
+            throw new RegistryOperationException(422,
                 $"Registry '{serverAddress}' uses unsupported authentication scheme '{firstScheme}'.");
         }
 
-        throw new ApplicationProblem(422,
+        throw new RegistryOperationException(422,
             $"Authentication failed for registry '{serverAddress}'. Verify the username and password or access token, and check whether the credential has expired.");
     }
 
@@ -100,13 +100,13 @@ public sealed partial class RegistryValidator(HttpClient http) : IRegistryValida
         if (!parameters.TryGetValue("realm", out var realmValue) ||
             !Uri.TryCreate(realmValue, UriKind.Absolute, out var realmUri))
         {
-            throw new ApplicationProblem(502,
+            throw new RegistryOperationException(502,
                 $"Registry '{serverAddress}' returned an invalid authentication challenge.");
         }
 
         if (!RegistryAddress.IsTrustedTokenRealm(serverAddress, registryEndpoint, realmUri))
         {
-            throw new ApplicationProblem(502,
+            throw new RegistryOperationException(502,
                 $"Registry '{serverAddress}' advertised an untrusted or insecure authentication endpoint.");
         }
 
@@ -132,19 +132,19 @@ public sealed partial class RegistryValidator(HttpClient http) : IRegistryValida
 
         if (tokenResponse.StatusCode == HttpStatusCode.Unauthorized)
         {
-            throw new ApplicationProblem(422,
+            throw new RegistryOperationException(422,
                 $"Authentication failed for registry '{serverAddress}'. Verify the username and password or access token, and check whether the credential has expired.");
         }
 
         if (tokenResponse.StatusCode == HttpStatusCode.Forbidden)
         {
-            throw new ApplicationProblem(422,
+            throw new RegistryOperationException(422,
                 $"Registry '{serverAddress}' denied access for these credentials. Verify that the account or token has registry access.");
         }
 
         if (!tokenResponse.IsSuccessStatusCode)
         {
-            throw new ApplicationProblem(502,
+            throw new RegistryOperationException(502,
                 $"Registry '{serverAddress}' token service returned HTTP {(int)tokenResponse.StatusCode}.");
         }
 
@@ -159,7 +159,7 @@ public sealed partial class RegistryValidator(HttpClient http) : IRegistryValida
         }
         catch (Exception error) when (error is OperationCanceledException or HttpRequestException or IOException)
         {
-            throw new ApplicationProblem(502,
+            throw new RegistryOperationException(502,
                 $"Could not read the authentication token from registry '{serverAddress}'.");
         }
 
@@ -170,7 +170,7 @@ public sealed partial class RegistryValidator(HttpClient http) : IRegistryValida
         }
         catch (Exception error) when (error is JsonException or NotSupportedException)
         {
-            throw new ApplicationProblem(502,
+            throw new RegistryOperationException(502,
                 $"Registry '{serverAddress}' returned an unreadable authentication token response.");
         }
 
@@ -178,7 +178,7 @@ public sealed partial class RegistryValidator(HttpClient http) : IRegistryValida
         if (string.IsNullOrWhiteSpace(token) ||
             token.Any(c => c <= 0x20 || c >= 0x7F))
         {
-            throw new ApplicationProblem(502,
+            throw new RegistryOperationException(502,
                 $"Registry '{serverAddress}' did not return a valid authentication token.");
         }
 
@@ -211,7 +211,7 @@ public sealed partial class RegistryValidator(HttpClient http) : IRegistryValida
         }
         catch (Exception error) when (error is HttpRequestException or OperationCanceledException)
         {
-            throw new ApplicationProblem(502,
+            throw new RegistryOperationException(502,
                 $"Could not reach registry '{serverAddress}'. Verify the server address and network connectivity.");
         }
     }
@@ -223,7 +223,7 @@ public sealed partial class RegistryValidator(HttpClient http) : IRegistryValida
     {
         if (content.Headers.ContentLength is { } contentLength && contentLength > maxBytes)
         {
-            throw new ApplicationProblem(502, "Registry authentication token response exceeded the maximum allowed size.");
+            throw new RegistryOperationException(502, "Registry authentication token response exceeded the maximum allowed size.");
         }
 
         await using var stream = await content.ReadAsStreamAsync(cancellationToken);
@@ -240,7 +240,7 @@ public sealed partial class RegistryValidator(HttpClient http) : IRegistryValida
             total += read;
             if (total > maxBytes)
             {
-                throw new ApplicationProblem(502, "Registry authentication token response exceeded the maximum allowed size.");
+                throw new RegistryOperationException(502, "Registry authentication token response exceeded the maximum allowed size.");
             }
 
             memory.Write(buffer, 0, read);
@@ -252,7 +252,7 @@ public sealed partial class RegistryValidator(HttpClient http) : IRegistryValida
         if (!response.Headers.TryGetValues("Docker-Distribution-API-Version", out var values) ||
             !values.Any(v => v.StartsWith("registry/2.0", StringComparison.OrdinalIgnoreCase)))
         {
-            throw new ApplicationProblem(422,
+            throw new RegistryOperationException(422,
                 $"'{serverAddress}' did not respond as an OCI/Docker v2 registry. Verify the registry server address.");
         }
     }
@@ -264,23 +264,23 @@ public sealed partial class RegistryValidator(HttpClient http) : IRegistryValida
 
         if (statusCode == HttpStatusCode.Unauthorized)
         {
-            throw new ApplicationProblem(422,
+            throw new RegistryOperationException(422,
                 $"Authentication failed for registry '{serverAddress}'. Verify the username and password or access token, and check whether the credential has expired.");
         }
 
         if (statusCode == HttpStatusCode.Forbidden)
         {
-            throw new ApplicationProblem(422,
+            throw new RegistryOperationException(422,
                 $"Registry '{serverAddress}' denied access for these credentials. Verify that the account or token has registry pull permissions.");
         }
 
         if (statusCode == HttpStatusCode.NotFound)
         {
-            throw new ApplicationProblem(422,
+            throw new RegistryOperationException(422,
                 $"'{serverAddress}' did not respond as an OCI/Docker v2 registry. Verify the registry server address.");
         }
 
-        throw new ApplicationProblem(502,
+        throw new RegistryOperationException(502,
             $"Registry '{serverAddress}' returned HTTP {(int)statusCode} while validating credentials.");
     }
 

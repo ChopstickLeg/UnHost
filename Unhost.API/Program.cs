@@ -12,6 +12,8 @@ using Unhost.Application.Models.Database;
 using Unhost.Caddy;
 using Unhost.Database;
 using Unhost.Docker;
+using Unhost.Git;
+using Unhost.Registry;
 
 var builder = WebApplication.CreateSlimBuilder(args);
 var dataDirectory = Path.GetFullPath(builder.Configuration["UnHost:DataDirectory"] ?? ".");
@@ -129,6 +131,39 @@ builder.Services.AddSingleton(_ => string.IsNullOrWhiteSpace(caddyAdminAddress)
 builder.Services.AddSingleton<SwarmInitialization>();
 builder.Services.AddSingleton<ServiceLogStreams>();
 builder.Services.AddSingleton<IRegistrySecretProtector, DataProtectionRegistrySecretProtector>();
+builder.Services.AddSingleton<IGitSecretProtector, DataProtectionGitSecretProtector>();
+builder.Services.AddSingleton<IGitRepositoryCloner, ProcessGitRepositoryCloner>();
+builder.Services.AddSingleton<ISwarmApplicationsResolver, SwarmApplicationsResolver>();
+builder.Services.AddSingleton<IImageBuilder>(_ =>
+{
+    var builderEnabled = !string.Equals(builder.Configuration["UnHost:Builder:Enabled"], "false", StringComparison.OrdinalIgnoreCase);
+    var dedicatedHost = builder.Configuration["UnHost:Builder:DockerHost"]
+        ?? builder.Configuration["UnHost:Builder:DockerSocketPath"];
+    if (!builderEnabled)
+        return new DockerImageBuilder(enabled: false, mode: "disabled", endpointOptions: null);
+
+    var effectiveHost = !string.IsNullOrWhiteSpace(dedicatedHost)
+        ? dedicatedHost
+        : (!string.IsNullOrWhiteSpace(dockerSocketPath) ? dockerSocketPath : "/var/run/docker.sock");
+    var mode = !string.IsNullOrWhiteSpace(dedicatedHost) ? "dedicated-docker" : "local-docker";
+    return new DockerImageBuilder(
+        enabled: true,
+        mode: mode,
+        endpointOptions: new DockerBuilderEndpointOptions(
+            effectiveHost,
+            builder.Configuration["UnHost:Builder:TlsCaFile"],
+            builder.Configuration["UnHost:Builder:TlsCertFile"],
+            builder.Configuration["UnHost:Builder:TlsKeyFile"]));
+});
+var buildWorkspaceHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(dataDirectory)))[..16].ToLowerInvariant();
+var buildWorkspaceRoot = Path.Combine(Path.GetTempPath(), "unhost-git-builds", buildWorkspaceHash);
+builder.Services.AddSingleton(sp => new GitBuildCoordinator(
+    sp.GetRequiredService<IServiceScopeFactory>(),
+    sp.GetRequiredService<IGitRepositoryCloner>(),
+    sp.GetRequiredService<IImageBuilder>(),
+    sp.GetRequiredService<ISwarmApplicationsResolver>(),
+    sp.GetRequiredService<ILogger<GitBuildCoordinator>>(),
+    workspaceRoot: buildWorkspaceRoot));
 builder.Services.AddSingleton<IRegistryValidator>(_ => new RegistryValidator(new HttpClient(new SocketsHttpHandler
 {
     AllowAutoRedirect = false,
@@ -139,6 +174,7 @@ builder.Services.AddSingleton<IRegistryValidator>(_ => new RegistryValidator(new
     Timeout = TimeSpan.FromSeconds(15)
 }));
 builder.Services.AddScoped<RegistryCredentials>();
+builder.Services.AddScoped<GitBuilds>();
 builder.Services.AddScoped<ClusterOperations>();
 builder.Services.AddScoped<IngressRoutes>();
 builder.Services.AddScoped(sp => new SwarmApplications(
@@ -148,7 +184,9 @@ builder.Services.AddScoped(sp => new SwarmApplications(
     sp.GetRequiredService<ApplicationMutationGate>(),
     sp.GetRequiredService<CaddyService>(),
     isRemote: false,
-    registries: sp.GetRequiredService<RegistryCredentials>()));
+    registries: sp.GetRequiredService<RegistryCredentials>(),
+    gitBuildStore: sp.GetRequiredService<IGitBuildStore>(),
+    hasActiveGitBuild: sp.GetRequiredService<GitBuildCoordinator>().HasActiveBuild));
 builder.Services.AddSingleton<ApplicationMutationGate>();
 builder.Services.AddHostedService<SwarmApplicationReconciler>();
 
@@ -159,6 +197,7 @@ var app = builder.Build();
 app.Lifetime.ApplicationStopped.Register(agentCa.Dispose);
 
 SqliteMigrations.Apply(connectionString);
+await app.Services.GetRequiredService<GitBuildCoordinator>().RecoverInterruptedBuildsAsync(CancellationToken.None);
 
 if (configuredAgentGrpcPort is { } isolatedGrpcPort)
 {
@@ -206,6 +245,7 @@ apiEndpoints.MapDockerEndpoints();
 apiEndpoints.MapCaddyEndpoints();
 apiEndpoints.MapAgentEndpoints();
 apiEndpoints.MapRegistryEndpoints();
+apiEndpoints.MapBuilderEndpoints();
 
 if (configuredAgentGrpcPort is not null)
 {

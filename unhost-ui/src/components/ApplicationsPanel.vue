@@ -4,6 +4,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Check, Copy, RefreshCw, Plus, Trash2, Waypoints } from '@lucide/vue'
 import ApplicationLogs from './ApplicationLogs.vue'
 import ApplicationSettings from './ApplicationSettings.vue'
+import ApplicationGitBuild from './ApplicationGitBuild.vue'
+import GitBuildProgress from './GitBuildProgress.vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -14,6 +16,10 @@ import {
 import type { Application, ApplicationKind, EnvironmentVariable, InitialSecret } from '@/lib/applications'
 import { copyText } from '@/lib/clipboard'
 import type { LocalCluster } from '@/lib/cluster'
+import {
+  cancelGitBuild, deployGitApplication, getBuilderStatus, getGitBuild, streamGitBuild,
+  type BuilderStatus, type GitBuild,
+} from '@/lib/gitBuilds'
 import { listRegistries, type RegistryCredential } from '@/lib/registries'
 
 const props = defineProps<{ swarmId: SwarmTarget; cluster: LocalCluster | null }>()
@@ -29,10 +35,21 @@ const actionError = ref('')
 const copyStatus = ref('')
 const deploying = ref(false)
 const deployOpen = ref(false)
+const deploySourceMode = ref<'image' | 'git'>('image')
 const inspectMissing = ref(false)
 const name = ref('')
 const image = ref('')
 const registryCredentialId = ref('')
+const gitRepoUrl = ref('')
+const gitRef = ref('main')
+const gitDockerfilePath = ref('Dockerfile')
+const gitBuildContext = ref('.')
+const gitTargetRepository = ref('')
+const gitUsername = ref('')
+const gitToken = ref('')
+const gitBuilderStatus = ref<BuilderStatus | null>(null)
+const deployGitBuild = ref<GitBuild | null>(null)
+const cancelingDeployBuild = ref(false)
 const registries = ref<RegistryCredential[]>([])
 const registriesError = ref('')
 const kinds: ApplicationKind[] = ['web', 'worker']
@@ -55,7 +72,11 @@ const pending = ref(false)
 const confirming = ref(false)
 const restartKeys = new Map<string, string>()
 const retryingRestart = ref(false)
-const busy = computed(() => pending.value || deploying.value || updating.value)
+const isDeployGitRunning = computed(() =>
+  deployGitBuild.value !== null &&
+  (deployGitBuild.value.status === 'queued' || deployGitBuild.value.status === 'running'),
+)
+const busy = computed(() => pending.value || deploying.value || updating.value || isDeployGitRunning.value)
 const selectedRegistry = computed(() => {
   const id = selected.value?.registryCredentialId
   return id ? registries.value.find(item => item.id === id) ?? null : null
@@ -67,6 +88,8 @@ const hasLiveService = computed(() => {
 let listRequest: AbortController | undefined
 let inspectRequest: AbortController | undefined
 let registriesRequest: AbortController | undefined
+let deployBuildStream: AbortController | undefined
+let deployBuilderRequest: AbortController | undefined
 let active = true
 let hasLoaded = false
 let copyTimer: ReturnType<typeof setTimeout> | undefined
@@ -237,10 +260,57 @@ async function refresh(silent = false) {
 }
 
 function clearDeploySecrets() {
+  gitToken.value = ''
   for (const row of deploySecretRows.value) {
     row.value = ''
   }
   deploySecretRows.value = []
+}
+
+function selectDeploySourceMode(mode: 'image' | 'git') {
+  if (isDeployGitRunning.value) return
+  deploySourceMode.value = mode
+  deployError.value = ''
+  if (mode === 'git' && !gitBuilderStatus.value) {
+    void loadDeployBuilderStatus()
+  }
+}
+
+async function loadDeployBuilderStatus() {
+  deployBuilderRequest?.abort()
+  const controller = new AbortController()
+  deployBuilderRequest = controller
+  try {
+    const status = await getBuilderStatus(controller.signal)
+    if (!controller.signal.aborted && active) gitBuilderStatus.value = status
+  } catch {
+    // Informational only; deploy endpoint validates builder availability.
+  }
+}
+
+const maxDeployBrowserLogChars = 512 * 1024
+
+function isTerminalBuildStatus(status: string) {
+  return status !== 'queued' && status !== 'running'
+}
+
+async function cancelNewGitBuild(buildId: string) {
+  if (cancelingDeployBuild.value) return
+  cancelingDeployBuild.value = true
+  try {
+    const updated = await cancelGitBuild(props.swarmId, buildId)
+    if (
+      active &&
+      deployGitBuild.value?.id === buildId &&
+      (!isTerminalBuildStatus(deployGitBuild.value.status) || isTerminalBuildStatus(updated.status))
+    ) {
+      deployGitBuild.value = updated
+    }
+  } catch (cause) {
+    if (active) deployError.value = message(cause)
+  } finally {
+    cancelingDeployBuild.value = false
+  }
 }
 
 function toggleDeployOpen() {
@@ -266,6 +336,9 @@ function toggleDeploySettings() {
 
 document.addEventListener('visibilitychange', onVisibilityChange)
 watch([() => props.cluster, () => props.swarmId], () => {
+  deployBuildStream?.abort()
+  deployBuildStream = undefined
+  deployGitBuild.value = null
   clearDeploySecrets()
   void refresh()
 }, { immediate: true })
@@ -279,6 +352,8 @@ onBeforeUnmount(() => {
   listRequest?.abort()
   inspectRequest?.abort()
   registriesRequest?.abort()
+  deployBuildStream?.abort()
+  deployBuilderRequest?.abort()
 })
 
 function addDeployEnvRow() {
@@ -301,7 +376,12 @@ async function deploy() {
   if (busy.value) return
   deployError.value = ''
   const count = replicaCount(replicas.value)
-  if (count === null || !name.value.trim() || !image.value.trim()) {
+  if (deploySourceMode.value === 'git') {
+    if (count === null || !name.value.trim() || !gitRepoUrl.value.trim() || !gitTargetRepository.value.trim()) {
+      deployError.value = 'Enter an application name, an HTTPS Git repository URL, a target image repository, and a non-negative whole number of replicas.'
+      return
+    }
+  } else if (count === null || !name.value.trim() || !image.value.trim()) {
     deployError.value = 'Enter an application name, an image reference, and a non-negative whole number of replicas.'
     return
   }
@@ -347,6 +427,29 @@ async function deploy() {
 
   deploying.value = true
   try {
+    if (deploySourceMode.value === 'git') {
+      const started = await deployGitApplication(props.swarmId, {
+        name: name.value.trim(),
+        kind: kind.value,
+        replicas: count,
+        repositoryUrl: gitRepoUrl.value.trim(),
+        gitRef: gitRef.value.trim() || 'main',
+        dockerfilePath: gitDockerfilePath.value.trim() || 'Dockerfile',
+        buildContext: gitBuildContext.value.trim() || '.',
+        targetRepository: gitTargetRepository.value.trim(),
+        registryCredentialId: registryCredentialId.value || null,
+        gitUsername: gitUsername.value.trim() || null,
+        gitToken: gitToken.value || null,
+        ...(initialEnv.length ? { environmentVariables: initialEnv } : {}),
+        ...(initialSecrets.length ? { secrets: initialSecrets } : {}),
+      })
+      if (!active) return
+      deployGitBuild.value = started
+      deploying.value = false
+      void followNewGitBuild(started.id)
+      return
+    }
+
     const id = await deployApplication(props.swarmId, {
       name: name.value.trim(),
       image: image.value.trim(),
@@ -373,6 +476,109 @@ async function deploy() {
   } finally {
     deploying.value = false
   }
+}
+
+async function followNewGitBuild(buildId: string) {
+  deployBuildStream?.abort()
+  const controller = new AbortController()
+  deployBuildStream = controller
+  let delayMs = 1000
+
+  while (active && !controller.signal.aborted) {
+    let receivedDone = false
+    try {
+      await streamGitBuild({ target: props.swarmId, buildId, signal: controller.signal }, (event) => {
+        if (!active || controller.signal.aborted) return
+        if (event.kind === 'snapshot') {
+          deployGitBuild.value = event.build
+          delayMs = 1000
+        } else if (event.kind === 'log' && deployGitBuild.value) {
+          const addition = event.log.text + '\n'
+          if (deployGitBuild.value.logs.length + addition.length <= maxDeployBrowserLogChars) {
+            deployGitBuild.value = {
+              ...deployGitBuild.value,
+              logs: deployGitBuild.value.logs + addition,
+            }
+          } else if (!deployGitBuild.value.logTruncated) {
+            deployGitBuild.value = { ...deployGitBuild.value, logTruncated: true }
+          }
+        } else if (event.kind === 'stage' && deployGitBuild.value) {
+          deployGitBuild.value = {
+            ...deployGitBuild.value,
+            status: event.stage.status,
+            currentStage: event.stage.currentStage,
+            resolvedCommit: event.stage.resolvedCommit,
+            imageDigest: event.stage.imageDigest,
+            imageReference: event.stage.imageReference,
+            serviceId: event.stage.serviceId,
+            failedStage: event.stage.failedStage,
+            errorMessage: event.stage.errorMessage,
+            startedAt: event.stage.startedAt,
+            finishedAt: event.stage.finishedAt,
+          }
+        } else if (event.kind === 'done') {
+          receivedDone = true
+          deployGitBuild.value = event.build
+          if (event.build.status === 'succeeded') {
+            void finishNewGitBuildDeploy(event.build)
+          }
+        }
+      })
+    } catch (cause) {
+      if (controller.signal.aborted || !active) return
+      deployError.value = message(cause)
+    }
+
+    if (receivedDone || controller.signal.aborted || !active) return
+
+    try {
+      const latest = await getGitBuild(props.swarmId, buildId, controller.signal)
+      if (!active || controller.signal.aborted) return
+      deployGitBuild.value = latest
+      deployError.value = ''
+      if (latest.status !== 'queued' && latest.status !== 'running') {
+        if (latest.status === 'succeeded') void finishNewGitBuildDeploy(latest)
+        return
+      }
+    } catch (cause) {
+      if (controller.signal.aborted || !active) return
+      deployError.value = message(cause)
+    }
+
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, delayMs)
+      controller.signal.addEventListener('abort', () => {
+        clearTimeout(timer)
+        resolve()
+      }, { once: true })
+    })
+    delayMs = Math.min(delayMs * 2, 5000)
+  }
+}
+
+async function finishNewGitBuildDeploy(completed: GitBuild) {
+  name.value = ''
+  image.value = ''
+  gitRepoUrl.value = ''
+  gitRef.value = 'main'
+  gitDockerfilePath.value = 'Dockerfile'
+  gitBuildContext.value = '.'
+  gitTargetRepository.value = ''
+  gitUsername.value = ''
+  registryCredentialId.value = ''
+  replicas.value = 1
+  deployEnvRows.value = []
+  clearDeploySecrets()
+  deploySettingsOpen.value = false
+  deployOpen.value = false
+  deployGitBuild.value = null
+  if (completed.serviceId) {
+    await Promise.all([refreshList(), inspect(completed.serviceId)])
+  } else {
+    await refreshList()
+  }
+  await nextTick()
+  document.getElementById('selected-application')?.focus()
 }
 
 async function toggleUpdateImage() {
@@ -534,16 +740,54 @@ function statusColor(status: string | null) {
       </div>
     </div>
 
-    <div v-show="deployOpen" id="deploy-application" class="rounded-xl border border-border bg-card p-5">
+    <div v-show="deployOpen" id="deploy-application" class="space-y-4 rounded-xl border border-border bg-card p-5">
+      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-3">
+        <div role="tablist" aria-label="Deployment source" class="flex w-fit rounded-lg border border-input bg-muted p-0.5">
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="deploySourceMode === 'image'"
+            :disabled="busy"
+            class="h-7 rounded-md px-3 text-sm text-muted-foreground hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 aria-selected:bg-card aria-selected:text-foreground disabled:opacity-60"
+            @click="selectDeploySourceMode('image')"
+          >
+            Container image
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="deploySourceMode === 'git'"
+            :disabled="busy"
+            class="h-7 rounded-md px-3 text-sm text-muted-foreground hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50 aria-selected:bg-card aria-selected:text-foreground disabled:opacity-60"
+            @click="selectDeploySourceMode('git')"
+          >
+            Git repository
+          </button>
+        </div>
+        <span
+          v-if="deploySourceMode === 'git' && gitBuilderStatus"
+          class="rounded-full border px-2.5 py-0.5 text-xs"
+          :class="gitBuilderStatus.reachable ? 'border-emerald-500/30 text-emerald-300' : 'border-amber-500/30 text-amber-300'"
+        >
+          {{ gitBuilderStatus.reachable
+            ? (gitBuilderStatus.mode === 'dedicated-docker' ? 'Dedicated builder ready' : 'Local builder ready')
+            : (gitBuilderStatus.configured ? 'Builder unreachable' : 'Builder disabled') }}
+        </span>
+      </div>
       <form aria-label="Deploy application" class="space-y-4" @submit.prevent="deploy">
         <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-[1fr_2fr_10rem_7rem]">
           <div class="space-y-2">
             <Label for="application-name">Name</Label>
             <Input id="application-name" v-model="name" placeholder="my-app" required :disabled="busy" />
           </div>
-          <div class="space-y-2">
+          <div v-if="deploySourceMode === 'image'" class="space-y-2">
             <Label for="application-image">Image reference</Label>
             <Input id="application-image" v-model="image" class="font-mono" placeholder="nginx:stable or ghcr.io/org/app:1.0"
+              required :disabled="busy" />
+          </div>
+          <div v-else class="space-y-2">
+            <Label for="application-git-url">HTTPS Git repository URL</Label>
+            <Input id="application-git-url" v-model="gitRepoUrl" class="font-mono" placeholder="https://github.com/org/repo.git"
               required :disabled="busy" />
           </div>
           <div class="space-y-2">
@@ -561,6 +805,39 @@ function statusColor(status: string | null) {
             <Input id="application-replicas" v-model="replicas" type="number" min="0" step="1" required
               class="tabular-nums" :disabled="busy" />
           </div>
+        </div>
+        <div v-if="deploySourceMode === 'git'" class="space-y-4 rounded-lg border border-border bg-muted/20 p-4">
+          <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div class="space-y-2">
+              <Label for="application-git-ref">Branch, tag, or commit</Label>
+              <Input id="application-git-ref" v-model="gitRef" class="font-mono text-xs" placeholder="main" required :disabled="busy" />
+            </div>
+            <div class="space-y-2">
+              <Label for="application-git-target">Target image repository</Label>
+              <Input id="application-git-target" v-model="gitTargetRepository" class="font-mono text-xs" placeholder="ghcr.io/org/my-app" required :disabled="busy" />
+            </div>
+            <div class="space-y-2">
+              <Label for="application-git-dockerfile">Dockerfile path</Label>
+              <Input id="application-git-dockerfile" v-model="gitDockerfilePath" class="font-mono text-xs" placeholder="Dockerfile" :disabled="busy" />
+            </div>
+            <div class="space-y-2">
+              <Label for="application-git-context">Build context</Label>
+              <Input id="application-git-context" v-model="gitBuildContext" class="font-mono text-xs" placeholder="." :disabled="busy" />
+            </div>
+          </div>
+          <div class="grid gap-4 border-t border-border pt-3 sm:grid-cols-2">
+            <div class="space-y-1.5">
+              <Label for="application-git-username" class="text-xs">Private repository username (optional)</Label>
+              <Input id="application-git-username" v-model="gitUsername" autocomplete="username" class="text-xs" placeholder="x-access-token or username" :disabled="busy" />
+            </div>
+            <div class="space-y-1.5">
+              <Label for="application-git-token" class="text-xs">Private repository access token (optional)</Label>
+              <Input id="application-git-token" v-model="gitToken" type="password" autocomplete="new-password" class="text-xs" placeholder="Personal access token" :disabled="busy" />
+            </div>
+          </div>
+          <p class="text-xs text-muted-foreground">
+            Builds on the configured builder, pushes to the target repository, and deploys the pushed image digest. Git and registry credentials are encrypted at rest and never logged.
+          </p>
         </div>
         <div class="grid gap-2 sm:max-w-md">
           <div class="flex items-center justify-between gap-2">
@@ -658,8 +935,19 @@ function statusColor(status: string | null) {
           </div>
         </div>
         <p v-if="deployError" role="alert" class="text-sm text-red-300">{{ deployError }}</p>
-        <Button type="submit" :disabled="busy">{{ deploying ? 'Deploying…' : 'Deploy application' }}</Button>
+        <Button type="submit" :disabled="busy || (deploySourceMode === 'git' && gitBuilderStatus?.configured === false)">
+          {{ deploySourceMode === 'git'
+            ? (deploying ? 'Starting build…' : isDeployGitRunning ? 'Building & deploying…' : 'Build & deploy from Git')
+            : (deploying ? 'Deploying…' : 'Deploy application') }}
+        </Button>
       </form>
+      <GitBuildProgress
+        v-if="deploySourceMode === 'git' && deployGitBuild"
+        :build="deployGitBuild"
+        :existing-application="false"
+        :canceling="cancelingDeployBuild"
+        @cancel="cancelNewGitBuild"
+      />
     </div>
 
     <p v-if="listError" role="alert" class="text-sm text-red-300">{{ listError }}</p>
@@ -808,6 +1096,17 @@ function statusColor(status: string | null) {
             :application="selected"
             :disabled="busy || inspecting"
             @updated="refresh()"
+          />
+
+          <ApplicationGitBuild
+            v-if="selected.managed && hasLiveService"
+            :key="`git-${selected.id}`"
+            :swarm-id="swarmId"
+            :application="selected"
+            :registries="registries"
+            :disabled="busy || inspecting"
+            @updated="refresh()"
+            @deployed="refresh()"
           />
 
           <ApplicationLogs v-if="hasLiveService" :key="selected.id" :swarm-id="swarmId" :id="selected.id" />

@@ -122,16 +122,23 @@ public sealed class SwarmApplicationStore(UnhostDbContext context) : ISwarmAppli
 
     public async Task FinishRemovalAsync(SwarmApplication application, CancellationToken cancellationToken)
     {
+        var database = context;
+        var cluster = application.SwarmId;
+        var appName = application.Name;
+        var cancellation = cancellationToken;
+
         if (application.ServiceId is { } id)
         {
-            var database = context;
-            var cluster = application.SwarmId;
-            var cancellation = cancellationToken;
             var restarts = await database.SwarmRestarts
                 .Where(restart => restart.SwarmId == cluster && restart.ServiceId == id)
                 .ToArrayAsync(cancellation);
             context.RemoveRange(restarts);
         }
+
+        var gitSource = await database.ApplicationGitSources
+            .SingleOrDefaultAsync(source => source.SwarmId == cluster && source.ApplicationName == appName, cancellation);
+        if (gitSource is not null)
+            context.Remove(gitSource);
 
         Remove(application);
         await SaveAsync(cancellationToken);

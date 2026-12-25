@@ -21,6 +21,7 @@ public static class DatabaseRegistration
         services.AddScoped<ISwarmApplicationStore, SwarmApplicationStore>();
         services.AddScoped<IAgentEnrollmentStore, AgentEnrollmentStore>();
         services.AddScoped<IRegistryCredentialStore, RegistryCredentialStore>();
+        services.AddScoped<IGitBuildStore, GitBuildStore>();
         return connectionString;
     }
 }

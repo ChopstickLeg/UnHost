@@ -9,5 +9,7 @@
   <Project Path="Unhost.Caddy/Unhost.Caddy.csproj" />
   <Project Path="Unhost.Database/Unhost.Database.csproj" />
   <Project Path="Unhost.Docker/Unhost.Docker.csproj" />
+  <Project Path="Unhost.Git/Unhost.Git.csproj" />
+  <Project Path="Unhost.Registry/Unhost.Registry.csproj" />
   <Project Path="Unhost.Tests/Unhost.Tests.csproj" />
 </Solution>

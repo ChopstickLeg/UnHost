@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Mvc;
 using Unhost.Application;
 using Unhost.Application.Models.DTO.Request;
+using Unhost.Registry;
 
 namespace Unhost.API.Endpoints;
 
@@ -17,6 +18,10 @@ public static class Registries
                     return await next(context);
                 }
                 catch (ApplicationProblem error)
+                {
+                    return Results.Problem(error.Message, statusCode: error.StatusCode);
+                }
+                catch (RegistryOperationException error)
                 {
                     return Results.Problem(error.Message, statusCode: error.StatusCode);
                 }

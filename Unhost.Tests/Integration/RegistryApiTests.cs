@@ -10,6 +10,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Unhost.Application;
 using Unhost.Application.Models.DTO.Response;
 using Unhost.Docker.Models;
+using Unhost.Registry;
 
 namespace Unhost.Tests.Integration;
 

@@ -18,7 +18,8 @@ namespace Unhost.Application;
 public sealed partial class SwarmApplications(
     DockerService docker, ILocalSwarmStore clusters, ISwarmApplicationStore store, ApplicationMutationGate gate,
     CaddyService caddy, bool isRemote = false, RegistryCredentials? registries = null,
-    TimeSpan? ambiguousSecretHoldDuration = null, TimeProvider? timeProvider = null)
+    TimeSpan? ambiguousSecretHoldDuration = null, TimeProvider? timeProvider = null,
+    IGitBuildStore? gitBuildStore = null, Func<string, string, bool>? hasActiveGitBuild = null)
 {
     private static readonly TimeSpan DefaultAmbiguousSecretHold = TimeSpan.FromSeconds(65);
     private TimeSpan AmbiguousSecretHold => ambiguousSecretHoldDuration ?? DefaultAmbiguousSecretHold;
@@ -441,6 +442,7 @@ public sealed partial class SwarmApplications(
         var application = await store.FindAsync(swarm, service.Spec.Name!, cancellation);
         application = await ReconcileLiveCredentialReadPathAsync(swarm, application, service, cancellation);
         ApplicationSettingsResponse? settings = null;
+        ApplicationGitSourceResponse? gitSource = null;
         IReadOnlyDictionary<string, DockerSecret>? swarmSecrets = null;
         if (application is not null && IsOwned(application, service))
         {
@@ -452,9 +454,15 @@ public sealed partial class SwarmApplications(
                 ? await LoadApplicationSecretsAsync(swarm, application.Name, application.IntentId, cancellation)
                 : new Dictionary<string, DockerSecret>(StringComparer.Ordinal);
             settings = ApplicationSettings.DescribeSettings(service, tasks, swarmSecrets, desired);
+            if (gitBuildStore is not null)
+            {
+                var source = await gitBuildStore.FindSourceAsync(swarm, application.Name, cancellation);
+                if (source is not null)
+                    gitSource = GitBuilds.ToSourceResponse(source);
+            }
         }
 
-        return Describe(service, tasks, application, settings, swarmSecrets);
+        return Describe(service, tasks, application, settings, swarmSecrets, gitSource);
     }
 
     public async Task<ServiceListItemResponse[]> ListAsync(string swarm, CancellationToken cancellation)
@@ -561,7 +569,8 @@ public sealed partial class SwarmApplications(
     private static ServiceListItemResponse Describe(
         DockerServiceListItem service, DockerSwarmTask[] tasks, SwarmApplication? application,
         ApplicationSettingsResponse? settings = null,
-        IReadOnlyDictionary<string, DockerSecret>? swarmSecrets = null)
+        IReadOnlyDictionary<string, DockerSecret>? swarmSecrets = null,
+        ApplicationGitSourceResponse? gitSource = null)
     {
         var image = service.Spec.TaskTemplate?.ContainerSpec?.Image;
         var separator = image?.IndexOf('@') ?? -1;
@@ -620,7 +629,7 @@ public sealed partial class SwarmApplications(
         return new(service.Id, service.Spec.Name!, image, service.Version?.Index,
             separator < 0 ? null : image![(separator + 1)..], desired, running, status, service.UpdateStatus?.Message,
             errors, managed, managed ? service.Spec.Labels?.GetValueOrDefault(KindLabel) : null,
-            effectiveCredentialId, managed ? settings : null);
+            effectiveCredentialId, managed ? settings : null, managed ? gitSource : null);
     }
 
     public async Task<UpdateServiceResponse> UpdateAsync(string swarm, string id, ulong version, DockerServiceSpec spec,
@@ -2473,6 +2482,9 @@ public sealed partial class SwarmApplications(
 
     private async Task BeginRemovalAsync(SwarmApplication application, CancellationToken cancellation)
     {
+        if (hasActiveGitBuild?.Invoke(application.SwarmId, application.Name) == true)
+            throw new ApplicationProblem(409, "Wait for or cancel the active Git build before removing this application.");
+
         if (isRemote)
             await LoadApplicationSecretsAsync(application.SwarmId, application.Name, application.IntentId, cancellation);
 

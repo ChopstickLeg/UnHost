@@ -6,6 +6,7 @@ using Unhost.Application;
 using Unhost.Application.Models.DTO.Request;
 using Unhost.Docker;
 using Unhost.Docker.Models;
+using Unhost.Git;
 
 namespace Unhost.API.Endpoints;
 
@@ -25,6 +26,10 @@ public static class Docker
                     return Results.Problem(error.Message, statusCode: error.StatusCode);
                 }
                 catch (DockerOperationException error)
+                {
+                    return Results.Problem(error.Message, statusCode: error.StatusCode);
+                }
+                catch (GitOperationException error)
                 {
                     return Results.Problem(error.Message, statusCode: error.StatusCode);
                 }
@@ -64,6 +69,7 @@ public static class Docker
         applications.MapPost("/service/{id}/scale", ScaleService);
         applications.MapPost("/service/{id}/restart", RestartService);
         applications.MapDelete("/service/{id}", RemoveService);
+        GitBuildEndpoints.MapLocalGitBuildEndpoints(docker, applications);
     }
 
     private static async Task<IResult> Cluster(ClusterOperations operations, CancellationToken cancellation) =>

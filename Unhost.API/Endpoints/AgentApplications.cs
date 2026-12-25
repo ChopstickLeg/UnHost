@@ -9,6 +9,7 @@ using Unhost.Application;
 using Unhost.Application.Models.DTO.Request;
 using Unhost.Caddy;
 using Unhost.Docker;
+using Unhost.Git;
 using DeployRequest = Unhost.Application.Models.DTO.Request.CreateServiceRequest;
 
 namespace Unhost.API.Endpoints;
@@ -24,6 +25,9 @@ internal static partial class Agents
         [property: FromServices] ISwarmApplicationStore ApplicationStore,
         [property: FromServices] ApplicationMutationGate Gate,
         [property: FromServices] RegistryCredentials Registries,
+        [property: FromServices] IGitBuildStore GitBuildStore,
+        [property: FromServices] GitBuildCoordinator GitBuildCoordinator,
+        [property: FromServices] GitBuilds GitBuilds,
         [property: FromServices] ILogger<SwarmApplications> Logger,
         CancellationToken Cancellation);
 
@@ -127,6 +131,87 @@ internal static partial class Agents
 
         group.MapGet("/docker/service/{id}/logs", Logs);
 
+        group.MapPost("/docker/git-builds/deploy", ([AsParameters] Target target,
+            [FromBody] CreateGitApplicationRequest request, HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return RunApps(target, async (apps, swarm, ct) =>
+            {
+                var created = await target.GitBuilds.StartNewApplicationBuildAsync(apps, swarm, target.ClusterId, request, ct);
+                return TypedResults.Accepted(
+                    $"/api/agents/{Uri.EscapeDataString(target.ClusterId)}/docker/git-builds/{Uri.EscapeDataString(created.Id)}?swarmId={Uri.EscapeDataString(swarm)}",
+                    created);
+            });
+        });
+
+        group.MapGet("/docker/git-builds/{buildId}", ([AsParameters] Target target, string buildId, HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return RunRemoteBuildCoordinatorAsync(target, async ct =>
+                TypedResults.Ok(await target.GitBuilds.GetBuildAsync(target.SwarmId, buildId, ct)));
+        });
+
+        group.MapGet("/docker/git-builds/{buildId}/stream", ([AsParameters] Target target, string buildId, HttpContext context) =>
+            RunRemoteBuildCoordinatorAsync(target, ct =>
+                GitBuildEndpoints.StreamBuildAsync(target.SwarmId, buildId, target.GitBuilds, target.GitBuildCoordinator, context, ct)));
+
+        group.MapPost("/docker/git-builds/{buildId}/cancel", ([AsParameters] Target target, string buildId, HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return RunRemoteBuildCoordinatorAsync(target, async ct =>
+                TypedResults.Ok(await target.GitBuilds.CancelBuildAsync(target.SwarmId, buildId, ct)));
+        });
+
+        group.MapGet("/docker/service/{id}/git-source", ([AsParameters] Target target, string id, HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return RunApps(target, async (apps, swarm, ct) =>
+            {
+                var source = await target.GitBuilds.GetGitSourceAsync(apps, swarm, id, ct);
+                return source is null
+                    ? Results.Problem("No Git source is configured for this application.", statusCode: StatusCodes.Status404NotFound)
+                    : TypedResults.Ok(source);
+            });
+        });
+
+        group.MapPut("/docker/service/{id}/git-source", ([AsParameters] Target target, string id,
+            [FromBody] UpsertApplicationGitSourceRequest request, HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return RunApps(target, async (apps, swarm, ct) =>
+                TypedResults.Ok(await target.GitBuilds.UpsertGitSourceAsync(apps, swarm, id, request, ct)));
+        });
+
+        group.MapDelete("/docker/service/{id}/git-source", ([AsParameters] Target target, string id, HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return RunApps(target, async (apps, swarm, ct) =>
+            {
+                await target.GitBuilds.RemoveGitSourceAsync(apps, swarm, id, ct);
+                return TypedResults.NoContent();
+            });
+        });
+
+        group.MapGet("/docker/service/{id}/builds", ([AsParameters] Target target, string id, HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return RunApps(target, async (apps, swarm, ct) =>
+                TypedResults.Ok(await target.GitBuilds.ListBuildsAsync(apps, swarm, id, ct)));
+        });
+
+        group.MapPost("/docker/service/{id}/builds", ([AsParameters] Target target, string id,
+            [FromBody] TriggerGitBuildRequest? request, HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return RunApps(target, async (apps, swarm, ct) =>
+            {
+                var created = await target.GitBuilds.StartExistingApplicationBuildAsync(apps, swarm, target.ClusterId, id, request, ct);
+                return TypedResults.Accepted(
+                    $"/api/agents/{Uri.EscapeDataString(target.ClusterId)}/docker/git-builds/{Uri.EscapeDataString(created.Id)}?swarmId={Uri.EscapeDataString(swarm)}",
+                    created);
+            });
+        });
+
         group.MapPost("/caddy", ([AsParameters] Target target, AddRouteRequest request) =>
             RunRoutes(target, async (routes, swarm, ct) =>
             {
@@ -156,6 +241,27 @@ internal static partial class Agents
         Func<IngressRoutes, string, CancellationToken, Task<IResult>> action) =>
         RunOnRemoteCluster(target, isCaddy: true, (_, routes, swarm, ct) => action(routes, swarm, ct));
 
+    private static async Task<IResult> RunRemoteBuildCoordinatorAsync(
+        Target target,
+        Func<CancellationToken, Task<IResult>> action)
+    {
+        if (!await target.EnrollmentStore.OwnsSwarmAsync(target.ClusterId, target.SwarmId, target.Cancellation))
+            return Results.Problem($"Swarm '{target.SwarmId}' is not owned by this cluster.", statusCode: 409);
+
+        try
+        {
+            return await action(target.Cancellation);
+        }
+        catch (ApplicationProblem problem)
+        {
+            return Results.Problem(problem.Message, statusCode: problem.StatusCode);
+        }
+        catch (GitOperationException error)
+        {
+            return Results.Problem(error.Message, statusCode: error.StatusCode);
+        }
+    }
+
     private static async Task<IResult> RunOnRemoteCluster(
         Target target,
         bool isCaddy,
@@ -183,7 +289,11 @@ internal static partial class Agents
                 return Results.Problem($"Swarm '{target.SwarmId}' is owned by a different cluster.", statusCode: 409);
             }
 
-            var apps = new SwarmApplications(docker, target.SwarmStore, target.ApplicationStore, target.Gate, caddy, isRemote: true, registries: target.Registries);
+            var apps = new SwarmApplications(
+                docker, target.SwarmStore, target.ApplicationStore, target.Gate, caddy,
+                isRemote: true, registries: target.Registries,
+                gitBuildStore: target.GitBuildStore,
+                hasActiveGitBuild: target.GitBuildCoordinator.HasActiveBuild);
             await apps.CheckClusterAsync(target.SwarmId, target.Cancellation);
 
             var routes = new IngressRoutes(
@@ -200,6 +310,10 @@ internal static partial class Agents
             return Results.Problem(problem.Message, statusCode: problem.StatusCode);
         }
         catch (DockerOperationException operation)
+        {
+            return Results.Problem(operation.Message, statusCode: operation.StatusCode);
+        }
+        catch (GitOperationException operation)
         {
             return Results.Problem(operation.Message, statusCode: operation.StatusCode);
         }

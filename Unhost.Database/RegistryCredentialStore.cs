@@ -20,37 +20,72 @@ public sealed class RegistryCredentialStore(UnhostDbContext context) : IRegistry
     {
         var database = context;
         var cancellation = cancellationToken;
-        var referenced = await database.SwarmApplications
+        var appRefs = await database.SwarmApplications
             .AsNoTracking()
             .Where(application =>
                 application.RegistryCredentialId != null ||
                 application.PreviousRegistryCredentialId != null ||
                 application.PendingRegistryCredentialId != null)
             .Select(application => new ApplicationCredentialRef(
+                application.SwarmId,
+                application.Name,
                 application.RegistryCredentialId,
                 application.PreviousRegistryCredentialId,
                 application.PendingRegistryCredentialId))
             .ToArrayAsync(cancellation);
 
-        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var row in referenced)
+        var gitRefs = await database.ApplicationGitSources
+            .AsNoTracking()
+            .Where(source => source.RegistryCredentialId != null)
+            .Select(source => new GitSourceCredentialRef(
+                source.SwarmId,
+                source.ApplicationName,
+                source.RegistryCredentialId))
+            .ToArrayAsync(cancellation);
+
+        var activeBuildRefs = await database.GitBuilds
+            .AsNoTracking()
+            .Where(build => build.RegistryCredentialId != null &&
+                (build.Status == "queued" || build.Status == "running"))
+            .Select(build => new ActiveBuildCredentialRef(
+                build.SwarmId,
+                build.ApplicationName,
+                build.RegistryCredentialId))
+            .ToArrayAsync(cancellation);
+
+        var appsByCredential = new Dictionary<string, HashSet<(string SwarmId, string Name)>>(StringComparer.Ordinal);
+        void Record(string? credentialId, string swarmId, string appName)
         {
-            if (row.RegistryCredentialId is { } current)
+            if (credentialId is null)
+                return;
+            if (!appsByCredential.TryGetValue(credentialId, out var set))
             {
-                counts[current] = counts.TryGetValue(current, out var existing) ? existing + 1 : 1;
+                set = [];
+                appsByCredential[credentialId] = set;
             }
-            if (row.PreviousRegistryCredentialId is { } previous &&
-                !string.Equals(previous, row.RegistryCredentialId, StringComparison.Ordinal))
-            {
-                counts[previous] = counts.TryGetValue(previous, out var existing) ? existing + 1 : 1;
-            }
-            if (row.PendingRegistryCredentialId is { } pending &&
-                !string.Equals(pending, row.RegistryCredentialId, StringComparison.Ordinal) &&
-                !string.Equals(pending, row.PreviousRegistryCredentialId, StringComparison.Ordinal))
-            {
-                counts[pending] = counts.TryGetValue(pending, out var existing) ? existing + 1 : 1;
-            }
+            set.Add((swarmId, appName));
         }
+
+        foreach (var row in appRefs)
+        {
+            Record(row.RegistryCredentialId, row.SwarmId, row.Name);
+            Record(row.PreviousRegistryCredentialId, row.SwarmId, row.Name);
+            Record(row.PendingRegistryCredentialId, row.SwarmId, row.Name);
+        }
+
+        foreach (var row in gitRefs)
+        {
+            Record(row.RegistryCredentialId, row.SwarmId, row.ApplicationName);
+        }
+
+        foreach (var row in activeBuildRefs)
+        {
+            Record(row.RegistryCredentialId, row.SwarmId, row.ApplicationName);
+        }
+
+        var counts = new Dictionary<string, int>(appsByCredential.Count, StringComparer.Ordinal);
+        foreach (var (credentialId, set) in appsByCredential)
+            counts[credentialId] = set.Count;
         return counts;
     }
 

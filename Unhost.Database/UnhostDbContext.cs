@@ -15,6 +15,8 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
     public DbSet<AgentJoinToken> AgentJoinTokens => Set<AgentJoinToken>();
     public DbSet<RemoteAgent> RemoteAgents => Set<RemoteAgent>();
     public DbSet<RegistryCredential> RegistryCredentials => Set<RegistryCredential>();
+    public DbSet<ApplicationGitSource> ApplicationGitSources => Set<ApplicationGitSource>();
+    public DbSet<GitBuild> GitBuilds => Set<GitBuild>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -85,6 +87,25 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
             credential.HasKey(x => x.Id);
             credential.Property(x => x.Id).ValueGeneratedNever();
             credential.HasIndex(x => x.Name).IsUnique();
+        });
+
+        modelBuilder.Entity<ApplicationGitSource>(source =>
+        {
+            source.ToTable("ApplicationGitSources");
+            source.HasKey(x => new { x.SwarmId, x.ApplicationName });
+            source.HasOne<LocalSwarm>().WithMany().HasForeignKey(x => x.SwarmId).OnDelete(DeleteBehavior.NoAction);
+            source.HasOne<SwarmApplication>().WithOne().HasForeignKey<ApplicationGitSource>(x => new { x.SwarmId, x.ApplicationName }).OnDelete(DeleteBehavior.Cascade);
+            source.HasOne<RegistryCredential>().WithMany().HasForeignKey(x => x.RegistryCredentialId).OnDelete(DeleteBehavior.Restrict);
+            source.HasIndex(x => x.RegistryCredentialId);
+        });
+
+        modelBuilder.Entity<GitBuild>(build =>
+        {
+            build.ToTable("GitBuilds");
+            build.HasKey(x => x.Id);
+            build.Property(x => x.Id).ValueGeneratedNever();
+            build.HasIndex(x => new { x.SwarmId, x.ApplicationName, x.CreatedAt });
+            build.HasIndex(x => x.Status);
         });
     }
 }
