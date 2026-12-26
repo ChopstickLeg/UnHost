@@ -475,16 +475,18 @@ public sealed partial class SwarmApplications
             if (validatedVolumes.Length > 0)
             {
                 var nodes = await docker.ListNodesAsync(cancellation);
+                var existingConstraints = currentTask.Placement?.Constraints;
+                var constraintsToValidate = string.IsNullOrWhiteSpace(request.StorageNodeId)
+                    ? existingConstraints
+                    : existingConstraints?.Where(c => !TryParsePinnedNodeId(c, out _)).ToArray();
                 var requestedNodeId = ApplicationVolumes.ResolveRequestedStorageNodeId(
                     request.StorageNodeId,
-                    currentTask.Placement?.Constraints is not null && string.IsNullOrWhiteSpace(request.StorageNodeId)
-                        ? currentTask.Placement.Constraints
-                        : null);
+                    constraintsToValidate);
                 selectedNode = ApplicationVolumes.RequireExistingNode(requestedNodeId, nodes);
 
                 await EnsureWritableVolumesUnclaimedByOtherServicesAsync(
                     swarm, validatedVolumes, excludeServiceId: service.Id, excludeApplicationName: service.Spec.Name, cancellation);
-                await EnsureManagerVolumesExistAsync(swarm, validatedVolumes, selectedNode, cancellation);
+                await EnsureManagerVolumesExistAsync(swarm, validatedVolumes, selectedNode, currentContainer.Mounts, cancellation);
             }
 
             var mergedMounts = ApplicationVolumes.MergeNonVolumeMounts(currentContainer.Mounts, validatedVolumes);
@@ -751,6 +753,7 @@ public sealed partial class SwarmApplications
         string swarm,
         ApplicationVolumes.ValidatedVolumeMount[] volumes,
         DockerNodeResponse selectedNode,
+        DockerMount[]? sourceMounts,
         CancellationToken cancellation)
     {
         if (volumes.Length == 0)
@@ -764,6 +767,19 @@ public sealed partial class SwarmApplications
             return;
         }
 
+        var customDriverVolumes = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var mount in sourceMounts ?? [])
+        {
+            if (mount is null || !IsNamedVolumeMount(mount))
+                continue;
+            var volOpts = mount.VolumeOptions;
+            var hasCustomDriver = volOpts?.DriverConfig is { } driver &&
+                (!string.IsNullOrWhiteSpace(driver.Name) || driver.Options is { Count: > 0 });
+            var hasCustomLabels = volOpts?.Labels is { Count: > 0 };
+            if (hasCustomDriver || hasCustomLabels)
+                customDriverVolumes.Add(mount.Source!.Trim());
+        }
+
         foreach (var volume in volumes)
         {
             var existing = await docker.InspectVolumeIfPresentAsync(volume.VolumeName, cancellation);
@@ -774,6 +790,12 @@ public sealed partial class SwarmApplications
                     throw new ApplicationProblem(409,
                         $"Volume '{volume.VolumeName}' is reserved for UnHost platform storage and cannot be attached to an application.");
                 }
+                continue;
+            }
+
+            if (customDriverVolumes.Contains(volume.VolumeName))
+            {
+                // Leave volume creation to Docker Swarm so custom VolumeOptions.DriverConfig and Labels are honored.
                 continue;
             }
 

@@ -182,7 +182,7 @@ public sealed partial class SwarmApplications(
                 var nodes = await docker.ListNodesAsync(cancellation);
                 selectedStorageNode = ApplicationVolumes.RequireExistingNode(requestedStorageNodeId, nodes);
                 await EnsureWritableVolumesUnclaimedByOtherServicesAsync(swarm, validatedVolumes, excludeServiceId: null, excludeApplicationName: name, cancellation);
-                await EnsureManagerVolumesExistAsync(swarm, validatedVolumes, selectedStorageNode, cancellation);
+                await EnsureManagerVolumesExistAsync(swarm, validatedVolumes, selectedStorageNode, spec.TaskTemplate?.ContainerSpec?.Mounts, cancellation);
             }
 
             var intentId = Guid.NewGuid().ToString("N");
@@ -891,7 +891,7 @@ public sealed partial class SwarmApplications(
                     updatedStorageNode = ApplicationVolumes.RequireExistingNode(requestedNodeId, nodes);
                     await EnsureWritableVolumesUnclaimedByOtherServicesAsync(
                         swarm, resultingNamedVolumes, excludeServiceId: service.Id, excludeApplicationName: current.Name, cancellation);
-                    await EnsureManagerVolumesExistAsync(swarm, resultingNamedVolumes, updatedStorageNode, cancellation);
+                    await EnsureManagerVolumesExistAsync(swarm, resultingNamedVolumes, updatedStorageNode, spec.TaskTemplate?.ContainerSpec?.Mounts, cancellation);
                     spec = spec with
                     {
                         TaskTemplate = (spec.TaskTemplate ?? new()) with
@@ -1024,11 +1024,28 @@ public sealed partial class SwarmApplications(
                     else
                         restoredLabels.Remove(RegistryCredentialLabel);
 
-                    // Preserve live volume mounts and node placement during rollback so rolling back
-                    // never silently reattaches a detached volume (potentially claimed by another app)
-                    // or drops the pinned storage node constraint.
+                    // Preserve live named-volume attachments and node pin during rollback (preventing
+                    // dual-writer reattachment or unpinning), while restoring non-volume mounts (e.g.
+                    // bind/tmpfs) from PreviousSpec.
                     var previousTask = previousSpec.TaskTemplate ?? new();
                     var previousContainer = previousTask.ContainerSpec ?? new();
+                    var liveNamedVolumeMounts = (current.TaskTemplate?.ContainerSpec?.Mounts ?? [])
+                        .Where(m => m is not null && IsNamedVolumeMount(m))
+                        .ToArray();
+                    var previousNonVolumeMounts = (previousContainer.Mounts ?? [])
+                        .Where(m => m is not null && !IsNamedVolumeMount(m))
+                        .ToArray();
+                    var restoredMounts = previousNonVolumeMounts.Length > 0 || liveNamedVolumeMounts.Length > 0
+                        ? [.. previousNonVolumeMounts, .. liveNamedVolumeMounts]
+                        : (DockerMount[]?)null;
+                    var livePinnedNodeId = ExtractPinnedNodeId(current.TaskTemplate?.Placement?.Constraints);
+                    var previousHadNamedVolumes = (previousContainer.Mounts ?? [])
+                        .Any(m => m is not null && IsNamedVolumeMount(m));
+                    var restoredPlacement = liveNamedVolumeMounts.Length > 0
+                        ? WithPinnedNodeConstraint(previousTask.Placement, livePinnedNodeId)
+                        : (previousHadNamedVolumes
+                            ? WithPinnedNodeConstraint(previousTask.Placement, null)
+                            : previousTask.Placement);
                     spec = previousSpec with
                     {
                         Name = current.Name,
@@ -1036,10 +1053,10 @@ public sealed partial class SwarmApplications(
                         Labels = restoredLabels,
                         TaskTemplate = previousTask with
                         {
-                            Placement = current.TaskTemplate?.Placement,
+                            Placement = restoredPlacement,
                             ContainerSpec = previousContainer with
                             {
-                                Mounts = current.TaskTemplate?.ContainerSpec?.Mounts
+                                Mounts = restoredMounts
                             }
                         }
                     };

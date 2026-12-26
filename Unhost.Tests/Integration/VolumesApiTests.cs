@@ -649,6 +649,124 @@ public sealed class VolumesApiTests
         Assert.Equal(HttpStatusCode.NoContent, deleteVol.StatusCode);
     }
 
+    [Fact]
+    public async Task CustomDriverPrecreateSkipped_NonVolumeMountsRestoredOnRollback_AndHostnameConstraintRejectedOnAttach()
+    {
+        await using var engine = await VolumeMockDockerEngine.StartAsync();
+        using var factory = new ApiFactory
+        {
+            DockerSocketPath = engine.SocketPath,
+            CaddyAdminSocketPath = engine.SocketPath
+        };
+        using var client = factory.NewClient();
+        await DockerApiTests.SignInAsync(client);
+
+        using var import = await client.PostAsync("/api/docker/import", null);
+        Assert.Equal(HttpStatusCode.NoContent, import.StatusCode);
+
+        // 1. Raw mount with custom DriverConfig must NOT be precreated with default local options on manager.
+        using var createCustomDriver = await client.PostAsJsonAsync($"/api/docker/service?swarmId={SwarmId}", new
+        {
+            name = "nfs-app",
+            kind = "worker",
+            image = $"{ImageRepo}@{DigestV1}",
+            mode = new { replicated = new { replicas = 1 } },
+            taskTemplate = new
+            {
+                placement = new { constraints = new[] { "node.id==node-mgr" } },
+                containerSpec = new
+                {
+                    mounts = new[]
+                    {
+                        new
+                        {
+                            type = "volume",
+                            source = "custom-driver-vol",
+                            target = "/data",
+                            readOnly = false,
+                            volumeOptions = new
+                            {
+                                driverConfig = new
+                                {
+                                    name = "local",
+                                    options = new Dictionary<string, string> { ["type"] = "nfs" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Assert.Equal(HttpStatusCode.OK, createCustomDriver.StatusCode);
+        Assert.False(engine.ManagerVolumes.ContainsKey("custom-driver-vol"));
+
+        // 2. Non-volume mounts (e.g. tmpfs) changed in an update are restored on rollback=previous.
+        using var createTmpfs = await client.PostAsJsonAsync($"/api/docker/service?swarmId={SwarmId}", new
+        {
+            name = "tmpfs-app",
+            kind = "worker",
+            image = $"{ImageRepo}@{DigestV1}",
+            mode = new { replicated = new { replicas = 1 } },
+            taskTemplate = new
+            {
+                containerSpec = new
+                {
+                    mounts = new[] { new { type = "tmpfs", target = "/cache-v1" } }
+                }
+            }
+        });
+        Assert.Equal(HttpStatusCode.OK, createTmpfs.StatusCode);
+        var tmpfsApp = (await createTmpfs.Content.ReadFromJsonAsync<CreateServiceResponse>(JsonOptions))!;
+        var inspectedTmpfs = await client.GetFromJsonAsync<ServiceListItemResponse>(
+            $"/api/docker/service/{tmpfsApp.Id}?swarmId={SwarmId}", JsonOptions);
+        using var updateTmpfs = await client.PostAsJsonAsync(
+            $"/api/docker/service/{tmpfsApp.Id}/update?swarmId={SwarmId}&version={inspectedTmpfs!.Version}",
+            new
+            {
+                taskTemplate = new
+                {
+                    containerSpec = new
+                    {
+                        mounts = new[] { new { type = "tmpfs", target = "/cache-v2" } }
+                    }
+                }
+            });
+        Assert.Equal(HttpStatusCode.OK, updateTmpfs.StatusCode);
+        inspectedTmpfs = await client.GetFromJsonAsync<ServiceListItemResponse>(
+            $"/api/docker/service/{tmpfsApp.Id}?swarmId={SwarmId}", JsonOptions);
+        using var rollbackTmpfs = await client.PostAsJsonAsync(
+            $"/api/docker/service/{tmpfsApp.Id}/update?swarmId={SwarmId}&version={inspectedTmpfs!.Version}&rollback=previous",
+            new { });
+        Assert.Equal(HttpStatusCode.OK, rollbackTmpfs.StatusCode);
+        var restoredTmpfs = Assert.Single(engine.GetServiceSpec(tmpfsApp.Id)!.TaskTemplate!.ContainerSpec!.Mounts!);
+        Assert.Equal("/cache-v1", restoredTmpfs.Target);
+
+        // 3. Attaching storage to an app that has a node.hostname constraint must be rejected with 400.
+        using var createHostPinned = await client.PostAsJsonAsync($"/api/docker/service?swarmId={SwarmId}", new
+        {
+            name = "host-pinned",
+            kind = "worker",
+            image = $"{ImageRepo}@{DigestV1}",
+            mode = new { replicated = new { replicas = 1 } },
+            taskTemplate = new
+            {
+                placement = new { constraints = new[] { "node.hostname==old-host" } }
+            }
+        });
+        Assert.Equal(HttpStatusCode.OK, createHostPinned.StatusCode);
+        var hostPinned = (await createHostPinned.Content.ReadFromJsonAsync<CreateServiceResponse>(JsonOptions))!;
+        var inspectedHost = await client.GetFromJsonAsync<ServiceListItemResponse>(
+            $"/api/docker/service/{hostPinned.Id}?swarmId={SwarmId}", JsonOptions);
+        using var attachConflict = await client.PutAsJsonAsync(
+            $"/api/docker/service/{hostPinned.Id}/volumes?swarmId={SwarmId}&version={inspectedHost!.Version}",
+            new
+            {
+                storageNodeId = "node-worker-1",
+                volumes = new[] { new { volumeName = "host-vol", mountPath = "/data", readOnly = false } }
+            });
+        Assert.Equal(HttpStatusCode.BadRequest, attachConflict.StatusCode);
+    }
+
     private sealed class VolumeMockDockerEngine : IAsyncDisposable
     {
         private readonly WebApplication _app;
