@@ -1048,7 +1048,7 @@ public sealed partial class SwarmApplications(
                     var previousHadNamedVolumes = (previousContainer.Mounts ?? [])
                         .Any(m => m is not null && IsNamedVolumeMount(m));
                     var restoredPlacement = liveNamedVolumeMounts.Length > 0
-                        ? WithPinnedNodeConstraint(previousTask.Placement, livePinnedNodeId)
+                        ? WithPinnedNodeConstraint(previousTask.Placement, livePinnedNodeId, stripAllNodeIdentityConstraints: true)
                         : (previousHadNamedVolumes
                             ? WithPinnedNodeConstraint(previousTask.Placement, null)
                             : previousTask.Placement);

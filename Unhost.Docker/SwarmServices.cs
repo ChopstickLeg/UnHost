@@ -371,10 +371,13 @@ public static partial class SwarmServices
             string.Equals(lhs, "node.hostname", StringComparison.OrdinalIgnoreCase);
     }
 
-    public static DockerPlacement? WithPinnedNodeConstraint(DockerPlacement? placement, string? storageNodeId)
+    public static DockerPlacement? WithPinnedNodeConstraint(
+        DockerPlacement? placement, string? storageNodeId, bool stripAllNodeIdentityConstraints = false)
     {
         var preserved = (placement?.Constraints ?? [])
-            .Where(constraint => !TryParsePinnedNodeId(constraint, out _))
+            .Where(constraint => stripAllNodeIdentityConstraints
+                ? !IsNodeIdentityConstraint(constraint)
+                : !TryParsePinnedNodeId(constraint, out _))
             .ToList();
 
         if (!string.IsNullOrWhiteSpace(storageNodeId))

@@ -368,14 +368,16 @@ public static partial class ApplicationVolumes
             waitingReason = "Writable local volume is not pinned to a storage node. Reattach the volume with a storage node to prevent data loss on rescheduling.";
         }
 
-        // Also surface pending Swarm scheduling constraint failures even if the node just transitioned.
+        // Also surface pending Swarm scheduling constraint failures (excluding resource exhaustion) even if the node just transitioned.
         if (waitingReason is null && tasks is { Length: > 0 } && !string.IsNullOrWhiteSpace(pinnedNodeId))
         {
             var pendingConstraintErr = tasks
                 .Where(t => string.Equals(t.DesiredState, "running", StringComparison.OrdinalIgnoreCase) &&
                     !string.Equals(t.Status?.State, "running", StringComparison.OrdinalIgnoreCase) &&
                     !string.IsNullOrWhiteSpace(t.Status?.Err) &&
-                    t.Status.Err.Contains("no suitable node", StringComparison.OrdinalIgnoreCase))
+                    t.Status.Err.Contains("no suitable node", StringComparison.OrdinalIgnoreCase) &&
+                    (t.Status.Err.Contains("scheduling constraints not satisfied", StringComparison.OrdinalIgnoreCase) ||
+                     t.Status.Err.Contains("node not available", StringComparison.OrdinalIgnoreCase)))
                 .OrderByDescending(t => t.UpdatedAt ?? t.CreatedAt)
                 .FirstOrDefault();
             if (pendingConstraintErr is not null)

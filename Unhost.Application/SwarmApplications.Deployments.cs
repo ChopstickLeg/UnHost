@@ -627,7 +627,11 @@ public sealed partial class SwarmApplications
 
         var (nodes, tracked) = await LoadStorageContextIfNeededAsync(swarm, needed: true, cancellation);
         var storage = ApplicationVolumes.DescribeStorage(spec, nodes, tracked, tasks);
-        return storage?.WaitingReason;
+        // Only skip automatic recovery when the pinned storage node itself is missing/unavailable/drained/paused,
+        // so spec-induced scheduling failures (e.g. excessive resource reservations on a healthy node) still recover.
+        return storage?.StorageNodeStatus is "missing" or "unavailable" or "drained" or "paused"
+            ? storage.WaitingReason
+            : null;
     }
 
     private async Task HandleSwarmNativeRollbackAsync(

@@ -155,6 +155,15 @@ public sealed class ApplicationVolumesTests
         var ready = ApplicationVolumes.DescribeStorage(spec, [healthyNode], tracked);
         Assert.Equal("ready", ready!.StorageNodeStatus);
         Assert.Null(ready.WaitingReason);
+
+        // Ready active node with resource-reservation failure must NOT be misclassified as storage-node waiting.
+        var resourceTask = new DockerSwarmTask(
+            "task-oom", "svc-1", "running",
+            new DockerTaskStatus("pending", "pending", "no suitable node (insufficient resources on 1 node)"),
+            1, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, spec.TaskTemplate);
+        var readyWithResourceErr = ApplicationVolumes.DescribeStorage(spec, [healthyNode], tracked, [resourceTask]);
+        Assert.Equal("ready", readyWithResourceErr!.StorageNodeStatus);
+        Assert.Null(readyWithResourceErr.WaitingReason);
     }
 
     [Fact]

@@ -794,6 +794,32 @@ public sealed class VolumesApiTests
                 volumes = new[] { new { volumeName = "host-vol", mountPath = "/data", readOnly = false } }
             });
         Assert.Equal(HttpStatusCode.BadRequest, attachConflict.StatusCode);
+
+        // 4. Generic update replacing node.hostname==old-host with node.id==node-worker-1 + named volume,
+        //    followed by rollback=previous, must NOT reintroduce conflicting node.hostname==old-host.
+        using var replacePlacementAndMount = await client.PostAsJsonAsync(
+            $"/api/docker/service/{hostPinned.Id}/update?swarmId={SwarmId}&version={inspectedHost.Version}",
+            new
+            {
+                taskTemplate = new
+                {
+                    placement = new { constraints = new[] { "node.id==node-worker-1" } },
+                    containerSpec = new
+                    {
+                        mounts = new[] { new { type = "volume", source = "host-vol", target = "/data", readOnly = false } }
+                    }
+                }
+            });
+        Assert.Equal(HttpStatusCode.OK, replacePlacementAndMount.StatusCode);
+
+        inspectedHost = await client.GetFromJsonAsync<ServiceListItemResponse>(
+            $"/api/docker/service/{hostPinned.Id}?swarmId={SwarmId}", JsonOptions);
+        using var rollbackHostPinned = await client.PostAsJsonAsync(
+            $"/api/docker/service/{hostPinned.Id}/update?swarmId={SwarmId}&version={inspectedHost!.Version}&rollback=previous",
+            new { });
+        Assert.Equal(HttpStatusCode.OK, rollbackHostPinned.StatusCode);
+        var rolledBackConstraints = engine.GetServiceSpec(hostPinned.Id)!.TaskTemplate!.Placement!.Constraints!;
+        Assert.Equal(["node.id==node-worker-1"], rolledBackConstraints);
     }
 
     private sealed class VolumeMockDockerEngine : IAsyncDisposable
