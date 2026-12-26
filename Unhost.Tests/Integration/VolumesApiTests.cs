@@ -632,9 +632,56 @@ public sealed class VolumesApiTests
         Assert.True(retainedMount.VolumeOptions?.NoCopy);
 
         // 3. Simulate Docker Swarm native rollback reverting the service spec back to node-mgr.
+        //    Also include a newer failed task with the aborted node-worker-1 spec to verify task matching
+        //    distinguishes storage configurations when confirming rollback convergence.
+        var failedWorkerSpec = engine.GetServiceSpec(created.Id)!.TaskTemplate;
         engine.SimulateNativeRollbackToPreviousSpec(created.Id);
+        engine.AddExtraTask(new
+        {
+            ID = "task-failed-worker-relocation",
+            ServiceID = created.Id,
+            DesiredState = "shutdown",
+            Slot = 1UL,
+            Status = new
+            {
+                State = "failed",
+                Message = "failed",
+                Err = "task: non-zero exit (1)"
+            },
+            CreatedAt = DateTimeOffset.UtcNow.AddSeconds(5),
+            UpdatedAt = DateTimeOffset.UtcNow.AddSeconds(5),
+            Spec = failedWorkerSpec
+        }, created.Id);
 
-        // Removing the app must reconcile SQLite tracking back to node-mgr so detached deletion works via API.
+        var versionBeforeReconcile = engine.GetServiceVersion(created.Id);
+        using (var scope = factory.Services.CreateScope())
+        {
+            var swarmApps = scope.ServiceProvider.GetRequiredService<Unhost.Application.SwarmApplications>();
+            await swarmApps.ReconcileDeploymentsAsync(
+                Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance,
+                CancellationToken.None,
+                SwarmId);
+        }
+
+        // The deployment monitor must recognize Swarm's native rollback for storage-only updates immediately,
+        // reconcile tracked storage back to node-mgr, and NOT dispatch a redundant recovery restart.
+        Assert.Equal(versionBeforeReconcile, engine.GetServiceVersion(created.Id));
+        var history = await client.GetFromJsonAsync<ApplicationDeploymentHistoryResponse>(
+            $"/api/docker/service/{created.Id}/deployments?swarmId={SwarmId}", JsonOptions);
+        var volUpdateDeployment = Assert.Single(history!.Deployments, d => d.Trigger == "volume_update");
+        Assert.Equal("failed", volUpdateDeployment.Status);
+        Assert.Equal("succeeded", volUpdateDeployment.RecoveryStatus);
+        Assert.Equal(1, volUpdateDeployment.RecoveryTargetConfigVersion);
+
+        var liveVolumes = await client.GetFromJsonAsync<SwarmVolumeResponse[]>(
+            $"/api/docker/volumes?swarmId={SwarmId}", JsonOptions);
+        var liveReconciled = Assert.Single(liveVolumes!, v => v.Name == "subpath-vol");
+        Assert.Equal("node-mgr", liveReconciled.StorageNodeId);
+        Assert.Equal("manager-1", liveReconciled.StorageNodeHostname);
+
+        engine.ClearExtraTasks();
+
+        // Removing the app keeps tracking on node-mgr so detached deletion works via API.
         using var remove = await client.DeleteAsync($"/api/docker/service/{created.Id}?swarmId={SwarmId}");
         Assert.Equal(HttpStatusCode.NoContent, remove.StatusCode);
 
@@ -833,7 +880,7 @@ public sealed class VolumesApiTests
             new("node-worker-1", "worker-1", "worker", "ready", "active", null),
             new("node-worker-2", "worker-2", "worker", "ready", "active", null)
         ];
-        private readonly List<object> _extraTasks = [];
+        private readonly List<(string? ServiceId, object Task)> _extraTasks = [];
         private int _nextServiceNum = 1;
         private bool _ingressNetworkExists;
         private JsonElement? _caddySpec;
@@ -873,6 +920,12 @@ public sealed class VolumesApiTests
         {
             lock (_lock)
                 return _services.TryGetValue(id, out var rec) ? rec.Spec : null;
+        }
+
+        public ulong GetServiceVersion(string id)
+        {
+            lock (_lock)
+                return _services[id].Version;
         }
 
         public void SetNodeState(string nodeId, string readiness, string availability)
@@ -921,9 +974,9 @@ public sealed class VolumesApiTests
             }
         }
 
-        public void AddExtraTask(object task)
+        public void AddExtraTask(object task, string? serviceId = null)
         {
-            lock (_lock) _extraTasks.Add(task);
+            lock (_lock) _extraTasks.Add((serviceId, task));
         }
 
         public void ClearExtraTasks()
@@ -1193,8 +1246,11 @@ public sealed class VolumesApiTests
                             Spec = svc.Spec.TaskTemplate
                         });
                     }
-                    if (serviceFilter is null)
-                        tasks.AddRange(engine._extraTasks);
+                    foreach (var extra in engine._extraTasks)
+                    {
+                        if (serviceFilter is null || extra.ServiceId == serviceFilter)
+                            tasks.Add(extra.Task);
+                    }
                     return Results.Json(tasks.ToArray());
                 }
             });

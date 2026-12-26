@@ -521,17 +521,17 @@ public sealed partial class SwarmApplications
             await CheckClusterAsync(swarm, cancellation);
             cancellation.ThrowIfCancellationRequested();
 
+            var storageChanged = !ApplicationVolumes.HasSameVolumeConfiguration(current, updatedSpec);
             IReadOnlyDictionary<string, DockerSecret>? updateSecrets = null;
             ApplicationDeployment? attempt = null;
             List<SupersededPriorAttempt>? priors = null;
-            if (deploymentStore is not null && application is not null)
+            if (storageChanged && deploymentStore is not null && application is not null)
             {
                 updateSecrets = service.Spec.TaskTemplate?.ContainerSpec?.Secrets is { Length: > 0 }
                     ? await LoadApplicationSecretsAsync(swarm, application.Name, application.IntentId, cancellation)
                     : new Dictionary<string, DockerSecret>(StringComparer.Ordinal);
                 await PreparePreUpdateDeploymentStateAsync(swarm, application, service, updateSecrets, cancellation);
-                var storageChanged = !ApplicationVolumes.HasSameVolumeConfiguration(current, updatedSpec);
-                var willRollout = storageChanged && currentReplicas > 0;
+                var willRollout = currentReplicas > 0;
                 (attempt, priors) = await BeginDeploymentAttemptAsync(
                     swarm, application, service.Id, updatedSpec, updateSecrets,
                     trigger: "volume_update",

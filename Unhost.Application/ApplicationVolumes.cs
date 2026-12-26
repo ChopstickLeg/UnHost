@@ -118,9 +118,11 @@ public static partial class ApplicationVolumes
         return result;
     }
 
-    public static ValidatedVolumeMount[] ExtractNamedVolumeMounts(DockerServiceSpec? spec)
+    public static ValidatedVolumeMount[] ExtractNamedVolumeMounts(DockerServiceSpec? spec) =>
+        ExtractNamedVolumeMounts(spec?.TaskTemplate?.ContainerSpec?.Mounts);
+
+    public static ValidatedVolumeMount[] ExtractNamedVolumeMounts(DockerMount[]? mounts)
     {
-        var mounts = spec?.TaskTemplate?.ContainerSpec?.Mounts;
         if (mounts is not { Length: > 0 })
             return [];
 
@@ -400,22 +402,33 @@ public static partial class ApplicationVolumes
 
     public static bool HasSameVolumeConfiguration(
         DockerServiceSpec? current,
-        DockerServiceSpec? desired)
+        DockerServiceSpec? desired) =>
+        HasSameVolumeConfiguration(current?.TaskTemplate, desired?.TaskTemplate);
+
+    public static bool HasSameVolumeConfiguration(
+        DockerServiceTaskTemplate? current,
+        DockerServiceTaskTemplate? desired)
     {
-        var currentMounts = ExtractNamedVolumeMounts(current);
-        var desiredMounts = ExtractNamedVolumeMounts(desired);
+        var currentMounts = ExtractNamedVolumeMounts(current?.ContainerSpec?.Mounts);
+        var desiredMounts = ExtractNamedVolumeMounts(desired?.ContainerSpec?.Mounts);
         if (currentMounts.Length != desiredMounts.Length)
             return false;
 
-        var currentNode = SwarmServices.ExtractPinnedNodeId(current?.TaskTemplate?.Placement?.Constraints);
-        var desiredNode = SwarmServices.ExtractPinnedNodeId(desired?.TaskTemplate?.Placement?.Constraints);
+        var currentNode = SwarmServices.ExtractPinnedNodeId(current?.Placement?.Constraints);
+        var desiredNode = SwarmServices.ExtractPinnedNodeId(desired?.Placement?.Constraints);
         if (!string.Equals(currentNode, desiredNode, StringComparison.Ordinal))
             return false;
 
-        var currentMap = currentMounts.ToDictionary(m => m.MountPath, StringComparer.Ordinal);
+        var currentMap = new Dictionary<string, ValidatedVolumeMount>(StringComparer.Ordinal);
+        foreach (var mount in currentMounts)
+        {
+            if (!currentMap.TryAdd(NormalizeExistingMountTarget(mount.MountPath), mount))
+                return false;
+        }
+
         foreach (var mount in desiredMounts)
         {
-            if (!currentMap.TryGetValue(mount.MountPath, out var existing) ||
+            if (!currentMap.TryGetValue(NormalizeExistingMountTarget(mount.MountPath), out var existing) ||
                 !string.Equals(existing.VolumeName, mount.VolumeName, StringComparison.Ordinal) ||
                 existing.ReadOnly != mount.ReadOnly)
             {
