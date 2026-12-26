@@ -156,4 +156,50 @@ public sealed class ApplicationVolumesTests
         Assert.Equal("ready", ready!.StorageNodeStatus);
         Assert.Null(ready.WaitingReason);
     }
+
+    [Fact]
+    public void MergeNonVolumeMounts_PreservesVolumeOptionsAndConsistencyForRetainedMounts()
+    {
+        var existing = new[]
+        {
+            new DockerMount { Type = "tmpfs", Target = "/tmp/cache" },
+            new DockerMount
+            {
+                Type = "volume",
+                Source = "app-data",
+                Target = "/data/sub",
+                ReadOnly = false,
+                Consistency = "consistent",
+                VolumeOptions = new DockerVolumeOptions
+                {
+                    NoCopy = true,
+                    Subpath = "tenant-a",
+                    DriverConfig = new DockerDriverConfig
+                    {
+                        Name = "local",
+                        Options = new Dictionary<string, string> { ["o"] = "bind" }
+                    }
+                }
+            }
+        };
+
+        var merged = ApplicationVolumes.MergeNonVolumeMounts(existing, [
+            new ApplicationVolumes.ValidatedVolumeMount("app-data", "/data/sub", ReadOnly: true),
+            new ApplicationVolumes.ValidatedVolumeMount("app-logs", "/logs", ReadOnly: false)
+        ]);
+
+        Assert.Equal(3, merged.Length);
+        Assert.Contains(merged, m => m.Type == "tmpfs" && m.Target == "/tmp/cache");
+
+        var retained = Assert.Single(merged, m => m.Source == "app-data");
+        Assert.True(retained.ReadOnly);
+        Assert.Equal("consistent", retained.Consistency);
+        Assert.NotNull(retained.VolumeOptions);
+        Assert.True(retained.VolumeOptions.NoCopy);
+        Assert.Equal("tenant-a", retained.VolumeOptions.Subpath);
+        Assert.Equal("local", retained.VolumeOptions.DriverConfig!.Name);
+
+        var added = Assert.Single(merged, m => m.Source == "app-logs");
+        Assert.Null(added.VolumeOptions);
+    }
 }

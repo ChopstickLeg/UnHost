@@ -561,6 +561,94 @@ public sealed class VolumesApiTests
         Assert.Equal(HttpStatusCode.BadRequest, missingNode.StatusCode);
     }
 
+    [Fact]
+    public async Task VolumeOptionsPreservedOnCreateAndEdit_AndNativeRollbackReconcilesTrackedStorageNode()
+    {
+        await using var engine = await VolumeMockDockerEngine.StartAsync();
+        using var factory = new ApiFactory
+        {
+            DockerSocketPath = engine.SocketPath,
+            CaddyAdminSocketPath = engine.SocketPath
+        };
+        using var client = factory.NewClient();
+        await DockerApiTests.SignInAsync(client);
+
+        using var import = await client.PostAsync("/api/docker/import", null);
+        Assert.Equal(HttpStatusCode.NoContent, import.StatusCode);
+
+        // 1. Create with raw named-volume mount containing VolumeOptions (Subpath + NoCopy).
+        using var create = await client.PostAsJsonAsync($"/api/docker/service?swarmId={SwarmId}", new
+        {
+            name = "subpath-app",
+            kind = "worker",
+            image = $"{ImageRepo}@{DigestV1}",
+            mode = new { replicated = new { replicas = 1 } },
+            taskTemplate = new
+            {
+                placement = new { constraints = new[] { "node.id==node-mgr" } },
+                containerSpec = new
+                {
+                    mounts = new[]
+                    {
+                        new
+                        {
+                            type = "volume",
+                            source = "subpath-vol",
+                            target = "/data",
+                            readOnly = false,
+                            volumeOptions = new { noCopy = true, subpath = "app-subdir" }
+                        }
+                    }
+                }
+            }
+        });
+        Assert.Equal(HttpStatusCode.OK, create.StatusCode);
+        var created = (await create.Content.ReadFromJsonAsync<CreateServiceResponse>(JsonOptions))!;
+
+        var createdMount = Assert.Single(engine.GetServiceSpec(created.Id)!.TaskTemplate!.ContainerSpec!.Mounts!);
+        Assert.Equal("app-subdir", createdMount.VolumeOptions?.Subpath);
+        Assert.True(createdMount.VolumeOptions?.NoCopy);
+
+        // 2. Edit storage to relocate onto node-worker-1 and add a second volume: Subpath + NoCopy must remain intact.
+        var inspected = await client.GetFromJsonAsync<ServiceListItemResponse>(
+            $"/api/docker/service/{created.Id}?swarmId={SwarmId}", JsonOptions);
+        using var relocate = await client.PutAsJsonAsync(
+            $"/api/docker/service/{created.Id}/volumes?swarmId={SwarmId}&version={inspected!.Version}",
+            new
+            {
+                storageNodeId = "node-worker-1",
+                volumes = new[]
+                {
+                    new { volumeName = "subpath-vol", mountPath = "/data", readOnly = false },
+                    new { volumeName = "extra-vol", mountPath = "/extra", readOnly = false }
+                }
+            });
+        Assert.Equal(HttpStatusCode.OK, relocate.StatusCode);
+
+        var retainedMount = Assert.Single(
+            engine.GetServiceSpec(created.Id)!.TaskTemplate!.ContainerSpec!.Mounts!,
+            m => m.Source == "subpath-vol");
+        Assert.Equal("app-subdir", retainedMount.VolumeOptions?.Subpath);
+        Assert.True(retainedMount.VolumeOptions?.NoCopy);
+
+        // 3. Simulate Docker Swarm native rollback reverting the service spec back to node-mgr.
+        engine.SimulateNativeRollbackToPreviousSpec(created.Id);
+
+        // Removing the app must reconcile SQLite tracking back to node-mgr so detached deletion works via API.
+        using var remove = await client.DeleteAsync($"/api/docker/service/{created.Id}?swarmId={SwarmId}");
+        Assert.Equal(HttpStatusCode.NoContent, remove.StatusCode);
+
+        var volumes = await client.GetFromJsonAsync<SwarmVolumeResponse[]>(
+            $"/api/docker/volumes?swarmId={SwarmId}", JsonOptions);
+        var reconciledVol = Assert.Single(volumes!, v => v.Name == "subpath-vol");
+        Assert.Equal("node-mgr", reconciledVol.StorageNodeId);
+        Assert.Equal("manager-1", reconciledVol.StorageNodeHostname);
+        Assert.True(reconciledVol.CanDeleteViaApi);
+
+        using var deleteVol = await client.DeleteAsync($"/api/docker/volumes/subpath-vol?swarmId={SwarmId}");
+        Assert.Equal(HttpStatusCode.NoContent, deleteVol.StatusCode);
+    }
+
     private sealed class VolumeMockDockerEngine : IAsyncDisposable
     {
         private readonly WebApplication _app;
@@ -643,6 +731,21 @@ public sealed class VolumesApiTests
         public void SetUpdateState(string serviceId, string? updateState)
         {
             lock (_lock) _services[serviceId].UpdateState = updateState;
+        }
+
+        public void SimulateNativeRollbackToPreviousSpec(string serviceId)
+        {
+            lock (_lock)
+            {
+                var svc = _services[serviceId];
+                if (svc.PreviousSpec is null)
+                    throw new InvalidOperationException("No PreviousSpec available to roll back.");
+                var failed = svc.Spec;
+                svc.Spec = svc.PreviousSpec;
+                svc.PreviousSpec = failed;
+                svc.Version++;
+                svc.UpdateState = "rollback_completed";
+            }
         }
 
         public void AddExtraTask(object task)

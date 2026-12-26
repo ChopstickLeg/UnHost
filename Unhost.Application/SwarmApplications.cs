@@ -2918,6 +2918,7 @@ public sealed partial class SwarmApplications(
 
         if (target is not null && IsOwned(application, target))
         {
+            await RecordTrackedVolumesFromSpecAsync(application.SwarmId, application.Name, target.Spec, cancellation);
             try
             {
                 await docker.RemoveServiceAsync(target.Id, cancellation);

@@ -649,6 +649,11 @@ public sealed partial class SwarmApplications
             "Swarm update failed and triggered automatic rollback.");
 
         var state = live.UpdateStatus?.State;
+        if (state is "rollback_completed" or "rollback_paused")
+        {
+            await RecordTrackedVolumesFromSpecAsync(swarm, application.Name, live.Spec, CancellationToken.None);
+        }
+
         if (state == "rollback_completed")
         {
             if (HasCredentialLabelMismatch(swarm, application, live))

@@ -170,16 +170,60 @@ public static partial class ApplicationVolumes
 
     public static DockerMount[] MergeNonVolumeMounts(DockerMount[]? existingMounts, ValidatedVolumeMount[] volumes)
     {
-        var nonVolume = (existingMounts ?? [])
-            .Where(mount => mount is not null &&
-                mount.Type is not null &&
-                !string.Equals(mount.Type, "volume", StringComparison.OrdinalIgnoreCase))
-            .ToList();
+        var nonVolume = new List<DockerMount>();
+        var existingBySourceAndTarget = new Dictionary<(string Source, string Target), DockerMount>();
+        var existingBySource = new Dictionary<string, DockerMount>(StringComparer.Ordinal);
+        var duplicateSources = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var mount in existingMounts ?? [])
+        {
+            if (mount is null)
+                continue;
+
+            if (mount.Type is not null && !string.Equals(mount.Type, "volume", StringComparison.OrdinalIgnoreCase))
+            {
+                nonVolume.Add(mount);
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(mount.Source))
+            {
+                var source = mount.Source.Trim();
+                var target = string.IsNullOrWhiteSpace(mount.Target) ? string.Empty : NormalizeExistingMountTarget(mount.Target);
+                existingBySourceAndTarget.TryAdd((source, target), mount);
+                if (!existingBySource.TryAdd(source, mount))
+                    duplicateSources.Add(source);
+            }
+        }
 
         foreach (var volume in volumes)
-            nonVolume.Add(ToDockerMount(volume));
+        {
+            DockerMount? preserved = null;
+            if (!existingBySourceAndTarget.TryGetValue((volume.VolumeName, volume.MountPath), out preserved) &&
+                !duplicateSources.Contains(volume.VolumeName))
+            {
+                existingBySource.TryGetValue(volume.VolumeName, out preserved);
+            }
+
+            nonVolume.Add(preserved is not null
+                ? preserved with
+                {
+                    Type = "volume",
+                    Source = volume.VolumeName,
+                    Target = volume.MountPath,
+                    ReadOnly = volume.ReadOnly ? true : null
+                }
+                : ToDockerMount(volume));
+        }
 
         return nonVolume.ToArray();
+    }
+
+    private static string NormalizeExistingMountTarget(string rawTarget)
+    {
+        var trimmed = rawTarget.Trim();
+        var segments = trimmed.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return segments.Length == 0 ? trimmed : "/" + string.Join('/', segments);
     }
 
     public static string? ResolveRequestedStorageNodeId(string? explicitNodeId, string[]? placementConstraints)

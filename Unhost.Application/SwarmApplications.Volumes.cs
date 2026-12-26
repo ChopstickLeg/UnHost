@@ -119,6 +119,47 @@ public sealed partial class SwarmApplications
         foreach (var name in attachments.Keys) allNames.Add(name);
         foreach (var name in managerVolumesByName.Keys) allNames.Add(name);
 
+        // Reconcile tracked storage node locations whenever a live settled service's pinned node
+        // differs from SQLite (for example, after a Docker Swarm native rollback of a relocation).
+        if (volumeStore is not null)
+        {
+            var reconciledAny = false;
+            foreach (var service in services)
+            {
+                if (service.Spec.Name == SwarmIngress.IngressName &&
+                    service.Spec.Labels?.GetValueOrDefault(SwarmIngress.IngressOwnership) == swarm)
+                    continue;
+                if (service.UpdateStatus?.State is "updating" or "rollback_started")
+                    continue;
+
+                var livePinnedNodeId = ExtractPinnedNodeId(service.Spec.TaskTemplate?.Placement?.Constraints);
+                if (string.IsNullOrWhiteSpace(livePinnedNodeId))
+                    continue;
+
+                foreach (var mount in ApplicationVolumes.ExtractNamedVolumeMounts(service.Spec))
+                {
+                    if (trackedByName.TryGetValue(mount.VolumeName, out var existingTracked) &&
+                        !string.Equals(existingTracked.StorageNodeId, livePinnedNodeId, StringComparison.Ordinal))
+                    {
+                        var trackedEntity = await volumeStore.FindAsync(swarm, mount.VolumeName, cancellation);
+                        if (trackedEntity is not null)
+                        {
+                            trackedEntity.StorageNodeId = livePinnedNodeId;
+                            if (nodesById.TryGetValue(livePinnedNodeId, out var liveNode))
+                                trackedEntity.StorageNodeHostname = ApplicationVolumes.NodeDisplayHostname(liveNode);
+                            trackedEntity.LastApplicationName = service.Spec.Name;
+                            trackedEntity.UpdatedAt = NowMs();
+                            trackedByName[mount.VolumeName] = trackedEntity;
+                            reconciledAny = true;
+                        }
+                    }
+                }
+            }
+
+            if (reconciledAny)
+                await volumeStore.SaveAsync(cancellation);
+        }
+
         var results = new List<SwarmVolumeResponse>(allNames.Count);
         foreach (var name in allNames.OrderBy(n => n, StringComparer.Ordinal))
         {
@@ -529,6 +570,12 @@ public sealed partial class SwarmApplications
             if (validatedVolumes.Length > 0 && selectedNode is not null)
             {
                 await RecordTrackedVolumesAsync(swarm, service.Spec.Name!, validatedVolumes, selectedNode, CancellationToken.None);
+            }
+            else if (validatedVolumes.Length == 0)
+            {
+                // Reconcile any detached volumes against the settled pre-detach live spec so a prior
+                // Swarm native rollback cannot leave stale relocation metadata behind after detachment.
+                await RecordTrackedVolumesFromSpecAsync(swarm, service.Spec.Name!, current, CancellationToken.None);
             }
 
             if (hasEvictedSecrets || priorHold is not null)
