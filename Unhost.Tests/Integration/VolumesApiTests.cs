@@ -741,6 +741,35 @@ public sealed class VolumesApiTests
         var restoredTmpfs = Assert.Single(engine.GetServiceSpec(tmpfsApp.Id)!.TaskTemplate!.ContainerSpec!.Mounts!);
         Assert.Equal("/cache-v1", restoredTmpfs.Target);
 
+        // 2b. Replacing a tmpfs mount with a named volume at the same target (/cache-v1) must not collide on rollback=previous.
+        inspectedTmpfs = await client.GetFromJsonAsync<ServiceListItemResponse>(
+            $"/api/docker/service/{tmpfsApp.Id}?swarmId={SwarmId}", JsonOptions);
+        using var replaceWithNamedVol = await client.PostAsJsonAsync(
+            $"/api/docker/service/{tmpfsApp.Id}/update?swarmId={SwarmId}&version={inspectedTmpfs!.Version}",
+            new
+            {
+                taskTemplate = new
+                {
+                    placement = new { constraints = new[] { "node.id==node-mgr" } },
+                    containerSpec = new
+                    {
+                        mounts = new[] { new { type = "volume", source = "cache-vol", target = "/cache-v1", readOnly = false } }
+                    }
+                }
+            });
+        Assert.Equal(HttpStatusCode.OK, replaceWithNamedVol.StatusCode);
+
+        inspectedTmpfs = await client.GetFromJsonAsync<ServiceListItemResponse>(
+            $"/api/docker/service/{tmpfsApp.Id}?swarmId={SwarmId}", JsonOptions);
+        using var rollbackCollision = await client.PostAsJsonAsync(
+            $"/api/docker/service/{tmpfsApp.Id}/update?swarmId={SwarmId}&version={inspectedTmpfs!.Version}&rollback=previous",
+            new { });
+        Assert.Equal(HttpStatusCode.OK, rollbackCollision.StatusCode);
+        var dedupedMount = Assert.Single(engine.GetServiceSpec(tmpfsApp.Id)!.TaskTemplate!.ContainerSpec!.Mounts!);
+        Assert.Equal("volume", dedupedMount.Type);
+        Assert.Equal("cache-vol", dedupedMount.Source);
+        Assert.Equal("/cache-v1", dedupedMount.Target);
+
         // 3. Attaching storage to an app that has a node.hostname constraint must be rejected with 400.
         using var createHostPinned = await client.PostAsJsonAsync($"/api/docker/service?swarmId={SwarmId}", new
         {

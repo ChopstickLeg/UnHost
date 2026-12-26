@@ -219,7 +219,7 @@ public static partial class ApplicationVolumes
         return nonVolume.ToArray();
     }
 
-    private static string NormalizeExistingMountTarget(string rawTarget)
+    internal static string NormalizeExistingMountTarget(string rawTarget)
     {
         var trimmed = rawTarget.Trim();
         var segments = trimmed.Split('/', StringSplitOptions.RemoveEmptyEntries);

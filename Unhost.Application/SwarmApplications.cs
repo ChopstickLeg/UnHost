@@ -1032,8 +1032,14 @@ public sealed partial class SwarmApplications(
                     var liveNamedVolumeMounts = (current.TaskTemplate?.ContainerSpec?.Mounts ?? [])
                         .Where(m => m is not null && IsNamedVolumeMount(m))
                         .ToArray();
+                    var liveNamedVolumeTargets = liveNamedVolumeMounts
+                        .Where(m => !string.IsNullOrWhiteSpace(m.Target))
+                        .Select(m => ApplicationVolumes.NormalizeExistingMountTarget(m.Target!))
+                        .ToHashSet(StringComparer.Ordinal);
                     var previousNonVolumeMounts = (previousContainer.Mounts ?? [])
-                        .Where(m => m is not null && !IsNamedVolumeMount(m))
+                        .Where(m => m is not null && !IsNamedVolumeMount(m) &&
+                            (string.IsNullOrWhiteSpace(m.Target) ||
+                             !liveNamedVolumeTargets.Contains(ApplicationVolumes.NormalizeExistingMountTarget(m.Target!))))
                         .ToArray();
                     var restoredMounts = previousNonVolumeMounts.Length > 0 || liveNamedVolumeMounts.Length > 0
                         ? [.. previousNonVolumeMounts, .. liveNamedVolumeMounts]
