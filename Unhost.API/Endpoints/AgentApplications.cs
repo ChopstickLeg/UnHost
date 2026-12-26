@@ -30,6 +30,7 @@ internal static partial class Agents
         [property: FromServices] GitBuilds GitBuilds,
         [property: FromServices] IApplicationDeploymentStore DeploymentStore,
         [property: FromServices] DeploymentTrackingOptions DeploymentOptions,
+        [property: FromServices] ISwarmVolumeStore VolumeStore,
         [property: FromServices] ILogger<SwarmApplications> Logger,
         CancellationToken Cancellation);
 
@@ -72,6 +73,42 @@ internal static partial class Agents
             return RunApps(target, async (apps, swarm, ct) =>
                 TypedResults.Ok(await apps.UpdateEnvironmentAsync(swarm, id, version, request, ct)));
         });
+
+        group.MapPut("/docker/service/{id}/volumes", ([AsParameters] Target target, string id,
+            [FromQuery] ulong version, [FromBody] UpdateApplicationVolumesRequest request, HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return RunApps(target, async (apps, swarm, ct) =>
+                TypedResults.Ok(await apps.UpdateVolumesAsync(swarm, id, version, request, ct)));
+        });
+
+        group.MapGet("/docker/volumes", ([AsParameters] Target target, HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return RunApps(target, async (apps, swarm, ct) =>
+                TypedResults.Ok(await apps.ListVolumesAsync(swarm, ct)));
+        });
+
+        group.MapPost("/docker/volumes", ([AsParameters] Target target, [FromBody] CreateSwarmVolumeRequest request,
+            HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return RunApps(target, async (apps, swarm, ct) =>
+            {
+                var created = await apps.CreateVolumeAsync(swarm, request, ct);
+                return TypedResults.Created(
+                    $"/api/agents/{Uri.EscapeDataString(target.ClusterId)}/docker/volumes?swarmId={Uri.EscapeDataString(swarm)}",
+                    created);
+            });
+        });
+
+        group.MapDelete("/docker/volumes/{name}", ([AsParameters] Target target, string name,
+            [FromQuery] bool? forgetOnly) =>
+            RunApps(target, async (apps, swarm, ct) =>
+            {
+                await apps.RemoveVolumeAsync(swarm, name, forgetOnly == true, ct);
+                return TypedResults.NoContent();
+            }));
 
         group.MapPost("/docker/service/{id}/secrets", ([AsParameters] Target target, string id,
             [FromQuery] ulong version, [FromBody] CreateApplicationSecretRequest request, HttpContext context) =>
@@ -322,7 +359,8 @@ internal static partial class Agents
                 hasActiveGitBuild: target.GitBuildCoordinator.HasActiveBuild,
                 deploymentStore: target.DeploymentStore,
                 clusterId: target.ClusterId,
-                deploymentOptions: target.DeploymentOptions);
+                deploymentOptions: target.DeploymentOptions,
+                volumeStore: target.VolumeStore);
             await apps.CheckClusterAsync(target.SwarmId, target.Cancellation);
 
             var routes = new IngressRoutes(

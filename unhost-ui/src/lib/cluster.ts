@@ -2,7 +2,7 @@ import { request } from './auth'
 
 type EngineState = 'disconnected' | 'incompatible' | 'unavailable' | 'standalone' | 'manager' | 'worker'
 
-interface ClusterNode {
+export interface ClusterNode {
   id: string
   hostname: string
   role: string

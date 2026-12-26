@@ -52,6 +52,8 @@ public sealed class GitBuildExecutionPlan
     public ulong? NewApplicationReplicas { get; init; }
     public EnvironmentVariableInput[]? InitialEnvironmentVariables { get; init; }
     public InitialSecretInput[]? InitialSecrets { get; set; }
+    public string? InitialStorageNodeId { get; init; }
+    public VolumeMountInput[]? InitialVolumes { get; init; }
     public required NormalizedGitRepository Repository { get; init; }
     public required string GitRef { get; init; }
     public required string DockerfilePath { get; init; }
@@ -432,7 +434,9 @@ public sealed class GitBuildCoordinator : IDisposable
                     Replicated = new DockerReplicatedService { Replicas = plan.NewApplicationReplicas ?? 1 }
                 },
                 EnvironmentVariables = plan.InitialEnvironmentVariables,
-                Secrets = plan.InitialSecrets
+                Secrets = plan.InitialSecrets,
+                StorageNodeId = plan.InitialStorageNodeId,
+                Volumes = plan.InitialVolumes
             };
 
             var created = await apps.CreateAsync(

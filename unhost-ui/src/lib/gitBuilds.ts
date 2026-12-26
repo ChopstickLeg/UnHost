@@ -1,5 +1,6 @@
 import { request } from './auth'
 import { ApplicationRequestError, type ApplicationKind, type EnvironmentVariable, type InitialSecret } from './applications'
+import type { VolumeMountInput } from './volumes'
 import { swarmRequest, type SwarmTarget } from './target'
 
 export interface BuilderStatus {
@@ -90,6 +91,8 @@ export interface CreateGitApplicationInput {
   gitToken?: string | null
   environmentVariables?: EnvironmentVariable[]
   secrets?: InitialSecret[]
+  storageNodeId?: string | null
+  volumes?: VolumeMountInput[]
 }
 
 export interface UpsertApplicationGitSourceInput {
@@ -231,6 +234,14 @@ export async function deployGitApplication(
       name: secret.name,
       value: secret.value,
       ...(secret.target ? { target: secret.target } : {}),
+    }))
+  }
+  if (input.volumes?.length) {
+    body.storageNodeId = input.storageNodeId ?? null
+    body.volumes = input.volumes.map(volume => ({
+      volumeName: volume.volumeName,
+      mountPath: volume.mountPath,
+      readOnly: Boolean(volume.readOnly),
     }))
   }
 

@@ -196,7 +196,8 @@ builder.Services.AddScoped(sp => new SwarmApplications(
     hasActiveGitBuild: sp.GetRequiredService<GitBuildCoordinator>().HasActiveBuild,
     deploymentStore: sp.GetRequiredService<IApplicationDeploymentStore>(),
     clusterId: null,
-    deploymentOptions: sp.GetRequiredService<DeploymentTrackingOptions>()));
+    deploymentOptions: sp.GetRequiredService<DeploymentTrackingOptions>(),
+    volumeStore: sp.GetRequiredService<ISwarmVolumeStore>()));
 builder.Services.AddSingleton<ApplicationMutationGate>();
 builder.Services.AddHostedService<SwarmApplicationReconciler>();
 builder.Services.AddHostedService<DeploymentRolloutMonitor>();

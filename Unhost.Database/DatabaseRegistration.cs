@@ -23,6 +23,7 @@ public static class DatabaseRegistration
         services.AddScoped<IRegistryCredentialStore, RegistryCredentialStore>();
         services.AddScoped<IGitBuildStore, GitBuildStore>();
         services.AddScoped<IApplicationDeploymentStore, ApplicationDeploymentStore>();
+        services.AddScoped<ISwarmVolumeStore, SwarmVolumeStore>();
         return connectionString;
     }
 }

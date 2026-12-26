@@ -580,17 +580,18 @@ public sealed partial class SwarmApplications
             return;
 
         string? failureReason = null;
+        var storageWaitingReason = await GetStorageWaitingReasonAsync(swarm, live.Spec, tasks, cancellation);
         if (effectiveUpdateState is "paused" or "rollback_paused")
         {
-            failureReason = BuildFailureReason(live, activeSlotFailures, "Swarm paused the update due to a rollout or readiness failure.");
+            failureReason = storageWaitingReason ?? BuildFailureReason(live, activeSlotFailures, "Swarm paused the update due to a rollout or readiness failure.");
         }
         else if (desiredReplicas > 0 && convergedSlots < desiredReplicas && activeSlotFailures.Length >= 2)
         {
-            failureReason = BuildFailureReason(live, activeSlotFailures, "Replacement tasks failed readiness checks.");
+            failureReason = storageWaitingReason ?? BuildFailureReason(live, activeSlotFailures, "Replacement tasks failed readiness checks.");
         }
         else if (ageMs >= (long)DeploymentOptions.RolloutTimeout.TotalMilliseconds)
         {
-            failureReason = BuildTimeoutFailureReason(
+            failureReason = storageWaitingReason ?? BuildTimeoutFailureReason(
                 activeSlotFailures,
                 $"Rollout timed out after {(int)DeploymentOptions.RolloutTimeout.TotalSeconds}s waiting for tasks to become ready.");
         }
@@ -598,7 +599,35 @@ public sealed partial class SwarmApplications
         if (failureReason is null)
             return;
 
+        if (storageWaitingReason is not null)
+        {
+            // Keep the service pinned on its storage node instead of rolling back onto an unavailable node.
+            deployment.Status = "failed";
+            deployment.FailureReason = storageWaitingReason;
+            deployment.RecoveryStatus = "skipped";
+            deployment.RecoveryMessage = "Automatic recovery was skipped because the pinned storage node is unavailable. The application remains pinned to protect its local volume data.";
+            deployment.FinishedAt = now;
+            await deploymentStore!.SaveAsync(CancellationToken.None);
+            return;
+        }
+
         await TriggerAutomaticRecoveryAsync(swarm, application, live, swarmSecrets, deployment, failureReason, logger, cancellation);
+    }
+
+    private async Task<string?> GetStorageWaitingReasonAsync(
+        string swarm,
+        DockerServiceSpec spec,
+        DockerSwarmTask[] tasks,
+        CancellationToken cancellation)
+    {
+        var hasVolumes = ApplicationVolumes.ExtractNamedVolumeMounts(spec).Length > 0;
+        var pinnedNodeId = ExtractPinnedNodeId(spec.TaskTemplate?.Placement?.Constraints);
+        if (!hasVolumes || string.IsNullOrWhiteSpace(pinnedNodeId))
+            return null;
+
+        var (nodes, tracked) = await LoadStorageContextIfNeededAsync(swarm, needed: true, cancellation);
+        var storage = ApplicationVolumes.DescribeStorage(spec, nodes, tracked, tasks);
+        return storage?.WaitingReason;
     }
 
     private async Task HandleSwarmNativeRollbackAsync(

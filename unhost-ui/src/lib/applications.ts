@@ -1,6 +1,7 @@
 import { request } from './auth'
 import { isApplicationDeployment, type ApplicationDeployment } from './deployments'
 import { isApplicationGitSource, type ApplicationGitSource } from './gitBuilds'
+import { isApplicationStorage, type ApplicationStorage, type VolumeMountInput } from './volumes'
 import { swarmRequest, type SwarmTarget } from '@/lib/target'
 
 export type ApplicationKind = 'web' | 'worker'
@@ -68,6 +69,7 @@ export interface Application {
   gitSource?: ApplicationGitSource | null
   latestDeployment?: ApplicationDeployment | null
   lastWorkingDeployment?: ApplicationDeployment | null
+  storage?: ApplicationStorage | null
 }
 
 interface Deployment {
@@ -78,6 +80,8 @@ interface Deployment {
   registryCredentialId?: string | null
   environmentVariables?: EnvironmentVariable[]
   secrets?: InitialSecret[]
+  storageNodeId?: string | null
+  volumes?: VolumeMountInput[]
 }
 
 export type LogEvent =
@@ -157,6 +161,7 @@ function isApplication(value: unknown): value is Application {
     (value.gitSource === undefined || value.gitSource === null || isApplicationGitSource(value.gitSource)) &&
     (value.latestDeployment === undefined || value.latestDeployment === null || isApplicationDeployment(value.latestDeployment)) &&
     (value.lastWorkingDeployment === undefined || value.lastWorkingDeployment === null || isApplicationDeployment(value.lastWorkingDeployment)) &&
+    (value.storage === undefined || value.storage === null || isApplicationStorage(value.storage)) &&
     isReplicaCount(value.desiredReplicas) && isReplicaCount(value.runningReplicas) &&
     isNullableString(value.rolloutStatus) && isNullableString(value.rolloutMessage) &&
     (value.taskErrors === null || (Array.isArray(value.taskErrors) && value.taskErrors.every(isTaskError)))
@@ -224,7 +229,7 @@ export async function inspectApplication(swarmId: SwarmTarget, id: string, signa
 }
 
 export async function deployApplication(swarmId: SwarmTarget, deployment: Deployment): Promise<string> {
-  const { name, kind, image, replicas, registryCredentialId, environmentVariables, secrets } = deployment
+  const { name, kind, image, replicas, registryCredentialId, environmentVariables, secrets, storageNodeId, volumes } = deployment
   const body: Record<string, unknown> = {
     name, kind, image, mode: { replicated: { replicas } },
   }
@@ -239,6 +244,14 @@ export async function deployApplication(swarmId: SwarmTarget, deployment: Deploy
       name: secret.name,
       value: secret.value,
       ...(secret.target ? { target: secret.target } : {}),
+    }))
+  }
+  if (volumes && volumes.length > 0) {
+    body.storageNodeId = storageNodeId ?? null
+    body.volumes = volumes.map(volume => ({
+      volumeName: volume.volumeName,
+      mountPath: volume.mountPath,
+      readOnly: Boolean(volume.readOnly),
     }))
   }
   const response = await applicationRequest('service', swarmId, postJson(body))

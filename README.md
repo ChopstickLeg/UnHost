@@ -233,6 +233,20 @@ UnHost persists every deployment attempt in SQLite across restarts, recording th
   - `UnHost__Deployments__RolloutTimeoutSeconds`: rollout readiness timeout before marking failed and attempting recovery (default `120`).
   - `UnHost__Deployments__RecoveryTimeoutSeconds`: timeout for verifying automatic recovery convergence (default `120`).
 
+## Node-local application volumes
+
+UnHost lets operators create or attach one or more Docker named volumes per application and pin the application to the Swarm node holding its data with a hard `node.id==<nodeId>` placement constraint.
+
+- **Single writer & `stop-first`:** Applications with writable local named volumes run at most `1` replica and automatically enforce `stop-first` (`Parallelism = 1`) on both updates and rollbacks so the old writer stops before a replacement starts.
+- **Retention & separate deletion:** Volume data survives task replacement, image rollbacks, volume detachment, and application removal. Deleting a volume is a separate confirmed action (`DELETE /api/docker/volumes/{name}?swarmId=<id>`) and is blocked while any Swarm service mounts it.
+- **Unavailable storage node:** If the pinned storage node is down, drained, paused, or removed from the Swarm, the application stays pinned in a `waiting` state with an explicit explanation instead of starting with an empty volume on another node.
+- **Endpoints** (pass `?swarmId=<id>`, or prefix with `/api/agents/{clusterId}` for remote Swarms):
+  - `POST /api/docker/service?swarmId=<id>` and `POST /api/docker/git-builds/deploy?swarmId=<id>` accept optional `storageNodeId` and `volumes` (`[{"volumeName":"app-data","mountPath":"/data","readOnly":false}]`).
+  - `PUT /api/docker/service/{id}/volumes?swarmId=<id>&version=<index>` attaches, updates, detaches (`{"volumes":[]}`), or reattaches an application's named volumes onto a selected storage node.
+  - `GET /api/docker/volumes?swarmId=<id>`, `POST /api/docker/volumes?swarmId=<id>`, and `DELETE /api/docker/volumes/{name}?swarmId=<id>` list, create, and separately delete detached volumes.
+
+See [docs/local-volumes.md](docs/local-volumes.md) for the complete backup, restore onto another node, and reattachment runbook.
+
 ## Add a database migration
 
 From the repository root, restore the pinned EF Core CLI and scaffold a migration after changing the Unhost.Database model:

@@ -18,6 +18,7 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
     public DbSet<ApplicationGitSource> ApplicationGitSources => Set<ApplicationGitSource>();
     public DbSet<GitBuild> GitBuilds => Set<GitBuild>();
     public DbSet<ApplicationDeployment> ApplicationDeployments => Set<ApplicationDeployment>();
+    public DbSet<SwarmVolume> SwarmVolumes => Set<SwarmVolume>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -118,6 +119,14 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
             deployment.HasIndex(x => new { x.SwarmId, x.ApplicationName, x.ConfigVersion }).IsUnique();
             deployment.HasIndex(x => new { x.SwarmId, x.ApplicationName, x.Status, x.ConfigVersion });
             deployment.HasIndex(x => new { x.Status, x.RecoveryStatus });
+        });
+
+        modelBuilder.Entity<SwarmVolume>(volume =>
+        {
+            volume.ToTable("SwarmVolumes");
+            volume.HasKey(x => new { x.SwarmId, x.Name });
+            volume.HasOne<LocalSwarm>().WithMany().HasForeignKey(x => x.SwarmId).OnDelete(DeleteBehavior.NoAction);
+            volume.HasIndex(x => new { x.SwarmId, x.StorageNodeId });
         });
     }
 }

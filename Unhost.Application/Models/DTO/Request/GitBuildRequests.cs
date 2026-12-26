@@ -13,7 +13,9 @@ public sealed record CreateGitApplicationRequest(
     string? GitUsername = null,
     string? GitToken = null,
     EnvironmentVariableInput[]? EnvironmentVariables = null,
-    InitialSecretInput[]? Secrets = null)
+    InitialSecretInput[]? Secrets = null,
+    string? StorageNodeId = null,
+    VolumeMountInput[]? Volumes = null)
 {
     public override string ToString() => nameof(CreateGitApplicationRequest);
 }

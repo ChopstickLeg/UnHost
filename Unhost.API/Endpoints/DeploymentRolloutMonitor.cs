@@ -101,6 +101,7 @@ internal sealed class DeploymentRolloutMonitor(
                 var registries = scope.ServiceProvider.GetRequiredService<RegistryCredentials>();
                 var gitBuildStore = scope.ServiceProvider.GetRequiredService<IGitBuildStore>();
                 var coordinator = scope.ServiceProvider.GetRequiredService<GitBuildCoordinator>();
+                var volumeStore = scope.ServiceProvider.GetRequiredService<ISwarmVolumeStore>();
 
                 var info = await session.Docker.GetInfoAsync(stoppingToken);
                 if (info.Swarm is not { LocalNodeState: "active", ControlAvailable: true })
@@ -122,7 +123,8 @@ internal sealed class DeploymentRolloutMonitor(
                     hasActiveGitBuild: coordinator.HasActiveBuild,
                     deploymentStore: deploymentStore,
                     clusterId: session.ClusterId,
-                    deploymentOptions: options);
+                    deploymentOptions: options,
+                    volumeStore: volumeStore);
                 await apps.ReconcileDeploymentsAsync(logger, stoppingToken, expectedSwarmId: swarm.Id);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)

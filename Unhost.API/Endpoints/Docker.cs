@@ -63,6 +63,10 @@ public static class Docker
         applications.MapPost("/service", CreateService);
         applications.MapPost("/service/{id}/update", ModifyService);
         applications.MapPut("/service/{id}/env", UpdateEnvironment);
+        applications.MapPut("/service/{id}/volumes", UpdateVolumes);
+        applications.MapGet("/volumes", ListVolumes);
+        applications.MapPost("/volumes", CreateVolume);
+        applications.MapDelete("/volumes/{name}", RemoveVolume);
         applications.MapPost("/service/{id}/secrets", CreateSecret);
         applications.MapPost("/service/{id}/secrets/{secretName}/rotate", RotateSecret);
         applications.MapDelete("/service/{id}/secrets/{secretName}", RemoveSecret);
@@ -160,6 +164,37 @@ public static class Docker
     {
         context.Response.Headers.CacheControl = "no-store";
         return TypedResults.Ok(await applications.UpdateEnvironmentAsync(SelectedSwarm(context), id, version, request, cancellation));
+    }
+
+    private static async Task<IResult> UpdateVolumes(string id, [FromQuery] ulong version,
+        [FromBody] UpdateApplicationVolumesRequest request, [FromServices] SwarmApplications applications,
+        HttpContext context, CancellationToken cancellation)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        return TypedResults.Ok(await applications.UpdateVolumesAsync(SelectedSwarm(context), id, version, request, cancellation));
+    }
+
+    private static async Task<IResult> ListVolumes([FromServices] SwarmApplications applications,
+        HttpContext context, CancellationToken cancellation)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        return TypedResults.Ok(await applications.ListVolumesAsync(SelectedSwarm(context), cancellation));
+    }
+
+    private static async Task<IResult> CreateVolume([FromBody] CreateSwarmVolumeRequest request,
+        [FromServices] SwarmApplications applications, HttpContext context, CancellationToken cancellation)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var swarm = SelectedSwarm(context);
+        var created = await applications.CreateVolumeAsync(swarm, request, cancellation);
+        return TypedResults.Created($"/api/docker/volumes?swarmId={Uri.EscapeDataString(swarm)}", created);
+    }
+
+    private static async Task<IResult> RemoveVolume(string name, [FromQuery] bool? forgetOnly,
+        [FromServices] SwarmApplications applications, HttpContext context, CancellationToken cancellation)
+    {
+        await applications.RemoveVolumeAsync(SelectedSwarm(context), name, forgetOnly == true, cancellation);
+        return TypedResults.NoContent();
     }
 
     private static async Task<IResult> CreateSecret(string id, [FromQuery] ulong version,

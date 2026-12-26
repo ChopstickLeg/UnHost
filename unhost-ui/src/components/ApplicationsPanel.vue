@@ -6,6 +6,8 @@ import ApplicationLogs from './ApplicationLogs.vue'
 import ApplicationSettings from './ApplicationSettings.vue'
 import ApplicationDeployments from './ApplicationDeployments.vue'
 import ApplicationGitBuild from './ApplicationGitBuild.vue'
+import ApplicationStorage from './ApplicationStorage.vue'
+import ClusterVolumesPanel from './ClusterVolumesPanel.vue'
 import GitBuildProgress from './GitBuildProgress.vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -16,12 +18,13 @@ import {
 } from '@/lib/applications'
 import type { Application, ApplicationKind, EnvironmentVariable, InitialSecret } from '@/lib/applications'
 import { copyText } from '@/lib/clipboard'
-import type { LocalCluster } from '@/lib/cluster'
+import { getCluster, type ClusterNode, type LocalCluster } from '@/lib/cluster'
 import {
   cancelGitBuild, deployGitApplication, getBuilderStatus, getGitBuild, streamGitBuild,
   type BuilderStatus, type GitBuild,
 } from '@/lib/gitBuilds'
 import { listRegistries, type RegistryCredential } from '@/lib/registries'
+import { listSwarmVolumes, type SwarmVolume, type VolumeMountInput } from '@/lib/volumes'
 
 const props = defineProps<{ swarmId: SwarmTarget; cluster: LocalCluster | null }>()
 const applications = ref<Application[]>([])
@@ -58,10 +61,27 @@ const kind = ref<ApplicationKind>('web')
 const replicas = ref<string | number>(1)
 interface DraftDeployEnv { id: number; name: string; value: string }
 interface DraftDeploySecret { id: number; name: string; target: string; value: string; multiline: boolean }
+interface DraftDeployVolume { id: number; volumeName: string; mountPath: string; readOnly: boolean }
 let nextDeployRowId = 1
 const deploySettingsOpen = ref(false)
 const deployEnvRows = ref<DraftDeployEnv[]>([])
 const deploySecretRows = ref<DraftDeploySecret[]>([])
+const deployStorageOpen = ref(false)
+const deployStorageNodeId = ref('')
+const deployVolumeRows = ref<DraftDeployVolume[]>([])
+const remoteNodes = ref<ClusterNode[]>([])
+const clusterVolumes = ref<SwarmVolume[]>([])
+const volumesLoading = ref(false)
+const volumesError = ref('')
+const clusterNodes = computed<ClusterNode[]>(() => props.cluster?.nodes ?? remoteNodes.value)
+const detachedVolumes = computed(() => clusterVolumes.value.filter(v => !v.attachedServiceId))
+const deployHasWritableVolume = computed(() =>
+  deployVolumeRows.value.some(row => (row.volumeName.trim() || row.mountPath.trim()) && !row.readOnly),
+)
+const configuredInitialStorageLabel = computed(() => {
+  const count = deployVolumeRows.value.filter(row => row.volumeName.trim() || row.mountPath.trim()).length
+  return count > 0 ? ` (${count} ${count === 1 ? 'volume' : 'volumes'} configured)` : ''
+})
 const desired = ref<string | number>('')
 const updateOpen = ref(false)
 const updateImage = ref('')
@@ -89,6 +109,7 @@ const hasLiveService = computed(() => {
 let listRequest: AbortController | undefined
 let inspectRequest: AbortController | undefined
 let registriesRequest: AbortController | undefined
+let volumesRequest: AbortController | undefined
 let deployBuildStream: AbortController | undefined
 let deployBuilderRequest: AbortController | undefined
 let active = true
@@ -116,6 +137,7 @@ function replicaCount(value: string | number) {
 function isTransitioning(application: Application) {
   return (
     application.rolloutStatus === 'deploying' ||
+    application.rolloutStatus === 'waiting' ||
     application.rolloutStatus === 'updating' ||
     application.rolloutStatus === 'rollback_started' ||
     application.latestDeployment?.status === 'deploying' ||
@@ -252,11 +274,45 @@ function clearSelection() {
   clearCopiedState()
 }
 
+async function refreshVolumes(silent = false) {
+  volumesRequest?.abort()
+  const request = new AbortController()
+  volumesRequest = request
+  if (!silent) volumesLoading.value = true
+  volumesError.value = ''
+  try {
+    const items = await listSwarmVolumes(props.swarmId, request.signal)
+    if (!request.signal.aborted && active) clusterVolumes.value = items
+  } catch (cause) {
+    if (!request.signal.aborted && active) volumesError.value = message(cause)
+  } finally {
+    if (volumesRequest === request) volumesLoading.value = false
+  }
+}
+
+async function refreshRemoteClusterNodes() {
+  if (props.cluster !== null || typeof props.swarmId === 'string') {
+    remoteNodes.value = []
+    return
+  }
+  try {
+    const remote = await getCluster(props.swarmId.agent)
+    if (active) remoteNodes.value = remote.nodes
+  } catch {
+    // Non-fatal: node dropdown still renders any existing storage node IDs.
+  }
+}
+
 async function refresh(silent = false) {
   clearTimeout(pollTimer)
   pollTimer = undefined
   try {
-    await Promise.all([refreshList(silent), selectedId.value ? inspect(selectedId.value, silent) : undefined])
+    await Promise.all([
+      refreshList(silent),
+      refreshVolumes(silent),
+      selectedId.value ? inspect(selectedId.value, silent) : undefined,
+      !silent && props.cluster === null ? refreshRemoteClusterNodes() : undefined,
+    ])
   } finally {
     schedulePoll()
   }
@@ -321,6 +377,45 @@ function toggleDeployOpen() {
   if (!deployOpen.value) {
     clearDeploySecrets()
     deploySettingsOpen.value = false
+    deployStorageOpen.value = false
+  }
+}
+
+function defaultStorageNodeId() {
+  const readyActive = clusterNodes.value.find(
+    node => node.readiness.toLowerCase() === 'ready' && node.availability.toLowerCase() === 'active',
+  )
+  return readyActive?.id ?? clusterNodes.value[0]?.id ?? ''
+}
+
+function toggleDeployStorage() {
+  deployStorageOpen.value = !deployStorageOpen.value
+  if (deployStorageOpen.value && !deployVolumeRows.value.length) {
+    addDeployVolumeRow()
+  }
+}
+
+function addDeployVolumeRow() {
+  deployVolumeRows.value.push({ id: nextDeployRowId++, volumeName: '', mountPath: deployVolumeRows.value.length === 0 ? '/data' : '', readOnly: false })
+  if (!deployStorageNodeId.value) {
+    deployStorageNodeId.value = defaultStorageNodeId()
+  }
+  const currentReplicas = replicaCount(replicas.value)
+  if (currentReplicas !== null && currentReplicas > 1) {
+    replicas.value = 1
+  }
+}
+
+function removeDeployVolumeRow(id: number) {
+  deployVolumeRows.value = deployVolumeRows.value.filter(row => row.id !== id)
+}
+
+function onDeployVolumeNameChanged(row: DraftDeployVolume) {
+  const match = detachedVolumes.value.find(v => v.name === row.volumeName.trim())
+  if (match?.storageNodeId && clusterNodes.value.some(n => n.id === match.storageNodeId)) {
+    if (!deployStorageNodeId.value || deployVolumeRows.value.length === 1) {
+      deployStorageNodeId.value = match.storageNodeId
+    }
   }
 }
 
@@ -355,6 +450,7 @@ onBeforeUnmount(() => {
   listRequest?.abort()
   inspectRequest?.abort()
   registriesRequest?.abort()
+  volumesRequest?.abort()
   deployBuildStream?.abort()
   deployBuilderRequest?.abort()
 })
@@ -428,6 +524,38 @@ async function deploy() {
     })
   }
 
+  const initialVolumes: VolumeMountInput[] = []
+  const seenVolumeNames = new Set<string>()
+  const seenMountPaths = new Set<string>()
+  for (const row of deployVolumeRows.value) {
+    const trimmedName = row.volumeName.trim()
+    const trimmedPath = row.mountPath.trim()
+    if (!trimmedName && !trimmedPath) continue
+    if (!trimmedName || !trimmedPath) {
+      deployError.value = 'Every attached volume needs both a named volume and a container mount path.'
+      return
+    }
+    if (seenVolumeNames.has(trimmedName)) {
+      deployError.value = `Duplicate volume name '${trimmedName}'.`
+      return
+    }
+    if (seenMountPaths.has(trimmedPath)) {
+      deployError.value = `Duplicate mount path '${trimmedPath}'.`
+      return
+    }
+    seenVolumeNames.add(trimmedName)
+    seenMountPaths.add(trimmedPath)
+    initialVolumes.push({ volumeName: trimmedName, mountPath: trimmedPath, readOnly: row.readOnly })
+  }
+  if (initialVolumes.length > 0 && !deployStorageNodeId.value) {
+    deployError.value = 'Select the Swarm storage node holding the named volume data.'
+    return
+  }
+  if (initialVolumes.some(v => !v.readOnly) && count > 1) {
+    deployError.value = 'Writable local named volumes require at most 1 replica.'
+    return
+  }
+
   deploying.value = true
   try {
     if (deploySourceMode.value === 'git') {
@@ -445,6 +573,7 @@ async function deploy() {
         gitToken: gitToken.value || null,
         ...(initialEnv.length ? { environmentVariables: initialEnv } : {}),
         ...(initialSecrets.length ? { secrets: initialSecrets } : {}),
+        ...(initialVolumes.length ? { storageNodeId: deployStorageNodeId.value, volumes: initialVolumes } : {}),
       })
       if (!active) return
       deployGitBuild.value = started
@@ -461,6 +590,7 @@ async function deploy() {
       registryCredentialId: registryCredentialId.value || null,
       ...(initialEnv.length ? { environmentVariables: initialEnv } : {}),
       ...(initialSecrets.length ? { secrets: initialSecrets } : {}),
+      ...(initialVolumes.length ? { storageNodeId: deployStorageNodeId.value, volumes: initialVolumes } : {}),
     })
     if (!active) return
     name.value = ''
@@ -468,10 +598,13 @@ async function deploy() {
     registryCredentialId.value = ''
     replicas.value = 1
     deployEnvRows.value = []
+    deployVolumeRows.value = []
+    deployStorageNodeId.value = ''
+    deployStorageOpen.value = false
     clearDeploySecrets()
     deploySettingsOpen.value = false
     deployOpen.value = false
-    await Promise.all([refreshList(), inspect(id)])
+    await Promise.all([refreshList(), refreshVolumes(), inspect(id)])
     await nextTick()
     document.getElementById('selected-application')?.focus()
   } catch (cause) {
@@ -571,14 +704,17 @@ async function finishNewGitBuildDeploy(completed: GitBuild) {
   registryCredentialId.value = ''
   replicas.value = 1
   deployEnvRows.value = []
+  deployVolumeRows.value = []
+  deployStorageNodeId.value = ''
+  deployStorageOpen.value = false
   clearDeploySecrets()
   deploySettingsOpen.value = false
   deployOpen.value = false
   deployGitBuild.value = null
   if (completed.serviceId) {
-    await Promise.all([refreshList(), inspect(completed.serviceId)])
+    await Promise.all([refreshList(), refreshVolumes(), inspect(completed.serviceId)])
   } else {
-    await refreshList()
+    await Promise.all([refreshList(), refreshVolumes()])
   }
   await nextTick()
   document.getElementById('selected-application')?.focus()
@@ -805,7 +941,7 @@ function statusColor(status: string | null) {
           </div>
           <div class="space-y-2">
             <Label for="application-replicas">Replicas</Label>
-            <Input id="application-replicas" v-model="replicas" type="number" min="0" step="1" required
+            <Input id="application-replicas" v-model="replicas" type="number" min="0" :max="deployHasWritableVolume ? 1 : undefined" step="1" required
               class="tabular-nums" :disabled="busy" />
           </div>
         </div>
@@ -864,6 +1000,90 @@ function statusColor(status: string | null) {
             <span>Could not load saved registries: {{ registriesError }}</span>
             <button type="button" class="underline hover:text-foreground" @click="refreshRegistries">Retry</button>
           </p>
+        </div>
+        <div class="space-y-3 border-t border-border pt-3">
+          <button type="button" :aria-expanded="deployStorageOpen" :disabled="busy"
+            class="text-sm font-medium text-muted-foreground underline hover:text-foreground"
+            @click="toggleDeployStorage">
+            {{ deployStorageOpen ? 'Hide local storage volumes' : `Attach local storage volumes${configuredInitialStorageLabel || ' (optional)'}` }}
+          </button>
+          <div v-if="deployStorageOpen" class="space-y-4 rounded-lg border border-border bg-muted/20 p-4">
+            <div class="space-y-1.5 sm:max-w-md">
+              <Label for="deploy-storage-node" class="text-xs">Storage node (hard placement constraint)</Label>
+              <select
+                id="deploy-storage-node"
+                v-model="deployStorageNodeId"
+                :disabled="busy"
+                class="h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm text-foreground shadow-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-60"
+              >
+                <option value="">Select a Swarm node…</option>
+                <option v-for="node in clusterNodes" :key="node.id" :value="node.id">
+                  {{ node.hostname }} ({{ node.role }} · {{ node.readiness }} / {{ node.availability }})
+                </option>
+              </select>
+              <p class="text-xs text-muted-foreground">
+                Pins the application to this node so Swarm never starts it with an empty replacement volume elsewhere.
+              </p>
+            </div>
+            <div class="space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-xs font-medium">Named volumes</span>
+                <Button type="button" variant="outline" size="sm" :disabled="busy" @click="addDeployVolumeRow">
+                  <Plus aria-hidden="true" /> Add volume
+                </Button>
+              </div>
+              <datalist id="deploy-existing-volumes">
+                <option v-for="vol in detachedVolumes" :key="vol.name" :value="vol.name">
+                  {{ vol.storageNodeHostname ? `${vol.name} (${vol.storageNodeHostname})` : vol.name }}
+                </option>
+              </datalist>
+              <div
+                v-for="(row, index) in deployVolumeRows"
+                :key="row.id"
+                class="grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto_auto] sm:items-end"
+              >
+                <div class="space-y-1">
+                  <Label :for="`deploy-vol-name-${row.id}`" class="text-xs">Named volume</Label>
+                  <Input
+                    :id="`deploy-vol-name-${row.id}`"
+                    v-model="row.volumeName"
+                    list="deploy-existing-volumes"
+                    class="font-mono text-xs"
+                    placeholder="app-data"
+                    :disabled="busy"
+                    @change="onDeployVolumeNameChanged(row)"
+                  />
+                </div>
+                <div class="space-y-1">
+                  <Label :for="`deploy-vol-path-${row.id}`" class="text-xs">Mount path</Label>
+                  <Input
+                    :id="`deploy-vol-path-${row.id}`"
+                    v-model="row.mountPath"
+                    class="font-mono text-xs"
+                    placeholder="/data"
+                    :disabled="busy"
+                  />
+                </div>
+                <label class="flex h-9 items-center gap-1.5 text-xs text-muted-foreground">
+                  <input v-model="row.readOnly" type="checkbox" :disabled="busy" class="rounded border-input" />
+                  Read-only
+                </label>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  :aria-label="`Remove initial volume ${row.volumeName || index + 1}`"
+                  :disabled="busy"
+                  @click="removeDeployVolumeRow(row.id)"
+                >
+                  <Trash2 aria-hidden="true" />
+                </Button>
+              </div>
+              <p v-if="deployHasWritableVolume" class="text-xs text-muted-foreground">
+                Apps with writable local volumes run at most 1 replica and stop the old task before starting a replacement.
+              </p>
+            </div>
+          </div>
         </div>
         <div class="space-y-3 border-t border-border pt-3">
           <button type="button" :aria-expanded="deploySettingsOpen" :disabled="busy"
@@ -1035,9 +1255,10 @@ function statusColor(status: string | null) {
             <div class="flex flex-wrap items-center gap-2">
               <form v-if="hasLiveService" aria-label="Scale application" class="flex flex-wrap items-center gap-2" @submit.prevent="mutate('scale')">
                 <Label for="desired-replicas">Replicas</Label>
-                <Input id="desired-replicas" v-model="desired" type="number" min="0" step="1" required
+                <Input id="desired-replicas" v-model="desired" type="number" min="0" :max="selected.storage?.singleWriterEnforced ? 1 : undefined" step="1" required
                   class="w-20 tabular-nums" :disabled="busy || inspecting" />
                 <Button type="submit" variant="outline" :disabled="busy || inspecting">Scale</Button>
+                <span v-if="selected.storage?.singleWriterEnforced" class="text-xs text-muted-foreground">Max 1 (local volume)</span>
               </form>
               <Button v-if="hasLiveService" variant="outline" :disabled="busy || inspecting" @click="mutate('restart')">
                 {{ retryingRestart ? 'Retry restart' : 'Restart' }}
@@ -1085,12 +1306,25 @@ function statusColor(status: string | null) {
               </div>
             </form>
             <div v-if="confirming" class="flex flex-wrap items-center gap-2">
-              <p class="text-sm break-all text-muted-foreground">Remove {{ selected.name }} from this Swarm cluster?</p>
+              <p class="text-sm break-all text-muted-foreground">
+                Remove {{ selected.name }} from this Swarm cluster?{{ selected.storage?.volumes.length ? ' Attached local volumes and their data will be preserved.' : '' }}
+              </p>
               <Button variant="outline" class="text-red-300" :disabled="busy || inspecting" @click="mutate('remove')">Confirm removal</Button>
               <Button id="cancel-remove" variant="ghost" :disabled="busy" @click="cancelRemoveConfirmation">Cancel</Button>
             </div>
             <p v-if="actionError" role="alert" class="text-sm text-red-300">{{ actionError }}</p>
           </section>
+
+          <ApplicationStorage
+            v-if="selected.managed && hasLiveService"
+            :key="`storage-${selected.id}`"
+            :swarm-id="swarmId"
+            :application="selected"
+            :nodes="clusterNodes"
+            :volumes="clusterVolumes"
+            :disabled="busy || inspecting"
+            @updated="refresh()"
+          />
 
           <ApplicationSettings
             v-if="selected.managed && hasLiveService"
@@ -1128,5 +1362,15 @@ function statusColor(status: string | null) {
         Select an application or service to view its details.
       </div>
     </div>
+
+    <ClusterVolumesPanel
+      :swarm-id="swarmId"
+      :nodes="clusterNodes"
+      :volumes="clusterVolumes"
+      :loading="volumesLoading"
+      :error="volumesError"
+      :disabled="busy"
+      @updated="refresh()"
+    />
   </section>
 </template>
