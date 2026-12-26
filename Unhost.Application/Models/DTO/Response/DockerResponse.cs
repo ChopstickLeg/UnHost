@@ -47,7 +47,9 @@ public sealed record ServiceListItemResponse(
     string? RolloutStatus = null, string? RolloutMessage = null, ServiceTaskError[]? TaskErrors = null,
     bool Managed = false, string? Kind = null, string? RegistryCredentialId = null,
     ApplicationSettingsResponse? Settings = null,
-    ApplicationGitSourceResponse? GitSource = null);
+    ApplicationGitSourceResponse? GitSource = null,
+    ApplicationDeploymentResponse? LatestDeployment = null,
+    ApplicationDeploymentResponse? LastWorkingDeployment = null);
 
 public sealed record ServiceTaskError(string TaskId, string? State, string? Message, string? Error);
 

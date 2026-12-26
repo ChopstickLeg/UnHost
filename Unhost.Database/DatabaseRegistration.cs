@@ -22,6 +22,7 @@ public static class DatabaseRegistration
         services.AddScoped<IAgentEnrollmentStore, AgentEnrollmentStore>();
         services.AddScoped<IRegistryCredentialStore, RegistryCredentialStore>();
         services.AddScoped<IGitBuildStore, GitBuildStore>();
+        services.AddScoped<IApplicationDeploymentStore, ApplicationDeploymentStore>();
         return connectionString;
     }
 }

@@ -57,4 +57,10 @@ namespace Unhost.API.Endpoints;
 [JsonSerializable(typeof(GitBuildResponse))]
 [JsonSerializable(typeof(GitBuildLogEvent))]
 [JsonSerializable(typeof(GitBuildStageEvent))]
+[JsonSerializable(typeof(RedeployDeploymentRequest))]
+[JsonSerializable(typeof(DeploymentSecretReferenceResponse))]
+[JsonSerializable(typeof(ApplicationDeploymentResponse))]
+[JsonSerializable(typeof(ApplicationDeploymentResponse[]))]
+[JsonSerializable(typeof(ApplicationDeploymentHistoryResponse))]
+[JsonSerializable(typeof(RedeployDeploymentResponse))]
 internal partial class AppJsonSerializerContext : JsonSerializerContext;

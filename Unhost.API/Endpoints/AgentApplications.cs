@@ -28,6 +28,8 @@ internal static partial class Agents
         [property: FromServices] IGitBuildStore GitBuildStore,
         [property: FromServices] GitBuildCoordinator GitBuildCoordinator,
         [property: FromServices] GitBuilds GitBuilds,
+        [property: FromServices] IApplicationDeploymentStore DeploymentStore,
+        [property: FromServices] DeploymentTrackingOptions DeploymentOptions,
         [property: FromServices] ILogger<SwarmApplications> Logger,
         CancellationToken Cancellation);
 
@@ -128,6 +130,30 @@ internal static partial class Agents
                 await apps.RemoveAsync(swarm, id, ct);
                 return TypedResults.NoContent();
             }));
+
+        group.MapGet("/docker/service/{id}/deployments", ([AsParameters] Target target, string id, HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return RunApps(target, async (apps, swarm, ct) =>
+                TypedResults.Ok(await apps.ListDeploymentsAsync(swarm, id, ct)));
+        });
+
+        group.MapGet("/docker/service/{id}/deployments/{deploymentId}", ([AsParameters] Target target, string id, string deploymentId, HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return RunApps(target, async (apps, swarm, ct) =>
+                TypedResults.Ok(await apps.GetDeploymentAsync(swarm, id, deploymentId, ct)));
+        });
+
+        group.MapPost("/docker/service/{id}/deployments/{deploymentId}/redeploy", (
+            [AsParameters] Target target, string id, string deploymentId, [FromQuery] ulong version,
+            [FromBody] RedeployDeploymentRequest? request,
+            HttpContext context) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return RunApps(target, async (apps, swarm, ct) =>
+                TypedResults.Ok(await apps.RedeployDeploymentAsync(swarm, id, deploymentId, version, request, ct)));
+        });
 
         group.MapGet("/docker/service/{id}/logs", Logs);
 
@@ -293,7 +319,10 @@ internal static partial class Agents
                 docker, target.SwarmStore, target.ApplicationStore, target.Gate, caddy,
                 isRemote: true, registries: target.Registries,
                 gitBuildStore: target.GitBuildStore,
-                hasActiveGitBuild: target.GitBuildCoordinator.HasActiveBuild);
+                hasActiveGitBuild: target.GitBuildCoordinator.HasActiveBuild,
+                deploymentStore: target.DeploymentStore,
+                clusterId: target.ClusterId,
+                deploymentOptions: target.DeploymentOptions);
             await apps.CheckClusterAsync(target.SwarmId, target.Cancellation);
 
             var routes = new IngressRoutes(

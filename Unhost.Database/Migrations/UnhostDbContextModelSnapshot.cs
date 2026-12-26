@@ -15,7 +15,7 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261224235500_AddGitBuilds";
+    public override string LastMigrationId => "20261225194900_AddApplicationDeployments";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -45,6 +45,126 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.HasIndex("ClusterId");
 
                 b.ToTable("AgentJoinTokens");
+            });
+
+        modelBuilder.Entity("Unhost.Application.Models.Database.ApplicationDeployment", b =>
+            {
+                b.Property<string>("Id")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("ApplicationName")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<long?>("BaselineUpdateStartedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("ClusterId")
+                    .HasColumnType("TEXT");
+
+                b.Property<int>("ConfigVersion")
+                    .HasColumnType("INTEGER");
+
+                b.Property<long>("CreatedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<long>("DesiredReplicas")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("FailureReason")
+                    .HasColumnType("TEXT");
+
+                b.Property<long?>("FinishedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("GitBuildId")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("GitCommit")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("GitRef")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("Image")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("ImageDigest")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("IntentId")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("Notes")
+                    .HasColumnType("TEXT");
+
+                b.Property<long?>("PreviousServiceVersion")
+                    .HasColumnType("INTEGER");
+
+                b.Property<long?>("RecoveredAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<long?>("RecoveryBaselineUpdateStartedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("RecoveryMessage")
+                    .HasColumnType("TEXT");
+
+                b.Property<long?>("RecoveryServiceVersion")
+                    .HasColumnType("INTEGER");
+
+                b.Property<long?>("RecoveryStartedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("RecoveryStatus")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<int?>("RecoveryTargetConfigVersion")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("RecoveryTargetDeploymentId")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("RegistryCredentialId")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("ServiceId")
+                    .HasColumnType("TEXT");
+
+                b.Property<int?>("SourceConfigVersion")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("SourceDeploymentId")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("SpecSnapshotJson")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("Status")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("SwarmId")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("Trigger")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.HasKey("Id");
+
+                b.HasIndex("Status", "RecoveryStatus");
+
+                b.HasIndex("SwarmId", "ApplicationName", "ConfigVersion")
+                    .IsUnique();
+
+                b.HasIndex("SwarmId", "ApplicationName", "Status", "ConfigVersion");
+
+                b.ToTable("ApplicationDeployments");
             });
 
         modelBuilder.Entity("Unhost.Application.Models.Database.ApplicationGitSource", b =>
@@ -441,6 +561,15 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.HasKey("SwarmId", "ServiceId", "RequestKey");
 
                 b.ToTable("SwarmRestarts");
+            });
+
+        modelBuilder.Entity("Unhost.Application.Models.Database.ApplicationDeployment", b =>
+            {
+                b.HasOne("Unhost.Application.Models.Database.LocalSwarm", null)
+                    .WithMany()
+                    .HasForeignKey("SwarmId")
+                    .OnDelete(DeleteBehavior.NoAction)
+                    .IsRequired();
             });
 
         modelBuilder.Entity("Unhost.Application.Models.Database.ApplicationGitSource", b =>

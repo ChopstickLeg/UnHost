@@ -217,6 +217,22 @@ By default, UnHost uses its local Docker Engine (`UnHost__DockerSocketPath` or `
   - `GET` / `POST /api/docker/service/{id}/builds?swarmId=<id>` lists build history or starts a manual build for a branch, tag, or commit SHA.
   - `GET /api/docker/git-builds/{buildId}?swarmId=<id>`, `GET /api/docker/git-builds/{buildId}/stream?swarmId=<id>` (SSE), and `POST /api/docker/git-builds/{buildId}/cancel?swarmId=<id>` inspect, stream, or cancel a build.
 
+## Deployment history and automatic failure recovery
+
+UnHost persists every deployment attempt in SQLite across restarts, recording the pinned image digest, resolved Git commit (when present), monotonically increasing configuration version, environment variables, secret references (never plaintext secret values), status, and failure or recovery outcome.
+
+- **Last working version vs. latest attempt**: `GET /api/docker/service/{id}?swarmId=<id>` and `GET /api/docker/service/{id}/deployments?swarmId=<id>` distinguish the most recent deployment attempt (`latestDeployment`) from the last verified working version (`lastWorkingDeployment`).
+- **Automatic failure recovery**: a background rollout monitor watches active deployments on both local and remote agent-managed Swarms. When an update fails Swarm rollout or readiness checks (such as `paused` updates, repeated task failures, or rollout timeouts), UnHost attempts to restore the previous working service configuration while preserving existing volume mounts and ingress routes, and records whether recovery succeeded or failed.
+- **Manual redeploy**: operators can redeploy any earlier successful version from the **Deployments & recovery** panel or via `POST /api/docker/service/{id}/deployments/{deploymentId}/redeploy?swarmId=<id>&version=<index>` (with optional `{"keepCurrentSecrets": true}` if a historical secret was deleted from Docker Swarm). Rolling back an image or settings leaves volume contents intact.
+- **Endpoints** (pass `?swarmId=<id>`, or prefix with `/api/agents/{clusterId}` for remote Swarms):
+  - `GET /api/docker/service/{id}/deployments?swarmId=<id>` lists persisted deployment history along with `latestDeployment` and `lastWorkingDeployment`.
+  - `GET /api/docker/service/{id}/deployments/{deploymentId}?swarmId=<id>` inspects a single deployment record.
+  - `POST /api/docker/service/{id}/deployments/{deploymentId}/redeploy?swarmId=<id>&version=<index>` redeploys a previous successful version.
+- **Optional tuning variables**:
+  - `UnHost__Deployments__PollIntervalMs`: rollout monitor poll interval in milliseconds (default `2000`).
+  - `UnHost__Deployments__RolloutTimeoutSeconds`: rollout readiness timeout before marking failed and attempting recovery (default `120`).
+  - `UnHost__Deployments__RecoveryTimeoutSeconds`: timeout for verifying automatic recovery convergence (default `120`).
+
 ## Add a database migration
 
 From the repository root, restore the pinned EF Core CLI and scaffold a migration after changing the Unhost.Database model:

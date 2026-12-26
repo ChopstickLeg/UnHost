@@ -36,6 +36,13 @@ beforeEach(() => {
     if (url === '/api/registries' && (!init?.method || init.method === 'GET')) {
       return Promise.resolve(Response.json(mockRegistries))
     }
+    if (url.includes('/deployments?') && (!init?.method || init.method === 'GET')) {
+      return Promise.resolve(Response.json({
+        latestDeployment: null,
+        lastWorkingDeployment: null,
+        deployments: [],
+      }))
+    }
     const next = responseQueue.shift()
     if (!next) throw new Error(`Unexpected fetch to ${url}`)
     return next()

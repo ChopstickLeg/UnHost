@@ -48,7 +48,7 @@ public sealed class AgentGrpcTests
             while (!server.Sessions.TryGet(token.ClusterId, out _))
                 await Task.Delay(50, cts.Token);
 
-            using var factory = new ApiFactory();
+            using var factory = new ApiFactory { DeploymentPollIntervalMs = 60_000 };
             using var api = factory.WithWebHostBuilder(builder =>
                 builder.ConfigureServices(services => services.AddSingleton(server.Sessions)));
             using (var seedScope = api.Services.CreateScope())
@@ -589,7 +589,7 @@ public sealed class AgentGrpcTests
             while (!server.Sessions.TryGet(token1.ClusterId, out _) || !server.Sessions.TryGet(token2.ClusterId, out _))
                 await Task.Delay(50, cts2.Token);
 
-            using var factory = new ApiFactory();
+            using var factory = new ApiFactory { DeploymentPollIntervalMs = 60_000 };
             using var api = factory.WithWebHostBuilder(builder =>
                 builder.ConfigureServices(services => services.AddSingleton(server.Sessions)));
             using (var seedScope = api.Services.CreateScope())
@@ -663,7 +663,7 @@ public sealed class AgentGrpcTests
             while (!server.Sessions.TryGet(token.ClusterId, out _))
                 await Task.Delay(50, cts.Token);
 
-            using var factory = new ApiFactory();
+            using var factory = new ApiFactory { DeploymentPollIntervalMs = 60_000 };
             using var api = factory.WithWebHostBuilder(builder =>
                 builder.ConfigureServices(services => services.AddSingleton(server.Sessions)));
             using (var seedScope = api.Services.CreateScope())
@@ -709,7 +709,7 @@ public sealed class AgentGrpcTests
             while (!server.Sessions.TryGet(token.ClusterId, out _))
                 await Task.Delay(50, cts.Token);
 
-            using var factory = new ApiFactory();
+            using var factory = new ApiFactory { DeploymentPollIntervalMs = 60_000 };
             using var api = factory.WithWebHostBuilder(builder =>
                 builder.ConfigureServices(services => services.AddSingleton(server.Sessions)));
             using (var seedScope = api.Services.CreateScope())
@@ -828,6 +828,42 @@ public sealed class AgentGrpcTests
             // that rejects /secrets with HTTP 400: the rejected deploy must release its name instead of sticking in Removing.
             using var removeApp = await client.DeleteAsync($"{prefix}/service/svc-1{scope}");
             Assert.Equal(HttpStatusCode.NoContent, removeApp.StatusCode);
+
+            // Verify remote agent deployment history, automatic recovery, and manual redeploy endpoints.
+            using var remoteCreate = await client.PostAsJsonAsync($"{prefix}/service{scope}", new
+            {
+                name = "remote-deploy-app",
+                kind = "web",
+                image = $"{ApplicationSettingsApiTests.ImageRepo}@{ApplicationSettingsApiTests.Digest}",
+                environmentVariables = new[] { new { name = "VER", value = "1" } }
+            });
+            Assert.Equal(HttpStatusCode.OK, remoteCreate.StatusCode);
+            var deployJsonOpts = new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web);
+            using var remoteHistory1 = await client.GetAsync($"{prefix}/service/svc-1/deployments{scope}");
+            Assert.Equal(HttpStatusCode.OK, remoteHistory1.StatusCode);
+            Assert.Equal("no-store", remoteHistory1.Headers.CacheControl?.ToString());
+            var history1 = await remoteHistory1.Content.ReadFromJsonAsync<Unhost.Application.Models.DTO.Response.ApplicationDeploymentHistoryResponse>(deployJsonOpts);
+            Assert.NotNull(history1?.LastWorkingDeployment);
+            Assert.Equal(1, history1!.LastWorkingDeployment!.ConfigVersion);
+
+            using var remoteEnv2 = await client.PutAsJsonAsync(
+                $"{prefix}/service/svc-1/env{scope}&version={engine.ServiceVersion}",
+                new { variables = new[] { new { name = "VER", value = "2" } } });
+            Assert.Equal(HttpStatusCode.OK, remoteEnv2.StatusCode);
+            using var remoteHistory2 = await client.GetAsync($"{prefix}/service/svc-1/deployments{scope}");
+            var history2 = await remoteHistory2.Content.ReadFromJsonAsync<Unhost.Application.Models.DTO.Response.ApplicationDeploymentHistoryResponse>(deployJsonOpts);
+            Assert.Equal(2, history2!.LastWorkingDeployment!.ConfigVersion);
+
+            using var remoteRedeploy1 = await client.PostAsJsonAsync(
+                $"{prefix}/service/svc-1/deployments/{history1.LastWorkingDeployment.Id}/redeploy{scope}&version={engine.ServiceVersion}",
+                new { keepCurrentSecrets = false });
+            Assert.Equal(HttpStatusCode.OK, remoteRedeploy1.StatusCode);
+            var redeployedRemote = await remoteRedeploy1.Content.ReadFromJsonAsync<Unhost.Application.Models.DTO.Response.RedeployDeploymentResponse>(deployJsonOpts);
+            Assert.Equal(3, redeployedRemote!.Deployment.ConfigVersion);
+            Assert.Equal(1, redeployedRemote.Deployment.SourceConfigVersion);
+
+            using var removeRemoteDeployApp = await client.DeleteAsync($"{prefix}/service/svc-1{scope}");
+            Assert.Equal(HttpStatusCode.NoContent, removeRemoteDeployApp.StatusCode);
 
             engine.NextCreateStatus = HttpStatusCode.BadRequest;
             engine.NextSecretListStatus = HttpStatusCode.BadRequest;

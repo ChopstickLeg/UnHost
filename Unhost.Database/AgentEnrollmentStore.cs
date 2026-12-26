@@ -278,6 +278,9 @@ public sealed class AgentEnrollmentStore(UnhostDbContext context) : IAgentEnroll
                 await context.Database.ExecuteSqlAsync(
                     $"INSERT INTO LocalSwarms (Id, IsRemote) VALUES ({targetSwarm}, 1) ON CONFLICT (Id) DO NOTHING",
                     cancellationToken);
+                await context.Database.ExecuteSqlAsync(
+                    $"UPDATE ApplicationDeployments SET ClusterId = {id} WHERE SwarmId = {targetSwarm} AND (Status = 'deploying' OR RecoveryStatus = 'recovering') AND (ClusterId IS NULL OR ClusterId <> {id})",
+                    cancellationToken);
                 if (sqliteTx is not null) await sqliteTx.CommitAsync(cancellationToken);
                 else if (efTx is not null) await efTx.CommitAsync(cancellationToken);
                 return true;
@@ -307,6 +310,9 @@ public sealed class AgentEnrollmentStore(UnhostDbContext context) : IAgentEnroll
                 await context.SaveChangesAsync(cancellationToken);
                 await context.Database.ExecuteSqlAsync(
                     $"INSERT INTO LocalSwarms (Id, IsRemote) VALUES ({targetSwarm}, 1) ON CONFLICT (Id) DO NOTHING",
+                    cancellationToken);
+                await context.Database.ExecuteSqlAsync(
+                    $"UPDATE ApplicationDeployments SET ClusterId = {id} WHERE SwarmId = {targetSwarm} AND (Status = 'deploying' OR RecoveryStatus = 'recovering') AND (ClusterId IS NULL OR ClusterId <> {id})",
                     cancellationToken);
                 if (sqliteTx is not null) await sqliteTx.CommitAsync(cancellationToken);
                 else if (efTx is not null) await efTx.CommitAsync(cancellationToken);

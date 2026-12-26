@@ -177,6 +177,13 @@ builder.Services.AddScoped<RegistryCredentials>();
 builder.Services.AddScoped<GitBuilds>();
 builder.Services.AddScoped<ClusterOperations>();
 builder.Services.AddScoped<IngressRoutes>();
+builder.Services.AddSingleton(_ => new DeploymentTrackingOptions
+{
+    PollIntervalMs = int.TryParse(builder.Configuration["UnHost:Deployments:PollIntervalMs"], out var pollMs) ? pollMs : 2000,
+    MinFailureAgeMs = int.TryParse(builder.Configuration["UnHost:Deployments:MinFailureAgeMs"], out var minAgeMs) ? minAgeMs : 1000,
+    RolloutTimeoutSeconds = int.TryParse(builder.Configuration["UnHost:Deployments:RolloutTimeoutSeconds"], out var rolloutSec) ? rolloutSec : 120,
+    RecoveryTimeoutSeconds = int.TryParse(builder.Configuration["UnHost:Deployments:RecoveryTimeoutSeconds"], out var recoverySec) ? recoverySec : 120
+});
 builder.Services.AddScoped(sp => new SwarmApplications(
     sp.GetRequiredService<DockerService>(),
     sp.GetRequiredService<ILocalSwarmStore>(),
@@ -186,9 +193,13 @@ builder.Services.AddScoped(sp => new SwarmApplications(
     isRemote: false,
     registries: sp.GetRequiredService<RegistryCredentials>(),
     gitBuildStore: sp.GetRequiredService<IGitBuildStore>(),
-    hasActiveGitBuild: sp.GetRequiredService<GitBuildCoordinator>().HasActiveBuild));
+    hasActiveGitBuild: sp.GetRequiredService<GitBuildCoordinator>().HasActiveBuild,
+    deploymentStore: sp.GetRequiredService<IApplicationDeploymentStore>(),
+    clusterId: null,
+    deploymentOptions: sp.GetRequiredService<DeploymentTrackingOptions>()));
 builder.Services.AddSingleton<ApplicationMutationGate>();
 builder.Services.AddHostedService<SwarmApplicationReconciler>();
+builder.Services.AddHostedService<DeploymentRolloutMonitor>();
 
 // Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
 builder.Services.AddOpenApi();

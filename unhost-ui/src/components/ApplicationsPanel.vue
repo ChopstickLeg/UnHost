@@ -4,6 +4,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Check, Copy, RefreshCw, Plus, Trash2, Waypoints } from '@lucide/vue'
 import ApplicationLogs from './ApplicationLogs.vue'
 import ApplicationSettings from './ApplicationSettings.vue'
+import ApplicationDeployments from './ApplicationDeployments.vue'
 import ApplicationGitBuild from './ApplicationGitBuild.vue'
 import GitBuildProgress from './GitBuildProgress.vue'
 import { Button } from '@/components/ui/button'
@@ -117,6 +118,8 @@ function isTransitioning(application: Application) {
     application.rolloutStatus === 'deploying' ||
     application.rolloutStatus === 'updating' ||
     application.rolloutStatus === 'rollback_started' ||
+    application.latestDeployment?.status === 'deploying' ||
+    application.latestDeployment?.recoveryStatus === 'recovering' ||
     (application.settings !== undefined && application.settings !== null && !application.settings.inSync) ||
     (application.desiredReplicas !== null && application.runningReplicas !== application.desiredReplicas)
   )
@@ -1096,6 +1099,15 @@ function statusColor(status: string | null) {
             :application="selected"
             :disabled="busy || inspecting"
             @updated="refresh()"
+          />
+
+          <ApplicationDeployments
+            v-if="selected.managed && hasLiveService"
+            :key="`deployments-${selected.id}`"
+            :swarm-id="swarmId"
+            :application="selected"
+            :disabled="busy || inspecting"
+            @redeployed="refresh()"
           />
 
           <ApplicationGitBuild

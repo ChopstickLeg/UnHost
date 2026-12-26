@@ -68,6 +68,9 @@ public static class Docker
         applications.MapDelete("/service/{id}/secrets/{secretName}", RemoveSecret);
         applications.MapPost("/service/{id}/scale", ScaleService);
         applications.MapPost("/service/{id}/restart", RestartService);
+        applications.MapGet("/service/{id}/deployments", ListDeployments);
+        applications.MapGet("/service/{id}/deployments/{deploymentId}", GetDeployment);
+        applications.MapPost("/service/{id}/deployments/{deploymentId}/redeploy", RedeployDeployment);
         applications.MapDelete("/service/{id}", RemoveService);
         GitBuildEndpoints.MapLocalGitBuildEndpoints(docker, applications);
     }
@@ -202,6 +205,29 @@ public static class Docker
 
         await applications.ChangeAsync(SelectedSwarm(context), id, null, key, cancellation);
         return TypedResults.NoContent();
+    }
+
+    private static async Task<IResult> ListDeployments(string id,
+        [FromServices] SwarmApplications applications, HttpContext context, CancellationToken cancellation)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        return TypedResults.Ok(await applications.ListDeploymentsAsync(SelectedSwarm(context), id, cancellation));
+    }
+
+    private static async Task<IResult> GetDeployment(string id, string deploymentId,
+        [FromServices] SwarmApplications applications, HttpContext context, CancellationToken cancellation)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        return TypedResults.Ok(await applications.GetDeploymentAsync(SelectedSwarm(context), id, deploymentId, cancellation));
+    }
+
+    private static async Task<IResult> RedeployDeployment(string id, string deploymentId, [FromQuery] ulong version,
+        [FromBody] RedeployDeploymentRequest? request,
+        [FromServices] SwarmApplications applications, HttpContext context, CancellationToken cancellation)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        return TypedResults.Ok(await applications.RedeployDeploymentAsync(
+            SelectedSwarm(context), id, deploymentId, version, request, cancellation));
     }
 
     private static async Task<IResult> RemoveService(string id, [FromServices] SwarmApplications applications,
