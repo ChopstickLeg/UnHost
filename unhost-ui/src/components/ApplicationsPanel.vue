@@ -93,7 +93,7 @@ const updating = ref(false)
 const updateError = ref('')
 const pending = ref(false)
 const confirming = ref(false)
-const pendingRestarts = new Map<string, { key: string; version: number | null }>()
+const pendingRestarts = new Map<string, string>()
 const retryingRestart = ref(false)
 const isDeployGitRunning = computed(() =>
   deployGitBuild.value !== null &&
@@ -110,20 +110,6 @@ const hasLiveService = computed(() => {
 })
 const managedApplications = computed(() => applications.value.filter(item => item.managed))
 const externalServices = computed(() => applications.value.filter(item => !item.managed))
-const selectedCanScale = computed(() => {
-  const current = selected.value
-  if (!current || !hasLiveService.value) return false
-  if (current.managed) return true
-  if (typeof current.canScale === 'boolean') return current.canScale
-  return current.serviceMode === 'replicated'
-})
-const selectedCanRestart = computed(() => {
-  const current = selected.value
-  if (!current || !hasLiveService.value) return false
-  if (current.managed) return true
-  if (typeof current.canRestart === 'boolean') return current.canRestart
-  return current.serviceMode === 'replicated' || current.serviceMode === 'global'
-})
 const isSelectedJob = computed(() =>
   selected.value?.serviceMode === 'replicated-job' || selected.value?.serviceMode === 'global-job',
 )
@@ -138,16 +124,6 @@ function serviceModeLabel(mode: Application['serviceMode']) {
   }
 }
 
-function externalScaleUnavailableReason(mode: Application['serviceMode']) {
-  if (mode === 'global') return 'Replica scaling is unavailable for global services (Docker runs one task per eligible node).'
-  if (mode === 'replicated-job' || mode === 'global-job') return 'Replica scaling is unavailable for job services.'
-  return 'Replica scaling is unavailable for this service mode.'
-}
-
-function externalRestartUnavailableReason(mode: Application['serviceMode']) {
-  if (mode === 'replicated-job' || mode === 'global-job') return 'Rolling restarts are unavailable for job services.'
-  return 'Rolling restarts are unavailable for this service mode.'
-}
 let listRequest: AbortController | undefined
 let inspectRequest: AbortController | undefined
 let registriesRequest: AbortController | undefined
@@ -844,12 +820,9 @@ async function submitImageUpdate() {
 
 async function mutate(action: 'scale' | 'restart' | 'remove') {
   const application = selected.value
-  if (!application || busy.value || inspecting.value) return
-  if (action === 'remove' && (!application.managed || !confirming.value)) return
-  if (action === 'scale' && !selectedCanScale.value) return
-  if (action === 'restart' && !selectedCanRestart.value) return
+  if (!application?.managed || busy.value || inspecting.value) return
+  if (action === 'remove' ? !confirming.value : !hasLiveService.value) return
   const id = application.id
-  const expectedVersion = !application.managed ? (application.version ?? null) : undefined
   pending.value = true
   actionError.value = ''
   actionConflict.value = false
@@ -857,17 +830,13 @@ async function mutate(action: 'scale' | 'restart' | 'remove') {
     if (action === 'scale') {
       const count = replicaCount(desired.value)
       if (count === null) throw new Error('Enter a non-negative whole number of replicas.')
-      await scaleApplication(props.swarmId, id, count, expectedVersion)
+      await scaleApplication(props.swarmId, id, count)
     } else if (action === 'restart') {
-      const existing = pendingRestarts.get(id)
-      const attempt = existing ?? {
-        key: Array.from(
-          crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0'),
-        ).join(''),
-        version: expectedVersion ?? null,
-      }
-      pendingRestarts.set(id, attempt)
-      await restartApplication(props.swarmId, id, attempt.key, !application.managed ? attempt.version : undefined)
+      const key = pendingRestarts.get(id) ?? Array.from(
+        crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0'),
+      ).join('')
+      pendingRestarts.set(id, key)
+      await restartApplication(props.swarmId, id, key)
       pendingRestarts.delete(id)
       retryingRestart.value = false
     } else {
@@ -890,8 +859,7 @@ async function mutate(action: 'scale' | 'restart' | 'remove') {
         cause.status === 422 ||
         cause.status === 400 ||
         cause.status === 403 ||
-        cause.status === 404 ||
-        (!application.managed && cause.status === 409)
+        cause.status === 404
       )
       if (definitiveNonRetryable) {
         pendingRestarts.delete(id)
@@ -904,12 +872,6 @@ async function mutate(action: 'scale' | 'restart' | 'remove') {
   } finally {
     pending.value = false
   }
-}
-
-async function refreshAfterConflict() {
-  actionError.value = ''
-  actionConflict.value = false
-  await refresh()
 }
 
 async function copyDigest(digest: string) {
@@ -1334,7 +1296,7 @@ function statusColor(status: string | null) {
                   v-if="!selected.managed"
                   class="rounded-full border border-border bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground"
                 >
-                  External Swarm service
+                  External Swarm service · Read-only
                 </span>
               </div>
               <p class="text-sm text-muted-foreground">
@@ -1468,35 +1430,6 @@ function statusColor(status: string | null) {
               <Button id="cancel-remove" variant="ghost" :disabled="busy" @click="cancelRemoveConfirmation">Cancel</Button>
             </div>
             <p v-if="actionError" role="alert" class="text-sm text-red-300">{{ actionError }}</p>
-          </section>
-
-          <section v-else-if="hasLiveService" aria-label="External service operations" class="space-y-3 border-t border-border pt-4">
-            <p class="rounded-lg border border-border bg-muted/30 px-3.5 py-2.5 text-xs leading-5 text-muted-foreground">
-              Deployment configuration is managed outside UnHost. Scaling or restarting updates only replicas or force-update in Docker Swarm; a later external deploy (for example, <code class="font-mono">docker stack deploy</code> or CI) can reapply its configured settings.
-            </p>
-            <div class="flex flex-wrap items-center gap-2">
-              <form v-if="selectedCanScale" aria-label="Scale external service" class="flex flex-wrap items-center gap-2" @submit.prevent="mutate('scale')">
-                <Label for="external-desired-replicas">Replicas</Label>
-                <Input id="external-desired-replicas" v-model="desired" type="number" min="0" step="1" required
-                  class="w-20 tabular-nums" :disabled="busy || inspecting" />
-                <Button type="submit" variant="outline" :disabled="busy || inspecting">Scale</Button>
-              </form>
-              <Button v-if="selectedCanRestart" variant="outline" :disabled="busy || inspecting" @click="mutate('restart')">
-                {{ retryingRestart ? 'Retry restart' : 'Rolling restart' }}
-              </Button>
-            </div>
-            <p v-if="!selectedCanScale" class="text-xs text-muted-foreground">
-              {{ externalScaleUnavailableReason(selected.serviceMode) }}
-            </p>
-            <p v-if="!selectedCanRestart" class="text-xs text-muted-foreground">
-              {{ externalRestartUnavailableReason(selected.serviceMode) }}
-            </p>
-            <div v-if="actionError" class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/30 bg-red-950/20 px-3 py-2">
-              <p role="alert" class="text-sm text-red-300">{{ actionError }}</p>
-              <Button v-if="actionConflict" type="button" variant="outline" size="sm" :disabled="busy || inspecting" @click="refreshAfterConflict">
-                Refresh service
-              </Button>
-            </div>
           </section>
 
           <ServiceTasks

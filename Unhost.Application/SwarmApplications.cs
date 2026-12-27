@@ -865,7 +865,8 @@ public sealed partial class SwarmApplications(
             errors, managed, managed ? service.Spec.Labels?.GetValueOrDefault(KindLabel) : null,
             effectiveCredentialId, managed ? settings : null, managed ? gitSource : null,
             managed ? latestDeployment : null, managed ? lastWorkingDeployment : null,
-            storage, serviceMode, canScale, canRestart, stackName, logDriver, completedTasks, taskResponses);
+            storage, serviceMode, managed && canScale, managed && canRestart, stackName, logDriver,
+            completedTasks, taskResponses);
     }
 
     public async Task<UpdateServiceResponse> UpdateAsync(string swarm, string id, ulong version, DockerServiceSpec spec,
@@ -878,7 +879,7 @@ public sealed partial class SwarmApplications(
         try
         {
             await CheckClusterAsync(swarm, cancellation);
-            var service = await GetManagedAsync(swarm, id, cancellation);
+            var (service, application) = await GetManagedApplicationAsync(swarm, id, cancellation);
             if (version != service.Version?.Index)
                 throw new ApplicationProblem(409, "The application changed. Refresh it before updating.");
 
@@ -967,7 +968,6 @@ public sealed partial class SwarmApplications(
             if (ingress is not null)
                 spec = AttachIngress(spec, ingress);
 
-            var application = await store.FindAsync(swarm, current.Name!, cancellation);
             var targetImage = spec.TaskTemplate?.ContainerSpec?.Image;
             if (isRollback && registryCredentialId is not null)
             {
@@ -986,10 +986,10 @@ public sealed partial class SwarmApplications(
                 !string.IsNullOrWhiteSpace(registryAuth) ||
                 isRollback ||
                 HasCredentialLabelMismatch(swarm, application, service) ||
-                !string.IsNullOrWhiteSpace(application?.RegistryCredentialId) ||
-                !string.IsNullOrWhiteSpace(application?.PreviousRegistryCredentialId) ||
-                !string.IsNullOrWhiteSpace(application?.PendingRegistryCredentialId) ||
-                application?.PendingUpdateVersion is not null;
+                !string.IsNullOrWhiteSpace(application.RegistryCredentialId) ||
+                !string.IsNullOrWhiteSpace(application.PreviousRegistryCredentialId) ||
+                !string.IsNullOrWhiteSpace(application.PendingRegistryCredentialId) ||
+                application.PendingUpdateVersion is not null;
             if (needsCredentialGate)
             {
                 await gate.CredentialGate.WaitAsync(cancellation);
@@ -998,7 +998,7 @@ public sealed partial class SwarmApplications(
 
             // Reconcile any divergence between live Docker state and SQLite (e.g., automatic rollback
             // or an interrupted prior update) before deciding which credential to inherit.
-            if (application is not null && HasCredentialLabelMismatch(swarm, application, service))
+            if (HasCredentialLabelMismatch(swarm, application, service))
             {
                 await SyncCredentialFromSpecLabelAsync(application, service, cancellation);
             }
@@ -1014,7 +1014,7 @@ public sealed partial class SwarmApplications(
             {
                 resolvedAuth = new RegistryCredentials.ResolvedRegistryAuth(registryAuth, null, null, null);
             }
-            else if (!isRollback && !string.IsNullOrWhiteSpace(application?.RegistryCredentialId) && registries is not null)
+            else if (!isRollback && !string.IsNullOrWhiteSpace(application.RegistryCredentialId) && registries is not null)
             {
                 resolvedAuth = await registries.ResolveAuthForImageAsync(application.RegistryCredentialId, null, targetImage, cancellation);
             }
@@ -1176,13 +1176,13 @@ public sealed partial class SwarmApplications(
             var desiredReplicas = spec.Mode?.Replicated?.Replicas ?? 1;
             var willRollout = taskTemplateChanged && previousReplicas > 0 && desiredReplicas > 0;
 
-            var updatingCredential = application is not null && !usesNativeRollback &&
+            var updatingCredential = !usesNativeRollback &&
                 (isRollback || registryCredentialId is not null || !string.IsNullOrWhiteSpace(registryAuth));
-            var oldCredentialId = application?.RegistryCredentialId;
-            var priorPendingCredentialId = application?.PendingRegistryCredentialId;
-            var priorPendingVersion = application?.PendingUpdateVersion;
-            var priorPendingExpectsRollout = application?.PendingExpectsRollout ?? false;
-            var priorPendingExpiresAt = application?.PendingExpiresAt;
+            var oldCredentialId = application.RegistryCredentialId;
+            var priorPendingCredentialId = application.PendingRegistryCredentialId;
+            var priorPendingVersion = application.PendingUpdateVersion;
+            var priorPendingExpectsRollout = application.PendingExpectsRollout;
+            var priorPendingExpiresAt = application.PendingExpiresAt;
             var nextCredentialId = isRollback
                 ? resolvedAuth.CredentialId
                 : (explicitClear ? null : resolvedAuth.CredentialId);
@@ -1191,7 +1191,7 @@ public sealed partial class SwarmApplications(
             {
                 // Persist transition intent separately from PreviousRegistryCredentialId so an in-flight
                 // update never overwrites a prior rollout's rollback credential and survives restarts.
-                application!.PendingRegistryCredentialId = nextCredentialId;
+                application.PendingRegistryCredentialId = nextCredentialId;
                 application.PendingUpdateVersion = checked((long)version);
                 application.PendingExpectsRollout = willRollout;
                 application.PendingExpiresAt = DateTimeOffset.UtcNow.AddMinutes(2).ToUnixTimeMilliseconds();
@@ -1215,7 +1215,7 @@ public sealed partial class SwarmApplications(
             IReadOnlyDictionary<string, DockerSecret>? preUpdateSecrets = null;
             ApplicationDeployment? pendingAttempt = null;
             List<SupersededPriorAttempt>? pendingPriors = null;
-            if (deploymentStore is not null && application is not null)
+            if (deploymentStore is not null)
             {
                 var needsSecrets =
                     service.Spec.TaskTemplate?.ContainerSpec?.Secrets is { Length: > 0 } ||
@@ -1253,7 +1253,7 @@ public sealed partial class SwarmApplications(
                 await RecordDefinitiveDispatchFailureAsync(pendingAttempt, error, pendingPriors);
                 if (prePersistedPending)
                 {
-                    application!.PendingRegistryCredentialId = priorPendingCredentialId;
+                    application.PendingRegistryCredentialId = priorPendingCredentialId;
                     application.PendingUpdateVersion = priorPendingVersion;
                     application.PendingExpectsRollout = priorPendingExpectsRollout;
                     application.PendingExpiresAt = priorPendingExpiresAt;
@@ -1285,7 +1285,7 @@ public sealed partial class SwarmApplications(
                 var nextPrevious = willRollout && !string.Equals(oldCredentialId, nextCredentialId, StringComparison.Ordinal)
                     ? oldCredentialId
                     : null;
-                if (!string.Equals(application!.RegistryCredentialId, nextCredentialId, StringComparison.Ordinal) ||
+                if (!string.Equals(application.RegistryCredentialId, nextCredentialId, StringComparison.Ordinal) ||
                     !string.Equals(application.PreviousRegistryCredentialId, nextPrevious, StringComparison.Ordinal) ||
                     application.PendingRegistryCredentialId is not null ||
                     application.PendingUpdateVersion is not null ||
@@ -1315,6 +1315,7 @@ public sealed partial class SwarmApplications(
                     if (rolledBack?.Version is null)
                         break;
 
+                    RequireOwnership(application, rolledBack);
                     rolledBackService = rolledBack;
                     await SyncCredentialFromSpecLabelAsync(application, rolledBack, CancellationToken.None);
 
@@ -1369,7 +1370,7 @@ public sealed partial class SwarmApplications(
                     await SetSecretHoldAsync(application, priorSecretHold, CancellationToken.None);
                 }
             }
-            if (usesNativeRollback && rolledBackService is not null && application is not null && pendingAttempt is not null)
+            if (usesNativeRollback && rolledBackService is not null && pendingAttempt is not null)
             {
                 await UpdateDeploymentSnapshotAfterNativeRollbackAsync(pendingAttempt, rolledBackService, application, preUpdateSecrets);
             }
@@ -2393,9 +2394,7 @@ public sealed partial class SwarmApplications(
         };
         var updatedSpec = AttachIngress(service.Spec, ingress);
 
-        var application = service.Spec.Name is { } appName
-            ? await store.FindAsync(swarm, appName, cancellation)
-            : null;
+        var application = await RequireManagedApplicationAsync(swarm, service.Id, service, cancellation);
         var hasEvictedSecrets = HasEvictedPreviousSecrets(service, updatedSpec);
         cancellation.ThrowIfCancellationRequested();
         var (prePersistedHold, detectedPriorHold) = await PrepareEvictingUpdateHoldAsync(application, hasEvictedSecrets, cancellation);
@@ -2445,9 +2444,7 @@ public sealed partial class SwarmApplications(
         if (RemoveIngressAliasFromSpec(service.Spec, network, removeEmptyAttachment, alias) is not { } updatedSpec)
             return false;
 
-        var application = service.Spec.Name is { } appName
-            ? await store.FindAsync(swarm, appName, cancellation)
-            : null;
+        var application = await RequireManagedApplicationAsync(swarm, serviceId, service, cancellation);
         var hasEvictedSecrets = HasEvictedPreviousSecrets(service, updatedSpec);
         cancellation.ThrowIfCancellationRequested();
         var (prePersistedHold, detectedPriorHold) = await PrepareEvictingUpdateHoldAsync(application, hasEvictedSecrets, cancellation);
@@ -2772,34 +2769,14 @@ public sealed partial class SwarmApplications(
         try
         {
             await CheckClusterAsync(swarm, cancellation);
-            var inspection = await docker.InspectServiceWithRawSpecAsync(id, cancellation);
-            var service = inspection.Service;
-            if (id != service.Id)
-                throw new ApplicationProblem(403, "Use the immutable Docker service ID to perform this action.");
-            if (service.Version is null)
-                throw new JsonException("Docker returned a service without its version.");
-            if (service.Spec.Name == SwarmIngress.IngressName &&
-                service.Spec.Labels?.GetValueOrDefault(SwarmIngress.IngressOwnership) == swarm)
-            {
-                throw new ApplicationProblem(403, "UnHost manages the cluster ingress service automatically.");
-            }
-
-            var application = await store.FindAsync(swarm, service.Spec.Name!, cancellation);
-            if (application is null || !IsOwned(application, service))
-            {
-                await ChangeExternalAsync(swarm, inspection, replicas, restartKey, expectedVersion, cancellation);
-                return;
-            }
-
-            if (application.Removing)
-                throw new ApplicationProblem(409, "This application is being removed.");
-
+            var (service, application) = await GetManagedApplicationAsync(swarm, id, cancellation);
+            var currentVersion = service.Version!.Index;
             var spec = service.Spec;
             (string SwarmId, string ServiceId, string Key)? completedBaseline = null;
             SwarmRestart? createdRestart = null;
             if (replicas is { } count)
             {
-                if (expectedVersion is { } version && service.Version.Index != version)
+                if (expectedVersion is { } version && currentVersion != version)
                     throw new ApplicationProblem(409, "The application changed in Docker. Refresh before scaling.");
                 if (count > 1 && HasWritableLocalVolume(spec))
                     throw new ApplicationProblem(400, ApplicationVolumes.SingleWriterReplicaMessage);
@@ -2829,7 +2806,7 @@ public sealed partial class SwarmApplications(
                     throw new ApplicationProblem(422, "A previous restart rolled back. Refresh the application and start a new restart.");
                 }
 
-                if (expectedVersion is { } version && service.Version.Index != version)
+                if (expectedVersion is { } version && currentVersion != version)
                     throw new ApplicationProblem(409, "The application changed in Docker. Refresh before restarting.");
 
                 if (restart is null)
@@ -2880,14 +2857,14 @@ public sealed partial class SwarmApplications(
 
             try
             {
-                await docker.UpdateServiceAsync(id, service.Version.Index, spec, changeAuthFrom, registryAuth: changeRegistryAuth, cancellationToken: CancellationToken.None);
+                await docker.UpdateServiceAsync(id, currentVersion, spec, changeAuthFrom, registryAuth: changeRegistryAuth, cancellationToken: CancellationToken.None);
             }
             catch (HttpRequestException error) when (DockerService.IsUpdateOutOfSequence(error))
             {
                 if (prePersistedHold)
                     await SetSecretHoldAsync(application, priorHold, CancellationToken.None);
                 if (createdRestart is not null && completedBaseline is { } rejectedKey)
-                    await CleanupRejectedRestartAsync(false, createdRestart, rejectedKey);
+                    await CleanupRejectedRestartAsync(createdRestart, rejectedKey);
                 throw new ApplicationProblem(409, "The application was modified concurrently in Docker. Refresh before retrying.");
             }
             catch (HttpRequestException error) when (error.StatusCode is { } status && (int)status is >= 400 and < 500)
@@ -2895,7 +2872,7 @@ public sealed partial class SwarmApplications(
                 if (prePersistedHold)
                     await SetSecretHoldAsync(application, priorHold, CancellationToken.None);
                 if (createdRestart is not null && completedBaseline is { } rejectedKey)
-                    await CleanupRejectedRestartAsync(false, createdRestart, rejectedKey);
+                    await CleanupRejectedRestartAsync(createdRestart, rejectedKey);
                 throw;
             }
             catch
@@ -2916,6 +2893,21 @@ public sealed partial class SwarmApplications(
             if (credentialGateHeld)
                 gate.CredentialGate.Release();
             swarmGate.Release();
+        }
+    }
+
+    private async Task CleanupRejectedRestartAsync(
+        SwarmRestart restart, (string SwarmId, string ServiceId, string Key) baselineKey)
+    {
+        gate.RestartBaselines.TryRemove(baselineKey, out _);
+        try
+        {
+            store.Remove(restart);
+            await store.SaveAsync(CancellationToken.None);
+        }
+        catch
+        {
+            // Best-effort cleanup of uncommitted restart record after definitive rejection.
         }
     }
 
@@ -3176,9 +3168,24 @@ public sealed partial class SwarmApplications(
     }
 
     private async Task<DockerServiceListItem> GetManagedAsync(
+        string swarm, string id, CancellationToken cancellation) =>
+        (await GetManagedApplicationAsync(swarm, id, cancellation)).Service;
+
+    private async Task<(DockerServiceListItem Service, SwarmApplication Application)> GetManagedApplicationAsync(
         string swarm, string id, CancellationToken cancellation)
     {
         var service = await docker.InspectServiceAsync(id, cancellation);
+        var application = await RequireManagedApplicationAsync(swarm, id, service, cancellation);
+        return (service, application);
+    }
+
+    private async Task<SwarmApplication> RequireManagedApplicationAsync(
+        string swarm, string id, DockerServiceListItem service, CancellationToken cancellation)
+    {
+        if (service.Spec.Name == SwarmIngress.IngressName &&
+            service.Spec.Labels?.GetValueOrDefault(SwarmIngress.IngressOwnership) == swarm)
+            throw new ApplicationProblem(403, "UnHost manages the cluster ingress service automatically.");
+
         var application = await store.FindAsync(swarm, service.Spec.Name!, cancellation);
         if (id != service.Id || application is null)
             throw new ApplicationProblem(403, "Only UnHost applications can be changed. Use the application service ID.");
@@ -3187,9 +3194,9 @@ public sealed partial class SwarmApplications(
         if (application.Removing)
             throw new ApplicationProblem(409, "This application is being removed.");
 
-        return service.Version is not null
-            ? service
-            : throw new JsonException("Docker returned a managed service without its version.");
+        if (service.Version is null)
+            throw new JsonException("Docker returned a managed service without its version.");
+        return application;
     }
 
     public async Task<DockerServiceListItem> GetIngressApplicationAsync(

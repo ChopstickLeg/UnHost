@@ -127,18 +127,18 @@ it('parses ready and log events across CRLF and UTF-8 chunk boundaries', async (
     expect.objectContaining({ signal, headers: { Accept: 'text/event-stream' } }))
 })
 
-it('passes version query parameter on scale and restart requests when supplied', async () => {
+it('sends managed scale and restart requests to local and remote Swarms', async () => {
   fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }))
-  await scaleApplication('swarm-1', 'ext-1', 4, 12)
+  await scaleApplication('swarm-1', 'app-1', 4)
   expect(fetchMock).toHaveBeenLastCalledWith(
-    '/api/docker/service/ext-1/scale?swarmId=swarm-1&version=12',
+    '/api/docker/service/app-1/scale?swarmId=swarm-1',
     expect.objectContaining({ method: 'POST', body: JSON.stringify({ replicas: 4 }) }),
   )
 
   fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }))
-  await restartApplication({ agent: 'agent-1', swarm: 'swarm-r' }, 'ext-2', 'key-123', 19)
+  await restartApplication({ agent: 'agent-1', swarm: 'swarm-r' }, 'app-2', 'key-123')
   expect(fetchMock).toHaveBeenLastCalledWith(
-    '/api/agents/agent-1/docker/service/ext-2/restart?swarmId=swarm-r&version=19',
+    '/api/agents/agent-1/docker/service/app-2/restart?swarmId=swarm-r',
     expect.objectContaining({ method: 'POST', headers: { 'Idempotency-Key': 'key-123' } }),
   )
 })

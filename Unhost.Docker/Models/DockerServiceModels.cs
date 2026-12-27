@@ -1,4 +1,3 @@
-using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
 namespace Unhost.Docker.Models;
@@ -11,8 +10,6 @@ public sealed record DockerServiceListItem(
     DockerJobStatus? JobStatus = null);
 
 public sealed record DockerJobStatus(DockerServiceVersion? JobIteration, DateTimeOffset? LastExecution = null);
-
-public sealed record DockerServiceInspection(DockerServiceListItem Service, JsonObject RawSpec);
 
 public sealed record DockerServiceVersion(ulong Index);
 
