@@ -1,3 +1,5 @@
-# Separate service operations from adoption
+# Keep external Swarm services read-only
 
-UnHost discovers external Swarm services on connected clusters and provides status, task and log inspection, rolling restarts, and replica changes where Docker supports them. Those operations leave ownership of the service specification with its existing tooling. A later explicit adoption workflow can take ownership of compatible services after previewing changes and saving the original specification for best-effort recovery.
+UnHost shows status, tasks, and logs for external services on local and remote Swarms. Operators use the tool that deployed each service to change it. Even a restart or a replica change updates the service specification and can conflict with that tool.
+
+The API checks the application record and the live service identity before allowing changes. Importing a Swarm leaves external services under their existing ownership. Any future adoption workflow would require an explicit transfer of ownership.

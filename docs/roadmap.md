@@ -16,10 +16,10 @@ An operator can manage two Swarms from one installation. Each application runs o
 - Add saved private registry credentials and manually build a public or private Git revision with its Dockerfile on a configured builder. Push the build output to the operator's registry and deploy by image digest. [#6](https://github.com/ChopstickLeg/UnHost/issues/6) [#9](https://github.com/ChopstickLeg/UnHost/issues/9)
 - Configure application environment variables and secrets. Inspect logs and deployment history, recover failed updates, and redeploy an earlier successful version. [#7](https://github.com/ChopstickLeg/UnHost/issues/7) [#10](https://github.com/ChopstickLeg/UnHost/issues/10)
 - Pin an application with a named local volume to the node holding its data. Keep a single writer, retain data when the app is removed, and document moving data by backup and restore. [#11](https://github.com/ChopstickLeg/UnHost/issues/11)
-- Inspect, restart, and scale compatible external Swarm services while their existing tooling retains deployment ownership. [#12](https://github.com/ChopstickLeg/UnHost/issues/12)
+- Show external Swarm services in a read-only view with status, tasks, and logs. [#12](https://github.com/ChopstickLeg/UnHost/issues/12)
 - Verify control-plane backup and restore. Qualify the release on two Swarms using the published Native AOT container and repeat the Dokploy comparison, with total platform idle memory as the primary measure. [#13](https://github.com/ChopstickLeg/UnHost/issues/13) [#16](https://github.com/ChopstickLeg/UnHost/issues/16)
 
-Remote agent support, registry credentials, app settings, local volumes, and external service controls can proceed in parallel after the first image deployment. Git builds follow registry credentials, rollback follows app settings, and control-plane restore follows the connection and credential work. The two-Swarm qualification closes the MVP. [First release milestone](https://github.com/ChopstickLeg/UnHost/milestone/2)
+Remote agent support, registry credentials, app settings, local volumes, and external service inspection can proceed in parallel after the first image deployment. Git builds follow registry credentials, rollback follows app settings, and control-plane restore follows the connection and credential work. The two-Swarm qualification closes the MVP. [First release milestone](https://github.com/ChopstickLeg/UnHost/milestone/2)
 
 ## After the first release
 

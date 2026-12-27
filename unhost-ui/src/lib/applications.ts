@@ -409,20 +409,14 @@ export async function removeApplicationSecret(
   )
 }
 
-export async function scaleApplication(
-  swarmId: SwarmTarget, id: string, replicas: number, version?: number | null,
-): Promise<void> {
-  const extraQuery = version !== undefined && version !== null ? { version: String(version) } : undefined
-  await applicationRequest(servicePath(id) + '/scale', swarmId, postJson({ replicas }), undefined, extraQuery)
+export async function scaleApplication(swarmId: SwarmTarget, id: string, replicas: number): Promise<void> {
+  await applicationRequest(servicePath(id) + '/scale', swarmId, postJson({ replicas }))
 }
 
-export async function restartApplication(
-  swarmId: SwarmTarget, id: string, key: string, version?: number | null,
-): Promise<void> {
-  const extraQuery = version !== undefined && version !== null ? { version: String(version) } : undefined
+export async function restartApplication(swarmId: SwarmTarget, id: string, key: string): Promise<void> {
   await applicationRequest(servicePath(id) + '/restart', swarmId, {
     method: 'POST', headers: { 'Idempotency-Key': key },
-  }, undefined, extraQuery)
+  })
 }
 
 export async function removeApplication(swarmId: SwarmTarget, id: string): Promise<void> {

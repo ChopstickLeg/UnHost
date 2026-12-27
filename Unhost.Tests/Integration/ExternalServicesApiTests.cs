@@ -65,6 +65,8 @@ public sealed class ExternalServicesApiTests
         Assert.All(listed, item =>
         {
             Assert.False(item.Managed);
+            Assert.False(item.CanScale);
+            Assert.False(item.CanRestart);
             Assert.Null(item.Kind);
             Assert.Null(item.Settings);
             Assert.Null(item.Tasks);
@@ -72,8 +74,6 @@ public sealed class ExternalServicesApiTests
 
         var replicated = Assert.Single(listed, item => item.Id == "ext-web");
         Assert.Equal("replicated", replicated.ServiceMode);
-        Assert.True(replicated.CanScale);
-        Assert.True(replicated.CanRestart);
         Assert.Equal("payments", replicated.StackName);
         Assert.Equal("json-file", replicated.LogDriver);
         Assert.Equal(2UL, replicated.DesiredReplicas);
@@ -82,14 +82,10 @@ public sealed class ExternalServicesApiTests
 
         var global = Assert.Single(listed, item => item.Id == "ext-agent");
         Assert.Equal("global", global.ServiceMode);
-        Assert.False(global.CanScale);
-        Assert.True(global.CanRestart);
         Assert.Equal("none", global.LogDriver);
 
         var replicatedJob = Assert.Single(listed, item => item.Id == "ext-job");
         Assert.Equal("replicated-job", replicatedJob.ServiceMode);
-        Assert.False(replicatedJob.CanScale);
-        Assert.False(replicatedJob.CanRestart);
         Assert.Equal(3UL, replicatedJob.DesiredReplicas);
         Assert.Equal(1UL, replicatedJob.CompletedTasks);
         Assert.Equal(0UL, replicatedJob.RunningReplicas);
@@ -97,8 +93,6 @@ public sealed class ExternalServicesApiTests
 
         var globalJob = Assert.Single(listed, item => item.Id == "ext-global-job");
         Assert.Equal("global-job", globalJob.ServiceMode);
-        Assert.False(globalJob.CanScale);
-        Assert.False(globalJob.CanRestart);
         Assert.Equal(2UL, globalJob.DesiredReplicas);
         Assert.Equal(2UL, globalJob.CompletedTasks);
         Assert.Equal(0UL, globalJob.RunningReplicas);
@@ -131,8 +125,8 @@ public sealed class ExternalServicesApiTests
         var inspected = JsonSerializer.Deserialize<ServiceListItemResponse>(inspectedJson, JsonOptions)!;
         Assert.False(inspected.Managed);
         Assert.Equal("replicated", inspected.ServiceMode);
-        Assert.True(inspected.CanScale);
-        Assert.True(inspected.CanRestart);
+        Assert.False(inspected.CanScale);
+        Assert.False(inspected.CanRestart);
         Assert.Equal("payments", inspected.StackName);
         Assert.NotNull(inspected.Tasks);
         Assert.Equal(2, inspected.Tasks.Length);
@@ -154,7 +148,7 @@ public sealed class ExternalServicesApiTests
     }
 
     [Fact]
-    public async Task ExternalScaleAndRestart_UpdateOnlyRelevantFields_EnforceModesAndProtectOwnership()
+    public async Task ExternalServices_RejectAllChanges()
     {
         await using var engine = await ExternalSwarmEngine.StartAsync(SwarmId);
         engine.SeedDefaultExternalServices();
@@ -170,139 +164,41 @@ public sealed class ExternalServicesApiTests
         using (var import = await client.PostAsync("/api/docker/import", null))
             Assert.Equal(HttpStatusCode.NoContent, import.StatusCode);
 
-        var originalWebSpec = engine.GetRawSpec("ext-web");
-
-        // Missing version on external service is rejected with 400 (including on incompatible modes).
-        using (var missingScaleVer = await client.PostAsJsonAsync("/api/docker/service/ext-web/scale" + Scope, new { replicas = 4 }))
-            Assert.Equal(HttpStatusCode.BadRequest, missingScaleVer.StatusCode);
-        using (var missingRestartVer = await RestartAsync(client, "ext-web", "key-no-ver", version: null))
-            Assert.Equal(HttpStatusCode.BadRequest, missingRestartVer.StatusCode);
-        using (var missingGlobalScaleVer = await client.PostAsJsonAsync("/api/docker/service/ext-agent/scale" + Scope, new { replicas = 2 }))
-            Assert.Equal(HttpStatusCode.BadRequest, missingGlobalScaleVer.StatusCode);
-        using (var missingJobRestartVer = await RestartAsync(client, "ext-job", "key-job-no-ver", version: null))
-            Assert.Equal(HttpStatusCode.BadRequest, missingJobRestartVer.StatusCode);
-
-        // Using service name instead of immutable ID is rejected with 403.
-        using (var byNameScale = await client.PostAsJsonAsync("/api/docker/service/payments_web/scale" + Scope + "&version=10", new { replicas = 4 }))
-            Assert.Equal(HttpStatusCode.Forbidden, byNameScale.StatusCode);
-
-        // UnHost ingress service cannot be scaled or restarted via external service controls.
-        using (var caddyScale = await client.PostAsJsonAsync("/api/docker/service/ingress-caddy/scale" + Scope + "&version=1", new { replicas = 2 }))
-            Assert.Equal(HttpStatusCode.Forbidden, caddyScale.StatusCode);
-        using (var caddyRestart = await RestartAsync(client, "ingress-caddy", "key-caddy", version: 1))
-            Assert.Equal(HttpStatusCode.Forbidden, caddyRestart.StatusCode);
-
-        // Non-operational mutations remain 403 Forbidden for external services.
-        using (var updateSpec = await client.PostAsJsonAsync("/api/docker/service/ext-web/update" + Scope + "&version=10", new { }))
-            Assert.Equal(HttpStatusCode.Forbidden, updateSpec.StatusCode);
-        using (var updateEnv = await client.PutAsJsonAsync("/api/docker/service/ext-web/env" + Scope + "&version=10", new { variables = Array.Empty<object>() }))
-            Assert.Equal(HttpStatusCode.Forbidden, updateEnv.StatusCode);
-        using (var removeSvc = await client.DeleteAsync("/api/docker/service/ext-web" + Scope))
-            Assert.Equal(HttpStatusCode.Forbidden, removeSvc.StatusCode);
-
-        // Scale replicated external service: updates ONLY Mode.Replicated.Replicas and preserves unmodeled fields verbatim.
-        using (var scale = await client.PostAsJsonAsync("/api/docker/service/ext-web/scale" + Scope + "&version=10", new { replicas = 4 }))
-            Assert.Equal(HttpStatusCode.NoContent, scale.StatusCode);
-
-        Assert.Equal("spec", engine.LastRegistryAuthFrom);
-        var scaledWebSpec = engine.GetRawSpec("ext-web");
-        Assert.Equal(4UL, scaledWebSpec["Mode"]!["Replicated"]!["Replicas"]!.GetValue<ulong>());
-        var expectedScaled = JsonNode.Parse(originalWebSpec.ToJsonString())!.AsObject();
-        expectedScaled["Mode"]!["Replicated"]!["Replicas"] = 4UL;
-        Assert.True(JsonNode.DeepEquals(expectedScaled, scaledWebSpec),
-            $"Scale modified fields other than Replicas.\nExpected: {expectedScaled}\nActual: {scaledWebSpec}");
-
-        // Rolling restart replicated external service: updates ONLY TaskTemplate.ForceUpdate.
-        using (var restart = await RestartAsync(client, "ext-web", "restart-web-1", version: 11))
-            Assert.Equal(HttpStatusCode.NoContent, restart.StatusCode);
-
-        Assert.Equal("spec", engine.LastRegistryAuthFrom);
-        var restartedWebSpec = engine.GetRawSpec("ext-web");
-        Assert.Equal(4UL, restartedWebSpec["TaskTemplate"]!["ForceUpdate"]!.GetValue<ulong>());
-        var expectedRestarted = JsonNode.Parse(scaledWebSpec.ToJsonString())!.AsObject();
-        expectedRestarted["TaskTemplate"]!["ForceUpdate"] = 4UL;
-        Assert.True(JsonNode.DeepEquals(expectedRestarted, restartedWebSpec),
-            $"Restart modified fields other than ForceUpdate.\nExpected: {expectedRestarted}\nActual: {restartedWebSpec}");
-
-        // Global external service: scale rejected (409), rolling restart succeeds and updates ONLY ForceUpdate.
-        var originalGlobalSpec = engine.GetRawSpec("ext-agent");
-        using (var scaleGlobal = await client.PostAsJsonAsync("/api/docker/service/ext-agent/scale" + Scope + "&version=20", new { replicas = 2 }))
-            Assert.Equal(HttpStatusCode.Conflict, scaleGlobal.StatusCode);
-        using (var restartGlobal = await RestartAsync(client, "ext-agent", "restart-global-1", version: 20))
-            Assert.Equal(HttpStatusCode.NoContent, restartGlobal.StatusCode);
-
-        var restartedGlobalSpec = engine.GetRawSpec("ext-agent");
-        Assert.Equal(1UL, restartedGlobalSpec["TaskTemplate"]!["ForceUpdate"]!.GetValue<ulong>());
-        var expectedGlobal = JsonNode.Parse(originalGlobalSpec.ToJsonString())!.AsObject();
-        expectedGlobal["TaskTemplate"]!["ForceUpdate"] = 1UL;
-        Assert.True(JsonNode.DeepEquals(expectedGlobal, restartedGlobalSpec));
-
-        // Replicated-job and global-job reject both scale and rolling restart with 409.
-        foreach (var jobId in new[] { "ext-job", "ext-global-job" })
-        {
-            using var jobScale = await client.PostAsJsonAsync($"/api/docker/service/{jobId}/scale{Scope}&version=30", new { replicas = 2 });
-            using var jobRestart = await RestartAsync(client, jobId, $"restart-{jobId}", version: 30);
-            Assert.Equal(HttpStatusCode.Conflict, jobScale.StatusCode);
-            Assert.Equal(HttpStatusCode.Conflict, jobRestart.StatusCode);
-        }
+        await AssertReadOnlyAsync(client, "/api", engine);
     }
 
-    [Fact]
-    public async Task ExternalOperations_SurfaceVersionConflictsOutOfSequenceRaces_AndKeepRestartRetriesIdempotent()
+    private static async Task AssertReadOnlyAsync(HttpClient client, string prefix, ExternalSwarmEngine engine)
     {
-        await using var engine = await ExternalSwarmEngine.StartAsync(SwarmId);
-        engine.SeedDefaultExternalServices();
-
-        using var factory = new ApiFactory
+        var before = engine.SnapshotExternalServices();
+        var services = prefix + "/docker/service/";
+        foreach (var (id, version) in new[] {
+            ("ext-web", 10), ("ext-agent", 20), ("ext-job", 30), ("ext-global-job", 30),
+            ("payments_web", 10), ("ingress-caddy", 1)
+        })
         {
-            DockerSocketPath = engine.SocketPath,
-            CaddyAdminSocketPath = engine.CaddySocketPath,
-            DeploymentPollIntervalMs = 60_000
-        };
-        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions { BaseAddress = new Uri("https://localhost") });
-        await DockerApiTests.SignInAsync(client);
-        using (var import = await client.PostAsync("/api/docker/import", null))
-            Assert.Equal(HttpStatusCode.NoContent, import.StatusCode);
+            var path = services + id;
+            var query = $"{Scope}&version={version}";
+            using var scale = await client.PostAsJsonAsync(path + "/scale" + query, new { replicas = 4 });
+            Assert.Equal(HttpStatusCode.Forbidden, scale.StatusCode);
 
-        // External tool updates the service version from 10 -> 11 out-of-band.
-        engine.BumpExternalVersion("ext-web");
+            using var request = new HttpRequestMessage(HttpMethod.Post, path + "/restart" + query);
+            request.Headers.Add("Idempotency-Key", $"restart-{id}");
+            using var restart = await client.SendAsync(request);
+            Assert.Equal(HttpStatusCode.Forbidden, restart.StatusCode);
+        }
 
-        // Stale version 10 must return 409 Conflict (even when scaling to the current replica count).
-        using (var staleScale = await client.PostAsJsonAsync("/api/docker/service/ext-web/scale" + Scope + "&version=10", new { replicas = 2 }))
-            Assert.Equal(HttpStatusCode.Conflict, staleScale.StatusCode);
-        using (var staleRestart = await RestartAsync(client, "ext-web", "stale-restart", version: 10))
-            Assert.Equal(HttpStatusCode.Conflict, staleRestart.StatusCode);
+        var web = services + "ext-web";
+        using var update = await client.PostAsJsonAsync(web + "/update" + Scope + "&version=10", new { });
+        using var env = await client.PutAsJsonAsync(web + "/env" + Scope + "&version=10", new { variables = Array.Empty<object>() });
+        using var remove = await client.DeleteAsync(web + Scope);
+        Assert.All(new[] { update, env, remove }, response => Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode));
         Assert.Equal(0, engine.ExternalUpdateCount);
-
-        // Concurrent Docker race returning HTTP 500 "update out of sequence" must be surfaced as 409 Conflict.
-        engine.SimulateOutOfSequenceNextUpdate = true;
-        using (var raceScale = await client.PostAsJsonAsync("/api/docker/service/ext-web/scale" + Scope + "&version=11", new { replicas = 3 }))
-        {
-            Assert.Equal(HttpStatusCode.Conflict, raceScale.StatusCode);
-            Assert.Contains("concurrently", await raceScale.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
-        }
-
-        engine.SimulateOutOfSequenceNextUpdate = true;
-        using (var raceRestart = await RestartAsync(client, "ext-web", "race-restart", version: 11))
-        {
-            Assert.Equal(HttpStatusCode.Conflict, raceRestart.StatusCode);
-            Assert.Contains("concurrently", await raceRestart.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
-        }
-
-        // After conflict cleanup, a fresh restart with the current version succeeds (ForceUpdate 3 -> 4, not skipped to 5).
-        using (var retryAfterRace = await RestartAsync(client, "ext-web", "fresh-restart", version: 11))
-            Assert.Equal(HttpStatusCode.NoContent, retryAfterRace.StatusCode);
-        Assert.Equal(4UL, engine.GetRawSpec("ext-web")["TaskTemplate"]!["ForceUpdate"]!.GetValue<ulong>());
-
-        // Idempotent retry with the same key after commit succeeds (204) even though Docker is now at version 12.
-        var updatesBeforeReplay = engine.ExternalUpdateCount;
-        using (var idempotentReplay = await RestartAsync(client, "ext-web", "fresh-restart", version: 11))
-            Assert.Equal(HttpStatusCode.NoContent, idempotentReplay.StatusCode);
-        Assert.Equal(updatesBeforeReplay, engine.ExternalUpdateCount);
+        Assert.Equal(0, engine.ExternalRemoveCount);
+        Assert.Equal(before, engine.SnapshotExternalServices());
     }
 
     [Fact]
-    public async Task RemoteSwarm_InspectsScalesAndRestartsExternalServices_WhilePreservingSpecsOnSetup()
+    public async Task RemoteSwarm_ExposesExternalServicesReadOnly()
     {
         await using var engine = await ExternalSwarmEngine.StartAsync(SwarmId);
         engine.SeedDefaultExternalServices();
@@ -359,19 +255,9 @@ public sealed class ExternalServicesApiTests
             Assert.Equal("replicated", inspected.ServiceMode);
             Assert.Equal(2, inspected.Tasks?.Length);
 
-            // Scale and restart via remote agent with optimistic version check.
-            using (var scale = await client.PostAsJsonAsync(prefix + "/docker/service/ext-web/scale" + Scope + "&version=10", new { replicas = 3 }))
-                Assert.Equal(HttpStatusCode.NoContent, scale.StatusCode);
-            Assert.Equal(3UL, engine.GetRawSpec("ext-web")["Mode"]!["Replicated"]!["Replicas"]!.GetValue<ulong>());
-
-            using (var stale = await client.PostAsJsonAsync(prefix + "/docker/service/ext-web/scale" + Scope + "&version=10", new { replicas = 5 }))
-                Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
-
-            using var restartReq = new HttpRequestMessage(HttpMethod.Post, prefix + "/docker/service/ext-agent/restart" + Scope + "&version=20");
-            restartReq.Headers.Add("Idempotency-Key", "remote-global-restart");
-            using (var restart = await client.SendAsync(restartReq))
-                Assert.Equal(HttpStatusCode.NoContent, restart.StatusCode);
-            Assert.Equal(1UL, engine.GetRawSpec("ext-agent")["TaskTemplate"]!["ForceUpdate"]!.GetValue<ulong>());
+            Assert.False(inspected.CanScale);
+            Assert.False(inspected.CanRestart);
+            await AssertReadOnlyAsync(client, prefix, engine);
 
             // Remote logs: supported driver streams logs, unsupported driver returns 501.
             using (var remoteLogs = await client.GetAsync(prefix + "/docker/service/ext-web/logs" + Scope + "&tail=10", HttpCompletionOption.ResponseHeadersRead))
@@ -390,14 +276,6 @@ public sealed class ExternalServicesApiTests
             cts.Cancel();
             await running;
         }
-    }
-
-    private static Task<HttpResponseMessage> RestartAsync(HttpClient client, string id, string key, ulong? version)
-    {
-        var path = $"/api/docker/service/{id}/restart{Scope}" + (version is { } v ? $"&version={v}" : "");
-        var request = new HttpRequestMessage(HttpMethod.Post, path);
-        request.Headers.Add("Idempotency-Key", key);
-        return client.SendAsync(request);
     }
 
     private sealed class ExternalSwarmEngine : IAsyncDisposable
@@ -424,8 +302,6 @@ public sealed class ExternalServicesApiTests
         public string CaddySocketPath => SocketPath;
         public int ExternalUpdateCount { get; private set; }
         public int ExternalRemoveCount { get; private set; }
-        public string? LastRegistryAuthFrom { get; private set; }
-        public bool SimulateOutOfSequenceNextUpdate { get; set; }
 
         private ExternalSwarmEngine(WebApplication app, string socketPath)
         {
@@ -626,11 +502,6 @@ public sealed class ExternalServicesApiTests
                 .Where(s => !s.IsIngress)
                 .ToDictionary(s => s.Id, s => (s.Version, s.Spec.ToJsonString()), StringComparer.Ordinal);
 
-        public JsonObject GetRawSpec(string id) =>
-            JsonNode.Parse(_services[id].Spec.ToJsonString())!.AsObject();
-
-        public void BumpExternalVersion(string id) => _services[id].Version++;
-
         public void SetPendingGlobalJobIteration(string id, ulong iteration)
         {
             var svc = _services[id];
@@ -775,20 +646,14 @@ public sealed class ExternalServicesApiTests
                 return Results.Json(new { ID = id, Warnings = (string[]?)null });
             });
 
-            api.MapPost("/services/{id}/update", async (string id, ulong version, string? registryAuthFrom, HttpRequest request) =>
+            api.MapPost("/services/{id}/update", async (string id, ulong version, HttpRequest request) =>
             {
                 var svc = engine.FindService(id);
                 if (svc is null) return Results.NotFound(new { message = "not found" });
-                if (engine.SimulateOutOfSequenceNextUpdate)
-                {
-                    engine.SimulateOutOfSequenceNextUpdate = false;
-                    return Results.Json(new { message = "rpc error: code = Unknown desc = update out of sequence" }, statusCode: 500);
-                }
                 if (svc.Version != version)
                     return Results.Json(new { message = "rpc error: code = Unknown desc = update out of sequence" }, statusCode: 500);
 
                 var updatedSpec = (await JsonNode.ParseAsync(request.Body))!.AsObject();
-                engine.LastRegistryAuthFrom = registryAuthFrom;
                 svc.Spec = updatedSpec;
                 svc.Version++;
                 if (!svc.IsIngress)

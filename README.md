@@ -136,6 +136,10 @@ Build the API and agent from the same revision. When upgrading the agent, recrea
 
 To test remote ingress, run `docker build -f Dockerfile.agent -t unhost-agent:local .` and set `$env:UNHOST_SMOKE_AGENT_IMAGE = 'unhost-agent:local'` alongside `UNHOST_SMOKE_IMAGE` before running the smoke tests. Leave the agent variable unset to test local ingress.
 
+## External Swarm services
+
+The **External Swarm services** list shows services managed outside UnHost on local and remote Swarms. You can inspect status, tasks, and logs when the logging driver supports them. These services are read-only in the UI and API. Use the tool that deployed the service to scale, restart, update, or remove it.
+
 ## Publish a web application
 
 Initialize or import the Swarm to create its Caddy service and ingress network. Caddy publishes TCP 80 and TCP/UDP 443 in host mode on the pinned Swarm manager, so point the application's DNS A or AAAA records at that manager's public address (or a load balancer forwarding those ports to that manager) and allow inbound TCP 80 and TCP/UDP 443. Other Swarm nodes do not automatically accept ingress traffic. If those ports are already reserved by another reverse proxy or Swarm service, free them before retrying setup. On an upgraded Compose installation, recreate the UnHost container with the new admin volume and select **Set up ingress** on the **Local cluster** page (or call `POST /api/docker/import`) to provision or repair the Caddy service.

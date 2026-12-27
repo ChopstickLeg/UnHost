@@ -72,6 +72,34 @@ public sealed class DockerApiTests
         Assert.Null(engine.IngressRoute);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Ingress_DoesNotRepairOrDetachAfterOwnershipChanges(bool rollback)
+    {
+        await using var engine = await Engine.StartAsync("active", manager: true);
+        using var factory = new ApiFactory { DockerSocketPath = engine.SocketPath, CaddyAdminSocketPath = engine.SocketPath };
+        using var client = factory.NewClient();
+        await SignInAsync(client);
+        await ImportAsync(client);
+        using var create = await client.PostAsJsonAsync(CreateUrl, new { name = "web", image = $"{ImageRepository}@{ImageDigest}" });
+        Assert.Equal(HttpStatusCode.OK, create.StatusCode);
+        using var publish = await client.PostAsJsonAsync("/api/caddy" + Scope, new { name = "web", port = 8080, hostname = "app.example.com" });
+        Assert.Equal(HttpStatusCode.NoContent, publish.StatusCode);
+        var before = engine.UpdateCount;
+
+        // Another tool takes ownership after the initial check but before network cleanup.
+        if (rollback)
+            engine.AfterRollback = engine.ChangeOwnershipOutOfBand;
+        else
+            engine.AfterRouteDelete = engine.ChangeOwnershipOutOfBand;
+        using var result = rollback
+            ? await client.PostAsJsonAsync(ServiceUrl + "/update" + Scope + "&version=43&rollback=previous", new { })
+            : await client.DeleteAsync("/api/caddy/web" + Scope);
+        Assert.Equal(HttpStatusCode.Conflict, result.StatusCode);
+        Assert.Equal(before + (rollback ? 1 : 0), engine.UpdateCount);
+    }
+
     [Fact]
     public async Task Ingress_RejectsConflictingHostnameWithoutMutatingServiceAndCleansUpMissingServiceRoute()
     {
@@ -397,10 +425,8 @@ public sealed class DockerApiTests
         using var removeExternal = await client.DeleteAsync("/api/docker/service/external-test" + Scope);
         using var updateExternal = await client.PostAsJsonAsync("/api/docker/service/external-test/update" + Scope + "&version=42", new { });
         using var restartExternal = await RestartAsync(client, "external-test", "first");
-        Assert.All(new[] { removeExternal, updateExternal },
+        Assert.All(new[] { scaleExternal, removeExternal, updateExternal, restartExternal },
             response => Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode));
-        Assert.All(new[] { scaleExternal, restartExternal },
-            response => Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode));
         Assert.Equal(0, engine.UpdateCount);
         Assert.Equal(0, engine.RemoveCount);
     }
@@ -657,6 +683,8 @@ public sealed class DockerApiTests
         foreach (var item in new[] { Assert.Single(listed!, x => x.Managed), detail! })
         {
             Assert.Equal("worker", item.Kind);
+            Assert.True(item.CanScale);
+            Assert.True(item.CanRestart);
             Assert.Equal($"{ImageRepository}@{ImageDigest}", item.Image);
             Assert.Equal(ImageDigest, item.Digest);
             Assert.Equal(2UL, item.DesiredReplicas);
@@ -666,6 +694,30 @@ public sealed class DockerApiTests
             Assert.Equal(new ServiceTaskError("task-rejected", "rejected", "pull failed", "No such image"),
                 Assert.Single(item.TaskErrors!));
         }
+    }
+
+    [Fact]
+    public async Task ApplicationActions_RejectScaleAndRestartAfterOwnershipChanges()
+    {
+        await using var engine = await Engine.StartAsync("active", manager: true);
+        using var factory = new ApiFactory { DockerSocketPath = engine.SocketPath };
+        using var client = factory.NewClient();
+        await SignInAsync(client);
+        await ImportAsync(client);
+        using var create = await client.PostAsJsonAsync(CreateUrl, new { name = "web", image = $"{ImageRepository}@{ImageDigest}" });
+        Assert.Equal(HttpStatusCode.OK, create.StatusCode);
+
+        engine.ChangeOwnershipOutOfBand();
+        var detail = await client.GetFromJsonAsync<ServiceListItemResponse>(ServiceUrl + Scope);
+        Assert.False(detail!.Managed);
+        Assert.False(detail.CanScale);
+        Assert.False(detail.CanRestart);
+
+        using var scale = await client.PostAsJsonAsync(ServiceUrl + "/scale" + Scope + "&version=43", new { replicas = 3 });
+        using var restart = await RestartAsync(client, "service-test", "after-ownership-change");
+        Assert.Equal(HttpStatusCode.Conflict, scale.StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, restart.StatusCode);
+        Assert.Equal(0, engine.UpdateCount);
     }
 
     [Fact]
@@ -922,6 +974,15 @@ public sealed class DockerApiTests
         public Dictionary<string, Dictionary<string, string>> Volumes { get; } = new(StringComparer.Ordinal);
         public List<JsonElement> ExtraRoutes { get; } = [];
         public void DropServiceOutOfBand() => _service = null;
+        public Action? AfterRouteDelete { get; set; }
+        public Action? AfterRollback { get; set; }
+        public void ChangeOwnershipOutOfBand()
+        {
+            var spec = System.Text.Json.Nodes.JsonNode.Parse(_service!.Value.GetRawText())!;
+            spec["Labels"]!["unhost.intent"] = "another-intent";
+            _service = JsonSerializer.SerializeToElement(spec);
+            _serviceVersion++;
+        }
         public JsonElement CreatedSpec { get; private set; }
         public JsonElement UpdatedSpec { get; private set; }
         public string? CreateRegistryAuth { get; private set; }
@@ -1002,6 +1063,7 @@ public sealed class DockerApiTests
             {
                 if (!engine.IngressRoute.HasValue) return Results.NotFound();
                 engine.IngressRoute = null;
+                engine.AfterRouteDelete?.Invoke();
                 return Results.Ok();
             });
             app.MapGet("/version", () =>
@@ -1135,6 +1197,7 @@ public sealed class DockerApiTests
                 engine.UpdateRegistryAuth = request.Headers["X-Registry-Auth"].ToString();
                 engine.UpdateRegistryAuthFrom = request.Query["registryAuthFrom"].ToString();
                 engine.UpdateRollback = rollback;
+                if (rollback == "previous") engine.AfterRollback?.Invoke();
                 engine.UpdateCount++;
                 engine._serviceVersion++;
                 if (engine.FailAfterUpdate)
