@@ -34,6 +34,8 @@ namespace Unhost.API.Endpoints;
 [JsonSerializable(typeof(ServiceListItemResponse[]))]
 [JsonSerializable(typeof(ScaleApplicationRequest))]
 [JsonSerializable(typeof(ServiceListItemResponse))]
+[JsonSerializable(typeof(ServiceTaskResponse))]
+[JsonSerializable(typeof(ServiceTaskResponse[]))]
 [JsonSerializable(typeof(DockerLogEntry))]
 [JsonSerializable(typeof(AddRouteRequest))]
 [JsonSerializable(typeof(IngressStatusResponse))]

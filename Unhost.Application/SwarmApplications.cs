@@ -575,6 +575,8 @@ public sealed partial class SwarmApplications(
             ExtractPinnedNodeId(service.Spec.TaskTemplate?.Placement?.Constraints) is not null;
         var (nodes, trackedVolumes) = await LoadStorageContextIfNeededAsync(swarm, needsStorageContext, cancellation);
         var storage = ApplicationVolumes.DescribeStorage(service.Spec, nodes, trackedVolumes, tasks);
+        var taskNodes = await TryLoadNodesForTasksAsync(nodes, tasks, cancellation);
+        var taskResponses = DescribeTasks(tasks, taskNodes);
         ApplicationSettingsResponse? settings = null;
         ApplicationGitSourceResponse? gitSource = null;
         ApplicationDeploymentResponse? latestDeployment = null;
@@ -609,7 +611,7 @@ public sealed partial class SwarmApplications(
             }
         }
 
-        return Describe(service, tasks, application, settings, swarmSecrets, gitSource, latestDeployment, lastWorkingDeployment, storage);
+        return Describe(service, tasks, application, settings, swarmSecrets, gitSource, latestDeployment, lastWorkingDeployment, storage, taskResponses);
     }
 
     public async Task<ServiceListItemResponse[]> ListAsync(string swarm, CancellationToken cancellation)
@@ -697,7 +699,7 @@ public sealed partial class SwarmApplications(
         return new(application.IntentId, application.Name, image, null,
             separator < 0 ? null : image![(separator + 1)..], desired, 0, status, message, [], true,
             spec?.Labels?.GetValueOrDefault(KindLabel), application.RegistryCredentialId,
-            Storage: storage);
+            Storage: storage, ServiceMode: "replicated", CanScale: false, CanRestart: false);
     }
 
     private static bool HasSecretWithMissingFileName(DockerServiceListItem service, DockerSwarmTask[] tasks)
@@ -741,18 +743,64 @@ public sealed partial class SwarmApplications(
         ApplicationGitSourceResponse? gitSource = null,
         ApplicationDeploymentResponse? latestDeployment = null,
         ApplicationDeploymentResponse? lastWorkingDeployment = null,
-        ApplicationStorageResponse? storage = null)
+        ApplicationStorageResponse? storage = null,
+        ServiceTaskResponse[]? taskResponses = null)
     {
         var image = service.Spec.TaskTemplate?.ContainerSpec?.Image;
         var separator = image?.IndexOf('@') ?? -1;
-        var desired = service.ServiceStatus?.DesiredTasks ?? service.Spec.Mode?.Replicated?.Replicas ??
-            (ulong)tasks.Count(task => task.DesiredState == "running");
-        var running = service.ServiceStatus?.RunningTasks ??
-            (ulong)tasks.Count(task => task.Status?.State == "running");
+        var (serviceMode, canScale, canRestart) = ClassifyServiceMode(service.Spec.Mode);
+        var isJob = IsJobMode(serviceMode);
+        var currentJobIteration = isJob ? service.JobStatus?.JobIteration?.Index : null;
+        var relevantTasks = currentJobIteration is { } iteration
+            ? tasks.Where(task => task.JobIteration?.Index == iteration).ToArray()
+            : tasks;
+
+        ulong desired;
+        ulong running;
+        ulong? completedTasks;
+        if (serviceMode == "replicated-job")
+        {
+            desired = service.Spec.Mode?.ReplicatedJob?.TotalCompletions
+                ?? service.Spec.Mode?.ReplicatedJob?.MaxConcurrent
+                ?? 1UL;
+            running = service.ServiceStatus?.RunningTasks
+                ?? (ulong)relevantTasks.Count(task => task.Status?.State == "running");
+            completedTasks = service.ServiceStatus?.CompletedTasks
+                ?? (ulong)relevantTasks.Count(task => task.Status?.State == "complete");
+        }
+        else if (serviceMode == "global-job")
+        {
+            running = service.ServiceStatus?.RunningTasks
+                ?? (ulong)relevantTasks.Count(task => task.Status?.State == "running");
+            var completed = service.ServiceStatus?.CompletedTasks
+                ?? (ulong)relevantTasks.Count(task => task.Status?.State == "complete");
+            completedTasks = completed;
+            if (service.ServiceStatus is { } statusSummary)
+            {
+                // SwarmKit's DesiredTasks for global jobs counts outstanding (non-completed) tasks.
+                desired = checked(completed + statusSummary.DesiredTasks);
+            }
+            else
+            {
+                var outstanding = (ulong)relevantTasks.Count(task =>
+                    task.DesiredState is "running" or "complete" && task.Status?.State != "complete");
+                desired = checked(completed + outstanding);
+            }
+        }
+        else
+        {
+            desired = service.ServiceStatus?.DesiredTasks
+                ?? service.Spec.Mode?.Replicated?.Replicas
+                ?? (ulong)tasks.Count(task => task.DesiredState == "running");
+            running = service.ServiceStatus?.RunningTasks
+                ?? (ulong)tasks.Count(task => task.Status?.State == "running");
+            completedTasks = null;
+        }
+
         var template = service.Spec.TaskTemplate;
         var updateState = service.UpdateStatus?.State;
         var rolledBack = updateState?.StartsWith("rollback", StringComparison.Ordinal) == true;
-        var currentTemplateTasks = tasks
+        var currentTemplateTasks = relevantTasks
             .Where(task => rolledBack || task.Spec is null || template is null ||
                 (task.Spec.ForceUpdate.GetValueOrDefault() == template.ForceUpdate.GetValueOrDefault() &&
                  task.Spec.ContainerSpec?.Image == template.ContainerSpec?.Image &&
@@ -765,7 +813,8 @@ public sealed partial class SwarmApplications(
         var managed = application is not null && IsOwned(application, service);
         var settingsMismatch = managed && !rolledBack && desired > 0 &&
             (settings is { InSync: false } || HasRunningTaskSettingsMismatch(service, tasks, swarmSecrets));
-        var ready = running == desired && !settingsMismatch;
+        var jobCompleted = isJob && completedTasks is { } done && done >= desired && running == 0;
+        var ready = isJob ? jobCompleted : running == desired && !settingsMismatch;
 
         // Keep the latest failure per unavailable slot even when SwarmKit spawns a preparing replacement,
         // and retain rollback-causing task errors after SwarmKit restores the previous spec.
@@ -776,12 +825,12 @@ public sealed partial class SwarmApplications(
                 .ThenByDescending(task => task.DesiredState == "running")
                 .ToArray();
             var latest = ordered[0];
-            if (latest.Status?.State == "running" && !rolledBack)
+            if ((latest.Status?.State == "running" || (isJob && latest.Status?.State == "complete")) && !rolledBack)
                 continue;
 
             var failure = ordered.FirstOrDefault(task =>
                 (!string.IsNullOrWhiteSpace(task.Status?.Err) || task.Status?.State is "rejected" or "failed") &&
-                (rolledBack || task.DesiredState == "running" ||
+                (rolledBack || task.DesiredState == "running" || (isJob && task.DesiredState == "complete") ||
                     ((!ready || updateState is "updating" or "paused") &&
                      (service.Spec.Mode?.Replicated?.Replicas is not { } replicas || task.Slot <= replicas))));
             if (failure is not null)
@@ -798,6 +847,7 @@ public sealed partial class SwarmApplications(
             : updateState is not null && (updateState != "completed" || ready)
                 ? updateState
                 : (errors.Length > 0 && !ready ? "degraded" :
+                    isJob ? (jobCompleted ? "completed" : "running") :
                     ready ? "ready" : "deploying");
         var rolloutMessage = storageWaiting
             ? (string.IsNullOrWhiteSpace(service.UpdateStatus?.Message)
@@ -805,12 +855,17 @@ public sealed partial class SwarmApplications(
                 : $"{storage!.WaitingReason} ({service.UpdateStatus.Message})")
             : service.UpdateStatus?.Message;
         var effectiveCredentialId = managed ? application?.RegistryCredentialId : null;
+        var stackName = service.Spec.Labels?.GetValueOrDefault(StackNamespaceLabel);
+        if (string.IsNullOrWhiteSpace(stackName)) stackName = null;
+        var logDriver = service.Spec.TaskTemplate?.LogDriver?.Name;
+        if (string.IsNullOrWhiteSpace(logDriver)) logDriver = null;
+
         return new(service.Id, service.Spec.Name!, image, service.Version?.Index,
             separator < 0 ? null : image![(separator + 1)..], desired, running, status, rolloutMessage,
             errors, managed, managed ? service.Spec.Labels?.GetValueOrDefault(KindLabel) : null,
             effectiveCredentialId, managed ? settings : null, managed ? gitSource : null,
             managed ? latestDeployment : null, managed ? lastWorkingDeployment : null,
-            storage);
+            storage, serviceMode, canScale, canRestart, stackName, logDriver, completedTasks, taskResponses);
     }
 
     public async Task<UpdateServiceResponse> UpdateAsync(string swarm, string id, ulong version, DockerServiceSpec spec,
@@ -2707,7 +2762,9 @@ public sealed partial class SwarmApplications(
         return Convert.ToHexString(hash.GetHashAndReset());
     }
 
-    public async Task ChangeAsync(string swarm, string id, ulong? replicas, string? restartKey, CancellationToken cancellation)
+    public async Task ChangeAsync(
+        string swarm, string id, ulong? replicas, string? restartKey, CancellationToken cancellation,
+        ulong? expectedVersion = null)
     {
         var swarmGate = gate.ForSwarm(swarm);
         await swarmGate.WaitAsync(cancellation);
@@ -2715,11 +2772,35 @@ public sealed partial class SwarmApplications(
         try
         {
             await CheckClusterAsync(swarm, cancellation);
-            var service = await GetManagedAsync(swarm, id, cancellation);
+            var inspection = await docker.InspectServiceWithRawSpecAsync(id, cancellation);
+            var service = inspection.Service;
+            if (id != service.Id)
+                throw new ApplicationProblem(403, "Use the immutable Docker service ID to perform this action.");
+            if (service.Version is null)
+                throw new JsonException("Docker returned a service without its version.");
+            if (service.Spec.Name == SwarmIngress.IngressName &&
+                service.Spec.Labels?.GetValueOrDefault(SwarmIngress.IngressOwnership) == swarm)
+            {
+                throw new ApplicationProblem(403, "UnHost manages the cluster ingress service automatically.");
+            }
+
+            var application = await store.FindAsync(swarm, service.Spec.Name!, cancellation);
+            if (application is null || !IsOwned(application, service))
+            {
+                await ChangeExternalAsync(swarm, inspection, replicas, restartKey, expectedVersion, cancellation);
+                return;
+            }
+
+            if (application.Removing)
+                throw new ApplicationProblem(409, "This application is being removed.");
+
             var spec = service.Spec;
             (string SwarmId, string ServiceId, string Key)? completedBaseline = null;
+            SwarmRestart? createdRestart = null;
             if (replicas is { } count)
             {
+                if (expectedVersion is { } version && service.Version.Index != version)
+                    throw new ApplicationProblem(409, "The application changed in Docker. Refresh before scaling.");
                 if (count > 1 && HasWritableLocalVolume(spec))
                     throw new ApplicationProblem(400, ApplicationVolumes.SingleWriterReplicaMessage);
                 if (spec.Mode?.Replicated?.Replicas == count)
@@ -2734,15 +2815,7 @@ public sealed partial class SwarmApplications(
                 var restart = await store.FindRestartAsync(swarm, id, restartKey!, cancellation);
                 var isRetry = restart is not null;
                 var baselineKey = (swarm, id, restartKey!);
-                if (restart is null)
-                {
-                    var highest = Math.Max(current, await store.MaxRestartForceUpdateAsync(swarm, id, cancellation));
-                    restart = new() { SwarmId = swarm, ServiceId = id, RequestKey = restartKey!, ForceUpdate = checked(highest + 1) };
-                    store.Add(restart);
-                    await store.SaveAsync(cancellation);
-                    gate.RestartBaselines[baselineKey] = service.UpdateStatus?.StartedAt;
-                }
-                if (current >= restart.ForceUpdate)
+                if (isRetry && current >= restart!.ForceUpdate)
                 {
                     gate.RestartBaselines.TryRemove(baselineKey, out _);
                     return;
@@ -2756,15 +2829,27 @@ public sealed partial class SwarmApplications(
                     throw new ApplicationProblem(422, "A previous restart rolled back. Refresh the application and start a new restart.");
                 }
 
+                if (expectedVersion is { } version && service.Version.Index != version)
+                    throw new ApplicationProblem(409, "The application changed in Docker. Refresh before restarting.");
+
+                if (restart is null)
+                {
+                    var highest = Math.Max(current, await store.MaxRestartForceUpdateAsync(swarm, id, cancellation));
+                    restart = new() { SwarmId = swarm, ServiceId = id, RequestKey = restartKey!, ForceUpdate = checked(highest + 1) };
+                    store.Add(restart);
+                    await store.SaveAsync(cancellation);
+                    createdRestart = restart;
+                    gate.RestartBaselines[baselineKey] = service.UpdateStatus?.StartedAt;
+                }
+
                 completedBaseline = baselineKey;
                 spec = spec with { TaskTemplate = task with { ForceUpdate = restart.ForceUpdate } };
             }
 
-            var application = await store.FindAsync(swarm, service.Spec.Name!, cancellation);
             var isScalingDown = replicas is { } targetCount &&
                 targetCount <= (service.Spec.Mode?.Replicated?.Replicas ?? 0);
             if (HasCredentialLabelMismatch(swarm, application, service) ||
-                (!isScalingDown && !string.IsNullOrWhiteSpace(application?.RegistryCredentialId)))
+                (!isScalingDown && !string.IsNullOrWhiteSpace(application.RegistryCredentialId)))
             {
                 await gate.CredentialGate.WaitAsync(cancellation);
                 credentialGateHeld = true;
@@ -2777,7 +2862,7 @@ public sealed partial class SwarmApplications(
 
             string? changeRegistryAuth = null;
             string? changeAuthFrom = "spec";
-            if (!isScalingDown && !string.IsNullOrWhiteSpace(application?.RegistryCredentialId) && registries is not null)
+            if (!isScalingDown && !string.IsNullOrWhiteSpace(application.RegistryCredentialId) && registries is not null)
             {
                 var resolved = await registries.ResolveAuthForImageAsync(
                     application.RegistryCredentialId,
@@ -2795,12 +2880,22 @@ public sealed partial class SwarmApplications(
 
             try
             {
-                await docker.UpdateServiceAsync(id, service.Version!.Index, spec, changeAuthFrom, registryAuth: changeRegistryAuth, cancellationToken: CancellationToken.None);
+                await docker.UpdateServiceAsync(id, service.Version.Index, spec, changeAuthFrom, registryAuth: changeRegistryAuth, cancellationToken: CancellationToken.None);
+            }
+            catch (HttpRequestException error) when (DockerService.IsUpdateOutOfSequence(error))
+            {
+                if (prePersistedHold)
+                    await SetSecretHoldAsync(application, priorHold, CancellationToken.None);
+                if (createdRestart is not null && completedBaseline is { } rejectedKey)
+                    await CleanupRejectedRestartAsync(false, createdRestart, rejectedKey);
+                throw new ApplicationProblem(409, "The application was modified concurrently in Docker. Refresh before retrying.");
             }
             catch (HttpRequestException error) when (error.StatusCode is { } status && (int)status is >= 400 and < 500)
             {
                 if (prePersistedHold)
                     await SetSecretHoldAsync(application, priorHold, CancellationToken.None);
+                if (createdRestart is not null && completedBaseline is { } rejectedKey)
+                    await CleanupRejectedRestartAsync(false, createdRestart, rejectedKey);
                 throw;
             }
             catch

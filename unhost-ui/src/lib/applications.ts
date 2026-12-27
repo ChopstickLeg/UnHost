@@ -5,12 +5,27 @@ import { isApplicationStorage, type ApplicationStorage, type VolumeMountInput } 
 import { swarmRequest, type SwarmTarget } from '@/lib/target'
 
 export type ApplicationKind = 'web' | 'worker'
+export type ServiceMode = 'replicated' | 'global' | 'replicated-job' | 'global-job' | 'unknown'
 
 interface TaskError {
   taskId: string
   state: string | null
   message: string | null
   error: string | null
+}
+
+export interface ServiceTask {
+  taskId: string
+  slot: number | null
+  nodeId: string | null
+  nodeHostname: string | null
+  desiredState: string | null
+  state: string | null
+  message: string | null
+  error: string | null
+  image: string | null
+  createdAt: string | null
+  updatedAt: string | null
 }
 
 export type EnvironmentVariableStatus = 'active' | 'changing' | 'adding' | 'mixed' | 'waiting' | 'unknown'
@@ -70,6 +85,13 @@ export interface Application {
   latestDeployment?: ApplicationDeployment | null
   lastWorkingDeployment?: ApplicationDeployment | null
   storage?: ApplicationStorage | null
+  serviceMode?: ServiceMode | null
+  canScale?: boolean
+  canRestart?: boolean
+  stackName?: string | null
+  logDriver?: string | null
+  completedTasks?: number | null
+  tasks?: ServiceTask[] | null
 }
 
 interface Deployment {
@@ -110,6 +132,26 @@ function isReplicaCount(value: unknown): value is number | null {
 function isTaskError(value: unknown): value is TaskError {
   return isObject(value) && typeof value.taskId === 'string' && isNullableString(value.state) &&
     isNullableString(value.message) && isNullableString(value.error)
+}
+
+function isServiceMode(value: unknown): value is ServiceMode {
+  return value === 'replicated' || value === 'global' ||
+    value === 'replicated-job' || value === 'global-job' || value === 'unknown'
+}
+
+function isServiceTask(value: unknown): value is ServiceTask {
+  return isObject(value) &&
+    typeof value.taskId === 'string' &&
+    isNullableNumber(value.slot) &&
+    isNullableString(value.nodeId) &&
+    isNullableString(value.nodeHostname) &&
+    isNullableString(value.desiredState) &&
+    isNullableString(value.state) &&
+    isNullableString(value.message) &&
+    isNullableString(value.error) &&
+    isNullableString(value.image) &&
+    isNullableString(value.createdAt) &&
+    isNullableString(value.updatedAt)
 }
 
 function isEnvironmentVariableStatus(value: unknown): value is EnvironmentVariableStatus {
@@ -162,6 +204,13 @@ function isApplication(value: unknown): value is Application {
     (value.latestDeployment === undefined || value.latestDeployment === null || isApplicationDeployment(value.latestDeployment)) &&
     (value.lastWorkingDeployment === undefined || value.lastWorkingDeployment === null || isApplicationDeployment(value.lastWorkingDeployment)) &&
     (value.storage === undefined || value.storage === null || isApplicationStorage(value.storage)) &&
+    (value.serviceMode === undefined || value.serviceMode === null || isServiceMode(value.serviceMode)) &&
+    (value.canScale === undefined || typeof value.canScale === 'boolean') &&
+    (value.canRestart === undefined || typeof value.canRestart === 'boolean') &&
+    (value.stackName === undefined || isNullableString(value.stackName)) &&
+    (value.logDriver === undefined || isNullableString(value.logDriver)) &&
+    (value.completedTasks === undefined || isNullableNumber(value.completedTasks)) &&
+    (value.tasks === undefined || value.tasks === null || (Array.isArray(value.tasks) && value.tasks.every(isServiceTask))) &&
     isReplicaCount(value.desiredReplicas) && isReplicaCount(value.runningReplicas) &&
     isNullableString(value.rolloutStatus) && isNullableString(value.rolloutMessage) &&
     (value.taskErrors === null || (Array.isArray(value.taskErrors) && value.taskErrors.every(isTaskError)))
@@ -360,14 +409,20 @@ export async function removeApplicationSecret(
   )
 }
 
-export async function scaleApplication(swarmId: SwarmTarget, id: string, replicas: number): Promise<void> {
-  await applicationRequest(servicePath(id) + '/scale', swarmId, postJson({ replicas }))
+export async function scaleApplication(
+  swarmId: SwarmTarget, id: string, replicas: number, version?: number | null,
+): Promise<void> {
+  const extraQuery = version !== undefined && version !== null ? { version: String(version) } : undefined
+  await applicationRequest(servicePath(id) + '/scale', swarmId, postJson({ replicas }), undefined, extraQuery)
 }
 
-export async function restartApplication(swarmId: SwarmTarget, id: string, key: string): Promise<void> {
+export async function restartApplication(
+  swarmId: SwarmTarget, id: string, key: string, version?: number | null,
+): Promise<void> {
+  const extraQuery = version !== undefined && version !== null ? { version: String(version) } : undefined
   await applicationRequest(servicePath(id) + '/restart', swarmId, {
     method: 'POST', headers: { 'Idempotency-Key': key },
-  })
+  }, undefined, extraQuery)
 }
 
 export async function removeApplication(swarmId: SwarmTarget, id: string): Promise<void> {

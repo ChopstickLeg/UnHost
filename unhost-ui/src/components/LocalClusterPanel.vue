@@ -159,6 +159,9 @@ onBeforeUnmount(clearCopiedState)
         <template v-else>
           <div class="space-y-1">
             <p class="break-all text-sm text-muted-foreground">Swarm ID {{ cluster.swarmId }}</p>
+            <p v-if="!cluster.imported" class="text-xs text-muted-foreground">
+              Importing preserves existing Swarm service specifications and leaves their deployment configuration owned by their existing tooling.
+            </p>
             <p v-if="cluster.imported && cluster.ingressReady === false" class="text-sm text-amber-300">
               {{ cluster.ingressError || 'Cluster ingress is not ready.' }}
             </p>

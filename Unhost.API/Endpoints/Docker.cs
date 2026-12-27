@@ -222,23 +222,28 @@ public static class Docker
         return TypedResults.Ok(await applications.RemoveSecretAsync(SelectedSwarm(context), id, secretName, version, cancellation));
     }
 
-    private static async Task<IResult> ScaleService(string id, [FromBody] ScaleApplicationRequest request,
+    private static async Task<IResult> ScaleService(string id, [FromQuery] ulong? version,
+        [FromBody] ScaleApplicationRequest request,
         [FromServices] SwarmApplications applications, HttpContext context, CancellationToken cancellation)
     {
         if (request.Replicas is null)
             return Results.Problem("Provide the desired number of replicas.", statusCode: 400);
+        if (version is { } queryVersion && request.Version is { } bodyVersion && queryVersion != bodyVersion)
+            return Results.Problem("Query version does not match request body version.", statusCode: 400);
 
-        await applications.ChangeAsync(SelectedSwarm(context), id, request.Replicas, null, cancellation);
+        await applications.ChangeAsync(SelectedSwarm(context), id, request.Replicas, null, cancellation,
+            version ?? request.Version);
         return TypedResults.NoContent();
     }
 
-    private static async Task<IResult> RestartService(string id, [FromHeader(Name = "Idempotency-Key")] string? key,
+    private static async Task<IResult> RestartService(string id, [FromQuery] ulong? version,
+        [FromHeader(Name = "Idempotency-Key")] string? key,
         [FromServices] SwarmApplications applications, HttpContext context, CancellationToken cancellation)
     {
         if (string.IsNullOrWhiteSpace(key) || key.Length > 128)
             return Results.Problem("Provide an Idempotency-Key header of up to 128 characters. Reuse the key when retrying this restart.", statusCode: 400);
 
-        await applications.ChangeAsync(SelectedSwarm(context), id, null, key, cancellation);
+        await applications.ChangeAsync(SelectedSwarm(context), id, null, key, cancellation, version);
         return TypedResults.NoContent();
     }
 

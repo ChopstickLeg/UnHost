@@ -9,6 +9,7 @@ import ApplicationGitBuild from './ApplicationGitBuild.vue'
 import ApplicationStorage from './ApplicationStorage.vue'
 import ClusterVolumesPanel from './ClusterVolumesPanel.vue'
 import GitBuildProgress from './GitBuildProgress.vue'
+import ServiceTasks from './ServiceTasks.vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -36,6 +37,7 @@ const listError = ref('')
 const inspectError = ref('')
 const deployError = ref('')
 const actionError = ref('')
+const actionConflict = ref(false)
 const copyStatus = ref('')
 const deploying = ref(false)
 const deployOpen = ref(false)
@@ -91,7 +93,7 @@ const updating = ref(false)
 const updateError = ref('')
 const pending = ref(false)
 const confirming = ref(false)
-const restartKeys = new Map<string, string>()
+const pendingRestarts = new Map<string, { key: string; version: number | null }>()
 const retryingRestart = ref(false)
 const isDeployGitRunning = computed(() =>
   deployGitBuild.value !== null &&
@@ -106,6 +108,46 @@ const hasLiveService = computed(() => {
   const status = selected.value?.rolloutStatus
   return status !== 'pending' && status !== 'missing' && status !== 'removing'
 })
+const managedApplications = computed(() => applications.value.filter(item => item.managed))
+const externalServices = computed(() => applications.value.filter(item => !item.managed))
+const selectedCanScale = computed(() => {
+  const current = selected.value
+  if (!current || !hasLiveService.value) return false
+  if (current.managed) return true
+  if (typeof current.canScale === 'boolean') return current.canScale
+  return current.serviceMode === 'replicated'
+})
+const selectedCanRestart = computed(() => {
+  const current = selected.value
+  if (!current || !hasLiveService.value) return false
+  if (current.managed) return true
+  if (typeof current.canRestart === 'boolean') return current.canRestart
+  return current.serviceMode === 'replicated' || current.serviceMode === 'global'
+})
+const isSelectedJob = computed(() =>
+  selected.value?.serviceMode === 'replicated-job' || selected.value?.serviceMode === 'global-job',
+)
+
+function serviceModeLabel(mode: Application['serviceMode']) {
+  switch (mode) {
+    case 'replicated': return 'Replicated'
+    case 'global': return 'Global'
+    case 'replicated-job': return 'Replicated job'
+    case 'global-job': return 'Global job'
+    default: return 'Unknown mode'
+  }
+}
+
+function externalScaleUnavailableReason(mode: Application['serviceMode']) {
+  if (mode === 'global') return 'Replica scaling is unavailable for global services (Docker runs one task per eligible node).'
+  if (mode === 'replicated-job' || mode === 'global-job') return 'Replica scaling is unavailable for job services.'
+  return 'Replica scaling is unavailable for this service mode.'
+}
+
+function externalRestartUnavailableReason(mode: Application['serviceMode']) {
+  if (mode === 'replicated-job' || mode === 'global-job') return 'Rolling restarts are unavailable for job services.'
+  return 'Rolling restarts are unavailable for this service mode.'
+}
 let listRequest: AbortController | undefined
 let inspectRequest: AbortController | undefined
 let registriesRequest: AbortController | undefined
@@ -135,6 +177,13 @@ function replicaCount(value: string | number) {
 }
 
 function isTransitioning(application: Application) {
+  if (application.serviceMode === 'replicated-job' || application.serviceMode === 'global-job') {
+    return (
+      application.rolloutStatus !== 'completed' ||
+      (application.runningReplicas ?? 0) > 0 ||
+      (application.desiredReplicas !== null && (application.completedTasks ?? 0) < application.desiredReplicas)
+    )
+  }
   return (
     application.rolloutStatus === 'deploying' ||
     application.rolloutStatus === 'waiting' ||
@@ -219,9 +268,10 @@ async function inspect(id: string, silent = false) {
     updateOpen.value = false
     updateError.value = ''
     actionError.value = ''
+    actionConflict.value = false
     clearCopiedState()
     desired.value = ''
-    retryingRestart.value = restartKeys.has(id)
+    retryingRestart.value = pendingRestarts.has(id)
   }
   if (!silent) inspecting.value = true
   inspectError.value = ''
@@ -229,7 +279,14 @@ async function inspect(id: string, silent = false) {
   try {
     const application = await inspectApplication(props.swarmId, id, request.signal)
     if (request.signal.aborted) return
-    if (!selected.value || desired.value === (selected.value.desiredReplicas ?? '')) {
+    const versionChanged = selected.value !== null &&
+      selected.value.id === application.id &&
+      selected.value.version !== application.version
+    if (versionChanged && actionConflict.value && !pendingRestarts.has(application.id)) {
+      actionError.value = ''
+      actionConflict.value = false
+    }
+    if (!selected.value || desired.value === (selected.value.desiredReplicas ?? '') || (!silent && versionChanged)) {
       desired.value = application.desiredReplicas ?? ''
     }
     if (selectedId.value === id && application.id !== id) {
@@ -787,27 +844,35 @@ async function submitImageUpdate() {
 
 async function mutate(action: 'scale' | 'restart' | 'remove') {
   const application = selected.value
-  if (!application?.managed || busy.value || inspecting.value) return
-  if (action === 'remove' && !confirming.value) return
+  if (!application || busy.value || inspecting.value) return
+  if (action === 'remove' && (!application.managed || !confirming.value)) return
+  if (action === 'scale' && !selectedCanScale.value) return
+  if (action === 'restart' && !selectedCanRestart.value) return
   const id = application.id
+  const expectedVersion = !application.managed ? (application.version ?? null) : undefined
   pending.value = true
   actionError.value = ''
+  actionConflict.value = false
   try {
     if (action === 'scale') {
       const count = replicaCount(desired.value)
       if (count === null) throw new Error('Enter a non-negative whole number of replicas.')
-      await scaleApplication(props.swarmId, id, count)
+      await scaleApplication(props.swarmId, id, count, expectedVersion)
     } else if (action === 'restart') {
-      const key = restartKeys.get(id) ?? Array.from(
-        crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0'),
-      ).join('')
-      restartKeys.set(id, key)
-      await restartApplication(props.swarmId, id, key)
-      restartKeys.delete(id)
+      const existing = pendingRestarts.get(id)
+      const attempt = existing ?? {
+        key: Array.from(
+          crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0'),
+        ).join(''),
+        version: expectedVersion ?? null,
+      }
+      pendingRestarts.set(id, attempt)
+      await restartApplication(props.swarmId, id, attempt.key, !application.managed ? attempt.version : undefined)
+      pendingRestarts.delete(id)
       retryingRestart.value = false
     } else {
       await removeApplication(props.swarmId, id)
-      restartKeys.delete(id)
+      pendingRestarts.delete(id)
       clearSelection()
     }
     if (active) await refresh()
@@ -818,9 +883,18 @@ async function mutate(action: 'scale' | 'restart' | 'remove') {
       destination?.focus()
     }
   } catch (cause) {
+    const isConflict = cause instanceof ApplicationRequestError && cause.status === 409
+    actionConflict.value = isConflict
     if (action === 'restart') {
-      if (cause instanceof ApplicationRequestError && cause.status === 422) {
-        restartKeys.delete(id)
+      const definitiveNonRetryable = cause instanceof ApplicationRequestError && (
+        cause.status === 422 ||
+        cause.status === 400 ||
+        cause.status === 403 ||
+        cause.status === 404 ||
+        (!application.managed && cause.status === 409)
+      )
+      if (definitiveNonRetryable) {
+        pendingRestarts.delete(id)
         retryingRestart.value = false
       } else {
         retryingRestart.value = true
@@ -830,6 +904,12 @@ async function mutate(action: 'scale' | 'restart' | 'remove') {
   } finally {
     pending.value = false
   }
+}
+
+async function refreshAfterConflict() {
+  actionError.value = ''
+  actionConflict.value = false
+  await refresh()
 }
 
 async function copyDigest(digest: string) {
@@ -1178,23 +1258,66 @@ function statusColor(status: string | null) {
     <p v-else-if="!applications.length && !listError" class="text-sm text-muted-foreground">No applications or external services in this Swarm cluster.</p>
 
     <div class="grid items-start gap-5 lg:grid-cols-[clamp(18rem,25vw,28rem)_minmax(0,1fr)]">
-      <ul v-if="applications.length" aria-label="Applications and external services"
-        class="min-w-0 divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
-        <li v-for="application in applications" :key="application.id">
-          <button type="button" :aria-pressed="selectedId === application.id" :disabled="busy"
-            class="grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 border-l-2 border-transparent aria-pressed:border-foreground px-4 py-4 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:-outline-offset-2 aria-pressed:bg-muted disabled:opacity-60"
-            @click="inspect(application.id)">
-            <span class="truncate font-medium">{{ application.name }}</span>
-            <span class="tabular-nums">{{ application.runningReplicas ?? '—' }} / {{ application.desiredReplicas ?? '—' }}</span>
-            <span class="text-xs text-muted-foreground">
-              {{ application.managed ? (application.kind === 'worker' ? 'Worker application' : 'Web application') : 'External service' }}
-            </span>
-            <span class="text-right text-xs capitalize" :class="statusColor(application.rolloutStatus)">
-              {{ application.rolloutStatus?.replaceAll('_', ' ') }}
-            </span>
-          </button>
-        </li>
-      </ul>
+      <div v-if="applications.length" class="min-w-0 space-y-4">
+        <section v-if="managedApplications.length" aria-labelledby="managed-applications-heading" class="space-y-2">
+          <div class="flex items-center justify-between px-1">
+            <h3 id="managed-applications-heading" class="text-xs font-medium tracking-wide text-muted-foreground uppercase">
+              UnHost applications
+            </h3>
+            <span class="text-xs text-muted-foreground tabular-nums">{{ managedApplications.length }}</span>
+          </div>
+          <ul aria-label="UnHost applications"
+            class="min-w-0 divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
+            <li v-for="application in managedApplications" :key="application.id">
+              <button type="button" :aria-pressed="selectedId === application.id" :disabled="busy"
+                class="grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 border-l-2 border-transparent aria-pressed:border-foreground px-4 py-4 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:-outline-offset-2 aria-pressed:bg-muted disabled:opacity-60"
+                @click="inspect(application.id)">
+                <span class="truncate font-medium">{{ application.name }}</span>
+                <span class="tabular-nums">{{ application.runningReplicas ?? '—' }} / {{ application.desiredReplicas ?? '—' }}</span>
+                <span class="text-xs text-muted-foreground">
+                  {{ application.kind === 'worker' ? 'Worker application' : 'Web application' }}
+                </span>
+                <span class="text-right text-xs capitalize" :class="statusColor(application.rolloutStatus)">
+                  {{ application.rolloutStatus?.replaceAll('_', ' ') }}
+                </span>
+              </button>
+            </li>
+          </ul>
+        </section>
+
+        <section v-if="externalServices.length" aria-labelledby="external-services-heading" class="space-y-2">
+          <div class="flex items-center justify-between px-1">
+            <h3 id="external-services-heading" class="text-xs font-medium tracking-wide text-muted-foreground uppercase">
+              External Swarm services
+            </h3>
+            <span class="text-xs text-muted-foreground tabular-nums">{{ externalServices.length }}</span>
+          </div>
+          <ul aria-label="External Swarm services"
+            class="min-w-0 divide-y divide-border overflow-hidden rounded-xl border border-border bg-card">
+            <li v-for="service in externalServices" :key="service.id">
+              <button type="button" :aria-pressed="selectedId === service.id" :disabled="busy"
+                class="grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 border-l-2 border-transparent aria-pressed:border-foreground px-4 py-4 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:-outline-offset-2 aria-pressed:bg-muted disabled:opacity-60"
+                @click="inspect(service.id)">
+                <span class="truncate font-medium">{{ service.name }}</span>
+                <span class="tabular-nums">
+                  <template v-if="service.serviceMode === 'replicated-job' || service.serviceMode === 'global-job'">
+                    {{ service.completedTasks ?? 0 }} / {{ service.desiredReplicas ?? '—' }}
+                  </template>
+                  <template v-else>
+                    {{ service.runningReplicas ?? '—' }} / {{ service.desiredReplicas ?? '—' }}
+                  </template>
+                </span>
+                <span class="truncate text-xs text-muted-foreground">
+                  External{{ service.serviceMode ? ` · ${serviceModeLabel(service.serviceMode)}` : '' }}{{ service.stackName ? ` · ${service.stackName}` : '' }}
+                </span>
+                <span class="text-right text-xs capitalize" :class="statusColor(service.rolloutStatus)">
+                  {{ service.rolloutStatus?.replaceAll('_', ' ') }}
+                </span>
+              </button>
+            </li>
+          </ul>
+        </section>
+      </div>
 
       <div v-if="selectedId" class="min-w-0 space-y-4 lg:col-start-2">
         <div v-if="inspectError" class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card p-4">
@@ -1204,15 +1327,35 @@ function statusColor(status: string | null) {
         <p v-if="inspecting && !selected" role="status" class="text-sm text-muted-foreground">Inspecting application…</p>
         <article v-if="selected" aria-labelledby="selected-application" class="min-w-0 space-y-5 rounded-xl border border-border bg-card p-5">
           <header class="flex flex-wrap items-start justify-between gap-3">
-            <div class="min-w-0">
-              <h3 id="selected-application" tabindex="-1" class="break-all text-lg font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring/50">{{ selected.name }}</h3>
+            <div class="min-w-0 space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <h3 id="selected-application" tabindex="-1" class="break-all text-lg font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring/50">{{ selected.name }}</h3>
+                <span
+                  v-if="!selected.managed"
+                  class="rounded-full border border-border bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground"
+                >
+                  External Swarm service
+                </span>
+              </div>
               <p class="text-sm text-muted-foreground">
-                {{ selected.managed ? (selected.kind === 'worker' ? 'Worker application' : 'Web application') : 'External service · Read-only' }}
+                <template v-if="selected.managed">
+                  {{ selected.kind === 'worker' ? 'Worker application' : 'Web application' }}
+                </template>
+                <template v-else>
+                  Managed outside UnHost{{ selected.serviceMode ? ` · ${serviceModeLabel(selected.serviceMode)}` : '' }}{{ selected.stackName ? ` · Stack ${selected.stackName}` : '' }}
+                </template>
               </p>
             </div>
             <div class="text-sm">
               <p class="capitalize" :class="statusColor(selected.rolloutStatus)">{{ selected.rolloutStatus?.replaceAll('_', ' ') ?? 'Unknown status' }}</p>
-              <p class="text-muted-foreground"><span class="tabular-nums">{{ selected.runningReplicas ?? '—' }} / {{ selected.desiredReplicas ?? '—' }}</span> replicas running</p>
+              <p v-if="isSelectedJob" class="text-muted-foreground">
+                <span class="tabular-nums">{{ selected.completedTasks ?? 0 }} / {{ selected.desiredReplicas ?? '—' }}</span> completed
+                <span v-if="selected.runningReplicas" class="tabular-nums"> · {{ selected.runningReplicas }} running</span>
+              </p>
+              <p v-else class="text-muted-foreground">
+                <span class="tabular-nums">{{ selected.runningReplicas ?? '—' }} / {{ selected.desiredReplicas ?? '—' }}</span>
+                {{ !selected.managed && selected.serviceMode === 'global' ? 'tasks running' : 'replicas running' }}
+              </p>
             </div>
           </header>
 
@@ -1236,6 +1379,18 @@ function statusColor(status: string | null) {
             <div v-if="selectedRegistry" class="min-w-0">
               <dt class="text-muted-foreground">Registry credential</dt>
               <dd class="truncate text-xs">{{ selectedRegistry.name }} (<span class="font-mono">{{ selectedRegistry.serverAddress }}</span>)</dd>
+            </div>
+            <div v-if="!selected.managed && selected.serviceMode" class="min-w-0">
+              <dt class="text-muted-foreground">Service mode</dt>
+              <dd class="text-xs">{{ serviceModeLabel(selected.serviceMode) }}</dd>
+            </div>
+            <div v-if="!selected.managed && selected.version !== null && selected.version !== undefined" class="min-w-0">
+              <dt class="text-muted-foreground">Swarm version</dt>
+              <dd class="font-mono text-xs tabular-nums">#{{ selected.version }}</dd>
+            </div>
+            <div v-if="!selected.managed && selected.logDriver" class="min-w-0">
+              <dt class="text-muted-foreground">Logging driver</dt>
+              <dd class="font-mono text-xs">{{ selected.logDriver }}</dd>
             </div>
           </dl>
           <p v-if="selected.rolloutMessage" class="text-sm break-words text-muted-foreground">{{ selected.rolloutMessage }}</p>
@@ -1314,6 +1469,41 @@ function statusColor(status: string | null) {
             </div>
             <p v-if="actionError" role="alert" class="text-sm text-red-300">{{ actionError }}</p>
           </section>
+
+          <section v-else-if="hasLiveService" aria-label="External service operations" class="space-y-3 border-t border-border pt-4">
+            <p class="rounded-lg border border-border bg-muted/30 px-3.5 py-2.5 text-xs leading-5 text-muted-foreground">
+              Deployment configuration is managed outside UnHost. Scaling or restarting updates only replicas or force-update in Docker Swarm; a later external deploy (for example, <code class="font-mono">docker stack deploy</code> or CI) can reapply its configured settings.
+            </p>
+            <div class="flex flex-wrap items-center gap-2">
+              <form v-if="selectedCanScale" aria-label="Scale external service" class="flex flex-wrap items-center gap-2" @submit.prevent="mutate('scale')">
+                <Label for="external-desired-replicas">Replicas</Label>
+                <Input id="external-desired-replicas" v-model="desired" type="number" min="0" step="1" required
+                  class="w-20 tabular-nums" :disabled="busy || inspecting" />
+                <Button type="submit" variant="outline" :disabled="busy || inspecting">Scale</Button>
+              </form>
+              <Button v-if="selectedCanRestart" variant="outline" :disabled="busy || inspecting" @click="mutate('restart')">
+                {{ retryingRestart ? 'Retry restart' : 'Rolling restart' }}
+              </Button>
+            </div>
+            <p v-if="!selectedCanScale" class="text-xs text-muted-foreground">
+              {{ externalScaleUnavailableReason(selected.serviceMode) }}
+            </p>
+            <p v-if="!selectedCanRestart" class="text-xs text-muted-foreground">
+              {{ externalRestartUnavailableReason(selected.serviceMode) }}
+            </p>
+            <div v-if="actionError" class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/30 bg-red-950/20 px-3 py-2">
+              <p role="alert" class="text-sm text-red-300">{{ actionError }}</p>
+              <Button v-if="actionConflict" type="button" variant="outline" size="sm" :disabled="busy || inspecting" @click="refreshAfterConflict">
+                Refresh service
+              </Button>
+            </div>
+          </section>
+
+          <ServiceTasks
+            v-if="hasLiveService && selected.tasks"
+            :tasks="selected.tasks"
+            :service-mode="selected.serviceMode"
+          />
 
           <ApplicationStorage
             v-if="selected.managed && hasLiveService"

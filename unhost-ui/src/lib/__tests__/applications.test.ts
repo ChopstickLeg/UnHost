@@ -6,7 +6,9 @@ import {
   inspectApplication,
   listApplications,
   removeApplicationSecret,
+  restartApplication,
   rotateApplicationSecret,
+  scaleApplication,
   updateApplicationEnvironment,
 } from '../applications'
 import type { LogEvent } from '../applications'
@@ -123,4 +125,20 @@ it('parses ready and log events across CRLF and UTF-8 chunk boundaries', async (
   expect(events).toEqual([{ kind: 'ready' }, { kind: 'log', stream: 'stderr', text: 'café\n' }])
   expect(fetchMock).toHaveBeenCalledWith('/api/docker/service/app/logs?swarmId=cluster&tail=0',
     expect.objectContaining({ signal, headers: { Accept: 'text/event-stream' } }))
+})
+
+it('passes version query parameter on scale and restart requests when supplied', async () => {
+  fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }))
+  await scaleApplication('swarm-1', 'ext-1', 4, 12)
+  expect(fetchMock).toHaveBeenLastCalledWith(
+    '/api/docker/service/ext-1/scale?swarmId=swarm-1&version=12',
+    expect.objectContaining({ method: 'POST', body: JSON.stringify({ replicas: 4 }) }),
+  )
+
+  fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }))
+  await restartApplication({ agent: 'agent-1', swarm: 'swarm-r' }, 'ext-2', 'key-123', 19)
+  expect(fetchMock).toHaveBeenLastCalledWith(
+    '/api/agents/agent-1/docker/service/ext-2/restart?swarmId=swarm-r&version=19',
+    expect.objectContaining({ method: 'POST', headers: { 'Idempotency-Key': 'key-123' } }),
+  )
 })

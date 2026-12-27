@@ -151,4 +151,6 @@ public sealed class SwarmApplicationStore(UnhostDbContext context) : ISwarmAppli
     }
 
     public void Add(SwarmRestart restart) => context.Add(restart);
+
+    public void Remove(SwarmRestart restart) => context.Remove(restart);
 }
