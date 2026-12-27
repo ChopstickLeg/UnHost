@@ -15,7 +15,7 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261225194900_AddApplicationDeployments";
+    public override string LastMigrationId => "20261226064031_AddSwarmVolumes";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -563,6 +563,37 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.ToTable("SwarmRestarts");
             });
 
+        modelBuilder.Entity("Unhost.Application.Models.Database.SwarmVolume", b =>
+            {
+                b.Property<string>("SwarmId")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("Name")
+                    .HasColumnType("TEXT");
+
+                b.Property<long>("CreatedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("LastApplicationName")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("StorageNodeHostname")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("StorageNodeId")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<long>("UpdatedAt")
+                    .HasColumnType("INTEGER");
+
+                b.HasKey("SwarmId", "Name");
+
+                b.HasIndex("SwarmId", "StorageNodeId");
+
+                b.ToTable("SwarmVolumes");
+            });
+
         modelBuilder.Entity("Unhost.Application.Models.Database.ApplicationDeployment", b =>
             {
                 b.HasOne("Unhost.Application.Models.Database.LocalSwarm", null)
@@ -609,6 +640,15 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                     .HasForeignKey("RegistryCredentialId")
                     .OnDelete(DeleteBehavior.Restrict);
 
+                b.HasOne("Unhost.Application.Models.Database.LocalSwarm", null)
+                    .WithMany()
+                    .HasForeignKey("SwarmId")
+                    .OnDelete(DeleteBehavior.NoAction)
+                    .IsRequired();
+            });
+
+        modelBuilder.Entity("Unhost.Application.Models.Database.SwarmVolume", b =>
+            {
                 b.HasOne("Unhost.Application.Models.Database.LocalSwarm", null)
                     .WithMany()
                     .HasForeignKey("SwarmId")

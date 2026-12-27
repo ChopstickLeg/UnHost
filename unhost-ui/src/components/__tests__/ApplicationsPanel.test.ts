@@ -43,6 +43,9 @@ beforeEach(() => {
         deployments: [],
       }))
     }
+    if (url.includes('/docker/volumes?') && (!init?.method || init.method === 'GET')) {
+      return Promise.resolve(Response.json([]))
+    }
     const next = responseQueue.shift()
     if (!next) throw new Error(`Unexpected fetch to ${url}`)
     return next()
@@ -94,7 +97,9 @@ it('reports deployment errors, then refreshes and inspects the successfully depl
     method: 'POST',
     body: JSON.stringify({ name: 'example', kind: 'worker', image: 'nginx:stable', mode: { replicated: { replicas: 1 } } }),
   }))
-  const nonRegistryPaths = fetchMock.mock.calls.map(([path]) => path).filter(path => path !== '/api/registries')
+  const nonRegistryPaths = fetchMock.mock.calls
+    .map(([path]) => path)
+    .filter(path => path !== '/api/registries' && !String(path).includes('/docker/volumes?'))
   expect(nonRegistryPaths.slice(3, 5)).toEqual([
     '/api/docker/services?swarmId=swarm', '/api/docker/service/app?swarmId=swarm',
   ])

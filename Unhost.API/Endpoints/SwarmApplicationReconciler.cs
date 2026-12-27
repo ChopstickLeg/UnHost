@@ -55,6 +55,7 @@ internal sealed class SwarmApplicationReconciler(
                 var registries = scope.ServiceProvider.GetRequiredService<RegistryCredentials>();
                 var deploymentStore = scope.ServiceProvider.GetRequiredService<IApplicationDeploymentStore>();
                 var deploymentOptions = scope.ServiceProvider.GetRequiredService<DeploymentTrackingOptions>();
+                var volumeStore = scope.ServiceProvider.GetRequiredService<ISwarmVolumeStore>();
 
                 var info = await session.Docker.GetInfoAsync(stoppingToken);
                 if (info.Swarm is not { LocalNodeState: "active", ControlAvailable: true })
@@ -72,7 +73,7 @@ internal sealed class SwarmApplicationReconciler(
                     session.Docker, swarmStore, appStore, gate, session.Caddy,
                     isRemote: true, registries: registries,
                     deploymentStore: deploymentStore, clusterId: session.ClusterId,
-                    deploymentOptions: deploymentOptions);
+                    deploymentOptions: deploymentOptions, volumeStore: volumeStore);
                 await apps.ReconcileAsync(logger, stoppingToken, expectedSwarmId: swarm.Id);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)

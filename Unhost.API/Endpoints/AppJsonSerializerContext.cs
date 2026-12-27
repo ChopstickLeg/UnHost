@@ -63,4 +63,13 @@ namespace Unhost.API.Endpoints;
 [JsonSerializable(typeof(ApplicationDeploymentResponse[]))]
 [JsonSerializable(typeof(ApplicationDeploymentHistoryResponse))]
 [JsonSerializable(typeof(RedeployDeploymentResponse))]
+[JsonSerializable(typeof(VolumeMountInput))]
+[JsonSerializable(typeof(VolumeMountInput[]))]
+[JsonSerializable(typeof(UpdateApplicationVolumesRequest))]
+[JsonSerializable(typeof(CreateSwarmVolumeRequest))]
+[JsonSerializable(typeof(ApplicationVolumeMountResponse))]
+[JsonSerializable(typeof(ApplicationVolumeMountResponse[]))]
+[JsonSerializable(typeof(ApplicationStorageResponse))]
+[JsonSerializable(typeof(SwarmVolumeResponse))]
+[JsonSerializable(typeof(SwarmVolumeResponse[]))]
 internal partial class AppJsonSerializerContext : JsonSerializerContext;

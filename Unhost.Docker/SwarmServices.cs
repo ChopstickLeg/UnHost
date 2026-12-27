@@ -302,6 +302,118 @@ public static partial class SwarmServices
         return (fallbackCode, $"Could not resolve image '{image}'. Verify the registry, repository, tag, and registry access.");
     }
 
+    public static bool HasWritableLocalVolume(DockerServiceSpec spec) =>
+        spec.TaskTemplate?.ContainerSpec?.Mounts is { Length: > 0 } mounts &&
+        mounts.Any(IsWritableLocalVolumeMount);
+
+    public static bool IsNamedVolumeMount(DockerMount mount) =>
+        (mount.Type is null || string.Equals(mount.Type, "volume", StringComparison.OrdinalIgnoreCase)) &&
+        !string.IsNullOrWhiteSpace(mount.Source);
+
+    public static bool IsWritableLocalVolumeMount(DockerMount mount) =>
+        IsNamedVolumeMount(mount) && mount.ReadOnly != true;
+
+    public static string? ExtractPinnedNodeId(string[]? constraints)
+    {
+        if (constraints is not { Length: > 0 })
+            return null;
+
+        string? pinned = null;
+        foreach (var raw in constraints)
+        {
+            if (TryParsePinnedNodeId(raw, out var nodeId))
+            {
+                if (pinned is not null && !string.Equals(pinned, nodeId, StringComparison.Ordinal))
+                    return null; // Conflicting node.id constraints.
+                pinned = nodeId;
+            }
+        }
+
+        return pinned;
+    }
+
+    public static bool TryParsePinnedNodeId(string? constraint, out string nodeId)
+    {
+        nodeId = string.Empty;
+        if (string.IsNullOrWhiteSpace(constraint))
+            return false;
+
+        var trimmed = constraint.Trim();
+        var separator = trimmed.IndexOf("==", StringComparison.Ordinal);
+        if (separator <= 0)
+            return false;
+
+        var lhs = trimmed[..separator].Trim();
+        if (!string.Equals(lhs, "node.id", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        var rhs = trimmed[(separator + 2)..].Trim();
+        if (string.IsNullOrEmpty(rhs))
+            return false;
+
+        nodeId = rhs;
+        return true;
+    }
+
+    public static bool IsNodeIdentityConstraint(string? constraint)
+    {
+        if (string.IsNullOrWhiteSpace(constraint))
+            return false;
+
+        var trimmed = constraint.Trim();
+        var sepIdx = trimmed.IndexOf("==", StringComparison.Ordinal);
+        if (sepIdx < 0) sepIdx = trimmed.IndexOf("!=", StringComparison.Ordinal);
+        if (sepIdx <= 0)
+            return false;
+
+        var lhs = trimmed[..sepIdx].Trim();
+        return string.Equals(lhs, "node.id", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(lhs, "node.hostname", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static DockerPlacement? WithPinnedNodeConstraint(
+        DockerPlacement? placement, string? storageNodeId, bool stripAllNodeIdentityConstraints = false)
+    {
+        var preserved = (placement?.Constraints ?? [])
+            .Where(constraint => stripAllNodeIdentityConstraints
+                ? !IsNodeIdentityConstraint(constraint)
+                : !TryParsePinnedNodeId(constraint, out _))
+            .ToList();
+
+        if (!string.IsNullOrWhiteSpace(storageNodeId))
+            preserved.Add($"node.id=={storageNodeId.Trim()}");
+
+        if (preserved.Count == 0 && placement is null)
+            return null;
+
+        var updated = (placement ?? new()) with
+        {
+            Constraints = preserved.Count > 0 ? preserved.ToArray() : null
+        };
+
+        return updated.Constraints is null &&
+            updated.Preferences is null &&
+            updated.MaxReplicas is null &&
+            updated.Platforms is null
+            ? null
+            : updated;
+    }
+
+    public static DockerServiceSpec EnforceSingleWriterUpdatePolicy(DockerServiceSpec spec) =>
+        spec with
+        {
+            UpdateConfig = (spec.UpdateConfig ?? new()) with
+            {
+                Order = "stop-first",
+                Parallelism = 1
+            },
+            RollbackConfig = (spec.RollbackConfig ?? new()) with
+            {
+                Order = "stop-first",
+                Parallelism = 1
+            }
+        };
+
     [GeneratedRegex(@"\A(?<repository>(?:(?:[A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:]+\])(?::[0-9]+)?/)?[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*)(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@(?<digest>sha256:[0-9a-f]{64}))?\z", RegexOptions.NonBacktracking | RegexOptions.CultureInvariant)]
     private static partial Regex ImageReference();
 

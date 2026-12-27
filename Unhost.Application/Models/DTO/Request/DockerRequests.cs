@@ -11,6 +11,8 @@ public sealed record InitialSecretInput(string? Name, string? Value, string? Tar
     public override string ToString() => nameof(InitialSecretInput);
 }
 
+public sealed record VolumeMountInput(string? VolumeName, string? MountPath, bool ReadOnly = false);
+
 public sealed record CreateServiceRequest : DockerServiceSpec
 {
     public string? Image { get; init; }
@@ -19,6 +21,8 @@ public sealed record CreateServiceRequest : DockerServiceSpec
     public string? RegistryCredentialId { get; init; }
     public EnvironmentVariableInput[]? EnvironmentVariables { get; init; }
     public InitialSecretInput[]? Secrets { get; init; }
+    public string? StorageNodeId { get; init; }
+    public VolumeMountInput[]? Volumes { get; init; }
 
     public override string ToString() => nameof(CreateServiceRequest);
 }
@@ -26,6 +30,14 @@ public sealed record CreateServiceRequest : DockerServiceSpec
 public sealed record ScaleApplicationRequest(ulong? Replicas);
 
 public sealed record UpdateEnvironmentRequest(EnvironmentVariableInput[]? Variables);
+
+public sealed record UpdateApplicationVolumesRequest(
+    string? StorageNodeId,
+    VolumeMountInput[]? Volumes);
+
+public sealed record CreateSwarmVolumeRequest(
+    string? Name,
+    string? StorageNodeId);
 
 public sealed record CreateApplicationSecretRequest(string? Name, string? Value, string? Target = null)
 {

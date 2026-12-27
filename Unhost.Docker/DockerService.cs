@@ -196,14 +196,54 @@ public sealed class DockerService : IDisposable
 
     public async Task<bool> VolumeExistsAsync(string name, CancellationToken cancellationToken)
     {
+        return await InspectVolumeIfPresentAsync(name, cancellationToken) is not null;
+    }
+
+    public async Task<DockerVolume[]> ListVolumesAsync(CancellationToken cancellationToken = default)
+    {
+        var response = await GetAsync("/volumes", Json.DockerVolumeListResponse, cancellationToken);
+        return response.Volumes?
+            .Where(volume => volume is not null && !string.IsNullOrWhiteSpace(volume.Name))
+            .ToArray() ?? [];
+    }
+
+    public async Task<DockerVolume?> InspectVolumeIfPresentAsync(string name, CancellationToken cancellationToken = default)
+    {
         try
         {
-            _ = await GetAsync($"/volumes/{Uri.EscapeDataString(name)}", Json.DockerVolume, cancellationToken);
-            return true;
+            return await GetAsync($"/volumes/{Uri.EscapeDataString(name)}", Json.DockerVolume, cancellationToken);
         }
-        catch (HttpRequestException error) when (error.StatusCode == System.Net.HttpStatusCode.NotFound)
+        catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.NotFound)
         {
-            return false;
+            return null;
+        }
+    }
+
+    public async Task<DockerVolume> CreateVolumeAsync(
+        string name, Dictionary<string, string>? labels = null, string? driver = null,
+        CancellationToken cancellationToken = default)
+    {
+        using var message = new HttpRequestMessage(HttpMethod.Post, "/volumes/create")
+        {
+            Content = JsonContent.Create(new DockerVolumeCreateRequest(name, labels, driver),
+                Json.DockerVolumeCreateRequest)
+        };
+        return await SendAsync(message, Json.DockerVolume, cancellationToken);
+    }
+
+    public async Task RemoveVolumeAsync(string name, bool force = false, CancellationToken cancellationToken = default)
+    {
+        var prefix = await GetApiPrefixAsync(cancellationToken);
+        var suffix = force ? "?force=true" : string.Empty;
+        try
+        {
+            using var response = await _http.DeleteAsync($"{prefix}/volumes/{Uri.EscapeDataString(name)}{suffix}", cancellationToken);
+            await EnsureSuccessAsync(response, cancellationToken);
+        }
+        catch (HttpRequestException)
+        {
+            _apiPrefix = null;
+            throw;
         }
     }
 

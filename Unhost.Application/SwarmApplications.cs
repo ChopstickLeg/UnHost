@@ -21,7 +21,8 @@ public sealed partial class SwarmApplications(
     TimeSpan? ambiguousSecretHoldDuration = null, TimeProvider? timeProvider = null,
     IGitBuildStore? gitBuildStore = null, Func<string, string, bool>? hasActiveGitBuild = null,
     IApplicationDeploymentStore? deploymentStore = null, string? clusterId = null,
-    DeploymentTrackingOptions? deploymentOptions = null)
+    DeploymentTrackingOptions? deploymentOptions = null,
+    ISwarmVolumeStore? volumeStore = null)
 {
     private static readonly TimeSpan DefaultAmbiguousSecretHold = TimeSpan.FromSeconds(65);
     private TimeSpan AmbiguousSecretHold => ambiguousSecretHoldDuration ?? DefaultAmbiguousSecretHold;
@@ -79,19 +80,50 @@ public sealed partial class SwarmApplications(
         var effectiveEnv = normalizedEnv is { Length: > 0 } ? normalizedEnv : null;
         var initialSecrets = ApplicationSettings.ValidateInitialSecrets(request.Secrets);
 
+        var rawMounts = request.TaskTemplate?.ContainerSpec?.Mounts;
+        var hasRawVolumeMounts = rawMounts?.Any(m => m is not null && (m.Type is null || string.Equals(m.Type, "volume", StringComparison.OrdinalIgnoreCase))) == true;
+        if (request.Volumes is not null && hasRawVolumeMounts)
+            throw new ApplicationProblem(400, "Supply either volumes or taskTemplate.containerSpec.mounts for named volumes, not both.");
+
+        var validatedVolumes = request.Volumes is not null
+            ? ApplicationVolumes.ValidateVolumeInputs(request.Volumes)
+            : ApplicationVolumes.ValidateRawNamedVolumeMounts(rawMounts);
+        var hasWritableLocalVolume = validatedVolumes.Any(v => !v.ReadOnly);
+        var mode = ReplicatedMode(request.Mode);
+        if (hasWritableLocalVolume && (mode.Replicated?.Replicas ?? 1) > 1)
+            throw new ApplicationProblem(400, ApplicationVolumes.SingleWriterReplicaMessage);
+
         var task = request.TaskTemplate ?? new();
+        string? requestedStorageNodeId = null;
+        var updatedPlacement = task.Placement;
+        var mergedMounts = rawMounts;
+        if (validatedVolumes.Length > 0)
+        {
+            requestedStorageNodeId = ApplicationVolumes.ResolveRequestedStorageNodeId(request.StorageNodeId, task.Placement?.Constraints);
+            if (string.IsNullOrWhiteSpace(requestedStorageNodeId))
+                throw new ApplicationProblem(400, "Select the Swarm storage node that holds the named volume data.");
+            updatedPlacement = WithPinnedNodeConstraint(task.Placement, requestedStorageNodeId);
+            mergedMounts = ApplicationVolumes.MergeNonVolumeMounts(rawMounts, validatedVolumes);
+        }
+        else if (!string.IsNullOrWhiteSpace(request.StorageNodeId))
+        {
+            throw new ApplicationProblem(400, "Attach at least one named volume when specifying a storage node.");
+        }
+
         var spec = new DockerServiceSpec
         {
             Name = name,
             Labels = StampLabels(request.Labels, name, kind, swarm, ""),
-            Mode = ReplicatedMode(request.Mode),
+            Mode = mode,
             TaskTemplate = task with
             {
+                Placement = updatedPlacement,
                 ContainerSpec = (task.ContainerSpec ?? new()) with
                 {
                     Image = image,
                     Env = effectiveEnv,
-                    Secrets = null
+                    Secrets = null,
+                    Mounts = mergedMounts is { Length: > 0 } ? mergedMounts : null
                 }
             },
             UpdateConfig = request.UpdateConfig,
@@ -99,7 +131,8 @@ public sealed partial class SwarmApplications(
             Networks = request.Networks,
             EndpointSpec = request.EndpointSpec
         };
-        RejectUnsupportedMounts(spec);
+        if (hasWritableLocalVolume)
+            spec = EnforceSingleWriterUpdatePolicy(spec);
         var serializedSpec = JsonSerializer.SerializeToUtf8Bytes(spec, Json.DockerServiceSpec);
         if (serializedSpec.Length > 15 * 1024 * 1024)
             throw new ApplicationProblem(413, "Application specification exceeds the 15 MiB limit.");
@@ -142,6 +175,15 @@ public sealed partial class SwarmApplications(
 
             if (await docker.InspectByExactNameAsync(name, cancellation) is not null)
                 throw new ApplicationProblem(409, "A Docker service already uses this application name. Choose another name.");
+
+            DockerNodeResponse? selectedStorageNode = null;
+            if (validatedVolumes.Length > 0)
+            {
+                var nodes = await docker.ListNodesAsync(cancellation);
+                selectedStorageNode = ApplicationVolumes.RequireExistingNode(requestedStorageNodeId, nodes);
+                await EnsureWritableVolumesUnclaimedByOtherServicesAsync(swarm, validatedVolumes, excludeServiceId: null, excludeApplicationName: name, cancellation);
+                await EnsureManagerVolumesExistAsync(swarm, validatedVolumes, selectedStorageNode, spec.TaskTemplate?.ContainerSpec?.Mounts, cancellation);
+            }
 
             var intentId = Guid.NewGuid().ToString("N");
             spec.Labels![IntentLabel] = intentId;
@@ -271,6 +313,8 @@ public sealed partial class SwarmApplications(
                 }
 
                 await store.SaveAsync(cancellation);
+                if (validatedVolumes.Length > 0 && selectedStorageNode is not null)
+                    await RecordTrackedVolumesAsync(swarm, name, validatedVolumes, selectedStorageNode, cancellation);
                 readyToDeploy = true;
                 return await DeployAsync(
                     application, resolvedAuth.EncodedHeader, cancellation,
@@ -343,6 +387,12 @@ public sealed partial class SwarmApplications(
         {
             await CheckClusterAsync(application.SwarmId, cancellation);
             var spec = JsonSerializer.Deserialize(application.PinnedSpec, Json.DockerServiceSpec)!;
+            var pinnedVolumes = ApplicationVolumes.ExtractNamedVolumeMounts(spec);
+            if (pinnedVolumes.Length > 0)
+            {
+                await EnsureWritableVolumesUnclaimedByOtherServicesAsync(
+                    application.SwarmId, pinnedVolumes, excludeServiceId: null, excludeApplicationName: application.Name, cancellation);
+            }
             var secretMetadata = initialSecretMetadata;
             if (secretMetadata is null && spec.TaskTemplate?.ContainerSpec?.Secrets is { Length: > 0 })
                 secretMetadata = await LoadApplicationSecretsAsync(application.SwarmId, application.Name, application.IntentId, cancellation);
@@ -458,6 +508,9 @@ public sealed partial class SwarmApplications(
         if (trackedAttempt is not null && string.IsNullOrEmpty(trackedAttempt.ServiceId))
             trackedAttempt.ServiceId = result.Id;
         await store.SaveAsync(cancellation);
+        var deployedSpec = service?.Spec ?? JsonSerializer.Deserialize(application.PinnedSpec, Json.DockerServiceSpec);
+        if (deployedSpec is not null)
+            await RecordTrackedVolumesFromSpecAsync(application.SwarmId, application.Name, deployedSpec, CancellationToken.None);
         return new(result.Id, result.Warnings);
     }
 
@@ -496,7 +549,7 @@ public sealed partial class SwarmApplications(
             if (existing is not null && IsOwned(byIntent, existing))
                 return await DescribeAsync(swarm, existing, cancellation);
 
-            return DescribeRecord(byIntent, nameConflict: existing is not null);
+            return await DescribeRecordAsync(swarm, byIntent, nameConflict: existing is not null, cancellation);
         }
 
         if (await docker.InspectIfPresentAsync(id, cancellation) is { } service)
@@ -505,7 +558,7 @@ public sealed partial class SwarmApplications(
         var application = await store.FindByServiceIdAsync(swarm, id, cancellation)
             ?? await store.FindAsync(swarm, id, cancellation);
         if (application is not null)
-            return DescribeRecord(application, nameConflict: false);
+            return await DescribeRecordAsync(swarm, application, nameConflict: false, cancellation);
 
         throw new ApplicationProblem(404, "The application was not found in this Swarm cluster.");
     }
@@ -517,6 +570,11 @@ public sealed partial class SwarmApplications(
             .Where(task => task.ServiceId == service.Id).ToArray();
         var application = await store.FindAsync(swarm, service.Spec.Name!, cancellation);
         application = await ReconcileLiveCredentialReadPathAsync(swarm, application, service, cancellation);
+        var needsStorageContext =
+            ApplicationVolumes.ExtractNamedVolumeMounts(service.Spec).Length > 0 ||
+            ExtractPinnedNodeId(service.Spec.TaskTemplate?.Placement?.Constraints) is not null;
+        var (nodes, trackedVolumes) = await LoadStorageContextIfNeededAsync(swarm, needsStorageContext, cancellation);
+        var storage = ApplicationVolumes.DescribeStorage(service.Spec, nodes, trackedVolumes, tasks);
         ApplicationSettingsResponse? settings = null;
         ApplicationGitSourceResponse? gitSource = null;
         ApplicationDeploymentResponse? latestDeployment = null;
@@ -551,13 +609,17 @@ public sealed partial class SwarmApplications(
             }
         }
 
-        return Describe(service, tasks, application, settings, swarmSecrets, gitSource, latestDeployment, lastWorkingDeployment);
+        return Describe(service, tasks, application, settings, swarmSecrets, gitSource, latestDeployment, lastWorkingDeployment, storage);
     }
 
     public async Task<ServiceListItemResponse[]> ListAsync(string swarm, CancellationToken cancellation)
     {
         var services = await docker.ListServicesAsync(cancellation);
         var applications = (await store.ListAsync(swarm, cancellation)).ToDictionary(application => application.Name);
+        var needsStorageContext = services.Any(s =>
+            ApplicationVolumes.ExtractNamedVolumeMounts(s.Spec).Length > 0 ||
+            ExtractPinnedNodeId(s.Spec.TaskTemplate?.Placement?.Constraints) is not null);
+        var (nodes, trackedVolumes) = await LoadStorageContextIfNeededAsync(swarm, needsStorageContext, cancellation);
         var results = new List<ServiceListItemResponse>(services.Length + applications.Count);
         var liveNames = new HashSet<string>(StringComparer.Ordinal);
         if (services.Length > 0)
@@ -590,19 +652,34 @@ public sealed partial class SwarmApplications(
                         // Best-effort metadata lookup for empty File.Name fallback during list polling.
                     }
                 }
-                results.Add(Describe(service, serviceTasks, owned, swarmSecrets: swarmSecrets));
+                var storage = ApplicationVolumes.DescribeStorage(service.Spec, nodes, trackedVolumes, serviceTasks);
+                results.Add(Describe(service, serviceTasks, owned, swarmSecrets: swarmSecrets, storage: storage));
             }
         }
 
         foreach (var orphaned in applications.Values.OrderBy(application => application.Name, StringComparer.Ordinal))
         {
-            results.Add(DescribeRecord(orphaned, liveNames.Contains(orphaned.Name)));
+            results.Add(DescribeRecord(orphaned, liveNames.Contains(orphaned.Name), nodes, trackedVolumes));
         }
 
         return results.ToArray();
     }
 
-    private static ServiceListItemResponse DescribeRecord(SwarmApplication application, bool nameConflict)
+    private async Task<ServiceListItemResponse> DescribeRecordAsync(
+        string swarm, SwarmApplication application, bool nameConflict, CancellationToken cancellation)
+    {
+        var spec = JsonSerializer.Deserialize(application.PinnedSpec, Json.DockerServiceSpec);
+        var needsStorage = ApplicationVolumes.ExtractNamedVolumeMounts(spec).Length > 0 ||
+            ExtractPinnedNodeId(spec?.TaskTemplate?.Placement?.Constraints) is not null;
+        var (nodes, tracked) = await LoadStorageContextIfNeededAsync(swarm, needsStorage, cancellation);
+        return DescribeRecord(application, nameConflict, nodes, tracked);
+    }
+
+    private static ServiceListItemResponse DescribeRecord(
+        SwarmApplication application,
+        bool nameConflict,
+        DockerNodeResponse[]? nodes = null,
+        IReadOnlyDictionary<string, SwarmVolume>? trackedVolumes = null)
     {
         var spec = JsonSerializer.Deserialize(application.PinnedSpec, Json.DockerServiceSpec);
         var image = spec?.TaskTemplate?.ContainerSpec?.Image;
@@ -616,9 +693,11 @@ public sealed partial class SwarmApplications(
                 : application.ServiceId is null
                     ? "Deployment is pending reconciliation."
                     : "The Docker service is missing from this Swarm cluster. Remove this record to redeploy.";
+        var storage = ApplicationVolumes.DescribeStorage(spec, nodes, trackedVolumes);
         return new(application.IntentId, application.Name, image, null,
             separator < 0 ? null : image![(separator + 1)..], desired, 0, status, message, [], true,
-            spec?.Labels?.GetValueOrDefault(KindLabel), application.RegistryCredentialId);
+            spec?.Labels?.GetValueOrDefault(KindLabel), application.RegistryCredentialId,
+            Storage: storage);
     }
 
     private static bool HasSecretWithMissingFileName(DockerServiceListItem service, DockerSwarmTask[] tasks)
@@ -661,7 +740,8 @@ public sealed partial class SwarmApplications(
         IReadOnlyDictionary<string, DockerSecret>? swarmSecrets = null,
         ApplicationGitSourceResponse? gitSource = null,
         ApplicationDeploymentResponse? latestDeployment = null,
-        ApplicationDeploymentResponse? lastWorkingDeployment = null)
+        ApplicationDeploymentResponse? lastWorkingDeployment = null,
+        ApplicationStorageResponse? storage = null)
     {
         var image = service.Spec.TaskTemplate?.ContainerSpec?.Image;
         var separator = image?.IndexOf('@') ?? -1;
@@ -712,16 +792,25 @@ public sealed partial class SwarmApplications(
             .OrderByDescending(task => task.UpdatedAt ?? task.CreatedAt)
             .Select(task => new ServiceTaskError(task.Id, task.Status?.State, task.Status?.Message, task.Status?.Err))
             .ToArray();
-        var status = updateState is not null && (updateState != "completed" || ready)
-            ? updateState
-            : (errors.Length > 0 && !ready ? "degraded" :
-                ready ? "ready" : "deploying");
+        var storageWaiting = storage?.WaitingReason is { Length: > 0 } && desired > 0 && running < desired;
+        var status = storageWaiting && updateState is not ("paused" or "rollback_paused" or "rollback_started")
+            ? "waiting"
+            : updateState is not null && (updateState != "completed" || ready)
+                ? updateState
+                : (errors.Length > 0 && !ready ? "degraded" :
+                    ready ? "ready" : "deploying");
+        var rolloutMessage = storageWaiting
+            ? (string.IsNullOrWhiteSpace(service.UpdateStatus?.Message)
+                ? storage!.WaitingReason
+                : $"{storage!.WaitingReason} ({service.UpdateStatus.Message})")
+            : service.UpdateStatus?.Message;
         var effectiveCredentialId = managed ? application?.RegistryCredentialId : null;
         return new(service.Id, service.Spec.Name!, image, service.Version?.Index,
-            separator < 0 ? null : image![(separator + 1)..], desired, running, status, service.UpdateStatus?.Message,
+            separator < 0 ? null : image![(separator + 1)..], desired, running, status, rolloutMessage,
             errors, managed, managed ? service.Spec.Labels?.GetValueOrDefault(KindLabel) : null,
             effectiveCredentialId, managed ? settings : null, managed ? gitSource : null,
-            managed ? latestDeployment : null, managed ? lastWorkingDeployment : null);
+            managed ? latestDeployment : null, managed ? lastWorkingDeployment : null,
+            storage);
     }
 
     public async Task<UpdateServiceResponse> UpdateAsync(string swarm, string id, ulong version, DockerServiceSpec spec,
@@ -765,8 +854,11 @@ public sealed partial class SwarmApplications(
             var imageChanged = !string.IsNullOrWhiteSpace(incomingImage) &&
                 !string.Equals(incomingImage, current.TaskTemplate?.ContainerSpec?.Image, StringComparison.Ordinal);
 
-            if (!isRollback && spec.TaskTemplate?.ContainerSpec?.Mounts is not null)
-                RejectUnsupportedMounts(spec);
+            var incomingMountsProvided = !isRollback && spec.TaskTemplate?.ContainerSpec?.Mounts is not null;
+            var incomingPlacementProvided = !isRollback && spec.TaskTemplate?.Placement is not null;
+            ApplicationVolumes.ValidatedVolumeMount[] incomingNamedVolumes = [];
+            if (incomingMountsProvided)
+                incomingNamedVolumes = ApplicationVolumes.ValidateRawNamedVolumeMounts(spec.TaskTemplate!.ContainerSpec!.Mounts);
 
             spec = MergeSpec(current, spec);
             if (spec.TaskTemplate?.ContainerSpec?.Env is { Length: 0 })
@@ -784,8 +876,38 @@ public sealed partial class SwarmApplications(
                 Mode = ReplicatedMode(spec.Mode),
                 Labels = StampLabels(spec.Labels, current.Name!, current.Labels![KindLabel], swarm, current.Labels[IntentLabel])
             };
-            if (!isRollback && (spec.Mode?.Replicated?.Replicas ?? 1) > 1)
-                RejectUnsupportedMounts(spec);
+
+            DockerNodeResponse? updatedStorageNode = null;
+            ApplicationVolumes.ValidatedVolumeMount[] resultingNamedVolumes = [];
+            if (!isRollback)
+            {
+                resultingNamedVolumes = incomingMountsProvided
+                    ? incomingNamedVolumes
+                    : ApplicationVolumes.ExtractNamedVolumeMounts(spec);
+                if (resultingNamedVolumes.Length > 0 && (incomingMountsProvided || incomingPlacementProvided))
+                {
+                    var requestedNodeId = ApplicationVolumes.ResolveRequestedStorageNodeId(null, spec.TaskTemplate?.Placement?.Constraints);
+                    var nodes = await docker.ListNodesAsync(cancellation);
+                    updatedStorageNode = ApplicationVolumes.RequireExistingNode(requestedNodeId, nodes);
+                    await EnsureWritableVolumesUnclaimedByOtherServicesAsync(
+                        swarm, resultingNamedVolumes, excludeServiceId: service.Id, excludeApplicationName: current.Name, cancellation);
+                    await EnsureManagerVolumesExistAsync(swarm, resultingNamedVolumes, updatedStorageNode, spec.TaskTemplate?.ContainerSpec?.Mounts, cancellation);
+                    spec = spec with
+                    {
+                        TaskTemplate = (spec.TaskTemplate ?? new()) with
+                        {
+                            Placement = WithPinnedNodeConstraint(spec.TaskTemplate?.Placement, updatedStorageNode.Id)
+                        }
+                    };
+                }
+
+                if (HasWritableLocalVolume(spec))
+                {
+                    if ((spec.Mode?.Replicated?.Replicas ?? 1) > 1)
+                        throw new ApplicationProblem(400, ApplicationVolumes.SingleWriterReplicaMessage);
+                    spec = EnforceSingleWriterUpdatePolicy(spec);
+                }
+            }
             var ingress = IngressAttachment(service, ManagedRoute.RouteId(service.Id));
             if (ingress is not null)
                 spec = AttachIngress(spec, ingress);
@@ -850,6 +972,18 @@ public sealed partial class SwarmApplications(
             var effectiveAuthFrom = registryAuthFrom;
             var effectiveRollback = rollback;
             var usesNativeRollback = isRollback && service.PreviousSpec is null;
+            if (usesNativeRollback)
+            {
+                var touchesLocalVolumes = HasWritableLocalVolume(current) ||
+                    ApplicationVolumes.ExtractNamedVolumeMounts(current).Length > 0 ||
+                    (volumeStore is not null && (await volumeStore.ListAsync(swarm, cancellation))
+                        .Any(v => string.Equals(v.LastApplicationName, current.Name, StringComparison.Ordinal)));
+                if (touchesLocalVolumes)
+                {
+                    throw new ApplicationProblem(409,
+                        "Cannot perform a blind Docker rollback without an inspectable PreviousSpec for an application with local volume history. Redeploy a previous version from Deployments history instead.");
+                }
+            }
             if (isRollback)
             {
                 if (service.PreviousSpec is { } previousSpec)
@@ -890,12 +1024,59 @@ public sealed partial class SwarmApplications(
                     else
                         restoredLabels.Remove(RegistryCredentialLabel);
 
+                    // Preserve live named-volume attachments and node pin during rollback (preventing
+                    // dual-writer reattachment or unpinning), while restoring non-volume mounts (e.g.
+                    // bind/tmpfs) from PreviousSpec.
+                    var previousTask = previousSpec.TaskTemplate ?? new();
+                    var previousContainer = previousTask.ContainerSpec ?? new();
+                    var liveNamedVolumeMounts = (current.TaskTemplate?.ContainerSpec?.Mounts ?? [])
+                        .Where(m => m is not null && IsNamedVolumeMount(m))
+                        .ToArray();
+                    var liveNamedVolumeTargets = liveNamedVolumeMounts
+                        .Where(m => !string.IsNullOrWhiteSpace(m.Target))
+                        .Select(m => ApplicationVolumes.NormalizeExistingMountTarget(m.Target!))
+                        .ToHashSet(StringComparer.Ordinal);
+                    var previousNonVolumeMounts = (previousContainer.Mounts ?? [])
+                        .Where(m => m is not null && !IsNamedVolumeMount(m) &&
+                            (string.IsNullOrWhiteSpace(m.Target) ||
+                             !liveNamedVolumeTargets.Contains(ApplicationVolumes.NormalizeExistingMountTarget(m.Target!))))
+                        .ToArray();
+                    var restoredMounts = previousNonVolumeMounts.Length > 0 || liveNamedVolumeMounts.Length > 0
+                        ? [.. previousNonVolumeMounts, .. liveNamedVolumeMounts]
+                        : (DockerMount[]?)null;
+                    var livePinnedNodeId = ExtractPinnedNodeId(current.TaskTemplate?.Placement?.Constraints);
+                    var previousHadNamedVolumes = (previousContainer.Mounts ?? [])
+                        .Any(m => m is not null && IsNamedVolumeMount(m));
+                    var restoredPlacement = liveNamedVolumeMounts.Length > 0
+                        ? WithPinnedNodeConstraint(previousTask.Placement, livePinnedNodeId, stripAllNodeIdentityConstraints: true)
+                        : (previousHadNamedVolumes
+                            ? WithPinnedNodeConstraint(previousTask.Placement, null)
+                            : previousTask.Placement);
                     spec = previousSpec with
                     {
                         Name = current.Name,
                         Mode = ReplicatedMode(previousSpec.Mode),
-                        Labels = restoredLabels
+                        Labels = restoredLabels,
+                        TaskTemplate = previousTask with
+                        {
+                            Placement = restoredPlacement,
+                            ContainerSpec = previousContainer with
+                            {
+                                Mounts = restoredMounts
+                            }
+                        }
                     };
+                    if (HasWritableLocalVolume(spec))
+                    {
+                        if ((spec.Mode?.Replicated?.Replicas ?? 1) > 1)
+                        {
+                            spec = spec with
+                            {
+                                Mode = new DockerServiceMode { Replicated = new DockerReplicatedService { Replicas = 1 } }
+                            };
+                        }
+                        spec = EnforceSingleWriterUpdatePolicy(spec);
+                    }
                     if (ingress is not null)
                     {
                         spec = AttachIngress(spec, ingress);
@@ -1137,6 +1318,11 @@ public sealed partial class SwarmApplications(
             {
                 await UpdateDeploymentSnapshotAfterNativeRollbackAsync(pendingAttempt, rolledBackService, application, preUpdateSecrets);
             }
+            if ((incomingMountsProvided || incomingPlacementProvided) && resultingNamedVolumes.Length > 0 && updatedStorageNode is not null)
+            {
+                await RecordTrackedVolumesAsync(swarm, current.Name!, resultingNamedVolumes, updatedStorageNode, CancellationToken.None);
+            }
+
             return new(result.Warnings);
         }
         finally
@@ -1868,6 +2054,7 @@ public sealed partial class SwarmApplications(
             }
 
             await ResolvePostUpdateSecretHoldAsync(swarm, service, updatedSpec, service.Spec, applicationRecord, priorHold);
+
             return new(result.Warnings);
         }
         finally
@@ -2533,8 +2720,8 @@ public sealed partial class SwarmApplications(
             (string SwarmId, string ServiceId, string Key)? completedBaseline = null;
             if (replicas is { } count)
             {
-                if (count > 1)
-                    RejectUnsupportedMounts(spec);
+                if (count > 1 && HasWritableLocalVolume(spec))
+                    throw new ApplicationProblem(400, ApplicationVolumes.SingleWriterReplicaMessage);
                 if (spec.Mode?.Replicated?.Replicas == count)
                     return;
 
@@ -2754,6 +2941,7 @@ public sealed partial class SwarmApplications(
 
         if (target is not null && IsOwned(application, target))
         {
+            await RecordTrackedVolumesFromSpecAsync(application.SwarmId, application.Name, target.Spec, cancellation);
             try
             {
                 await docker.RemoveServiceAsync(target.Id, cancellation);
@@ -3030,18 +3218,6 @@ public sealed partial class SwarmApplications(
             [SwarmLabel] = swarm,
             [IntentLabel] = intent
         };
-
-    private static void RejectUnsupportedMounts(DockerServiceSpec spec)
-    {
-        if (spec.TaskTemplate?.ContainerSpec?.Mounts is not { Length: > 0 } mounts)
-            return;
-
-        if (mounts.Any(mount => (mount.Type is null or "volume") && mount.ReadOnly != true &&
-            !string.IsNullOrWhiteSpace(mount.Source)))
-        {
-            throw new ApplicationProblem(400, "Writable local named volumes are not supported yet.");
-        }
-    }
 
     private static DockerServiceMode ReplicatedMode(DockerServiceMode? mode)
     {

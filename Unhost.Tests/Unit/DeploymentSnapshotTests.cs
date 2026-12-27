@@ -90,13 +90,35 @@ public sealed class DeploymentSnapshotTests
         Assert.Equal(["LOG_LEVEL=info"], restored.TaskTemplate.ContainerSpec.Env!);
         Assert.Equal("sec-1", Assert.Single(restored.TaskTemplate.ContainerSpec.Secrets!).SecretID);
 
-        // Live volumes/mounts, placement, ingress network, and replica count remain completely intact.
+        // Live volumes/mounts, placement, and ingress network remain intact; writable local volume
+        // enforces single-writer replicas (<= 1) and stop-first rollout/rollback order.
         var preservedMount = Assert.Single(restored.TaskTemplate.ContainerSpec.Mounts!);
         Assert.Equal("billing-data", preservedMount.Source);
         Assert.Equal("/var/lib/data", preservedMount.Target);
         Assert.Equal(["node.id==node-1"], restored.TaskTemplate.Placement!.Constraints!);
         Assert.Equal("unhost-ingress", Assert.Single(restored.TaskTemplate.Networks!).Target);
-        Assert.Equal(2ul, restored.Mode!.Replicated!.Replicas);
+        Assert.Equal(1ul, restored.Mode!.Replicated!.Replicas);
+        Assert.Equal("stop-first", restored.UpdateConfig!.Order);
+        Assert.Equal(1ul, restored.UpdateConfig.Parallelism);
+        Assert.Equal("stop-first", restored.RollbackConfig!.Order);
+        Assert.Equal(1ul, restored.RollbackConfig.Parallelism);
+
+        // When no writable local volume is attached (e.g. read-only volume), live replica count > 1 is preserved.
+        var readOnlyLive = liveSpec with
+        {
+            TaskTemplate = liveSpec.TaskTemplate! with
+            {
+                ContainerSpec = liveSpec.TaskTemplate.ContainerSpec! with
+                {
+                    Mounts = [liveMount with { ReadOnly = true }]
+                }
+            }
+        };
+        var readOnlyRestored = DeploymentSnapshots.ApplyToLiveSpec(
+            readOnlyLive, roundTripped, resolved.References,
+            new Dictionary<string, string>(StringComparer.Ordinal) { ["unhost.application"] = "billing" },
+            forceUpdateIfUnchanged: false);
+        Assert.Equal(2ul, readOnlyRestored.Mode!.Replicated!.Replicas);
     }
 
     [Fact]

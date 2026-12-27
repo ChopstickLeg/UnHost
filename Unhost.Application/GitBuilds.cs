@@ -218,11 +218,23 @@ public sealed partial class GitBuilds(
         if (gitUsername is not null && string.IsNullOrEmpty(gitToken))
             throw new ApplicationProblem(400, "Enter a Git access token alongside the Git username.");
 
-        // Validate initial env vars and secrets upfront so invalid inputs fail synchronously.
+        // Validate initial env vars, secrets, and storage volumes upfront so invalid inputs fail synchronously.
         if (request.EnvironmentVariables is not null)
             _ = ApplicationSettings.NormalizeAndValidateEnv(request.EnvironmentVariables);
         if (request.Secrets is not null)
             _ = ApplicationSettings.ValidateInitialSecrets(request.Secrets);
+        var initialVolumes = ApplicationVolumes.ValidateVolumeInputs(request.Volumes);
+        if (initialVolumes.Length > 0)
+        {
+            if (string.IsNullOrWhiteSpace(request.StorageNodeId))
+                throw new ApplicationProblem(400, "Select the Swarm storage node that holds the named volume data.");
+            if (initialVolumes.Any(v => !v.ReadOnly) && replicas > 1)
+                throw new ApplicationProblem(400, ApplicationVolumes.SingleWriterReplicaMessage);
+        }
+        else if (!string.IsNullOrWhiteSpace(request.StorageNodeId))
+        {
+            throw new ApplicationProblem(400, "Attach at least one named volume when specifying a storage node.");
+        }
 
         await apps.CheckClusterAsync(swarmId, cancellationToken);
         if (await applicationStore.FindAsync(swarmId, rawName, cancellationToken) is not null)
@@ -287,6 +299,8 @@ public sealed partial class GitBuilds(
                 NewApplicationReplicas = replicas,
                 InitialEnvironmentVariables = request.EnvironmentVariables,
                 InitialSecrets = request.Secrets,
+                InitialStorageNodeId = string.IsNullOrWhiteSpace(request.StorageNodeId) ? null : request.StorageNodeId.Trim(),
+                InitialVolumes = request.Volumes,
                 Repository = repo,
                 GitRef = gitRef,
                 DockerfilePath = dockerfilePath,

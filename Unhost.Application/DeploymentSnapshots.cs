@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Unhost.Application.Models.Database;
 using Unhost.Application.Models.DTO.Response;
+using Unhost.Docker;
 using Unhost.Docker.Models;
 
 namespace Unhost.Application;
@@ -314,7 +315,7 @@ public static class DeploymentSnapshots
             ? liveSpec.Mode
             : new DockerServiceMode { Replicated = new DockerReplicatedService { Replicas = snapshot.Replicas } };
 
-        return liveSpec with
+        var restoredSpec = liveSpec with
         {
             Labels = restoredLabels,
             Mode = mode,
@@ -322,6 +323,20 @@ public static class DeploymentSnapshots
             UpdateConfig = snapshot.UpdateConfig,
             RollbackConfig = snapshot.RollbackConfig
         };
+
+        if (SwarmServices.HasWritableLocalVolume(restoredSpec))
+        {
+            if ((restoredSpec.Mode?.Replicated?.Replicas ?? 1) > 1)
+            {
+                restoredSpec = restoredSpec with
+                {
+                    Mode = new DockerServiceMode { Replicated = new DockerReplicatedService { Replicas = 1 } }
+                };
+            }
+            restoredSpec = SwarmServices.EnforceSingleWriterUpdatePolicy(restoredSpec);
+        }
+
+        return restoredSpec;
     }
 
     public static DockerSecretReference[]? ToSecretReferences(DeploymentSecretSnapshot[]? snapshotSecrets)

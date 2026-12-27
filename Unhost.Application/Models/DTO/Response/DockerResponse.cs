@@ -41,6 +41,36 @@ public sealed record ApplicationSettingsResponse(
     bool RunningTasksConsistent,
     bool TaskSpecsComplete = true);
 
+public sealed record ApplicationVolumeMountResponse(
+    string VolumeName,
+    string MountPath,
+    bool ReadOnly);
+
+public sealed record ApplicationStorageResponse(
+    ApplicationVolumeMountResponse[] Volumes,
+    string? StorageNodeId,
+    string? StorageNodeHostname,
+    string? StorageNodeStatus,
+    string? StorageNodeAvailability,
+    string? StorageNodeReadiness,
+    string? WaitingReason,
+    bool SingleWriterEnforced,
+    string? UpdateOrder);
+
+public sealed record SwarmVolumeResponse(
+    string Name,
+    string? StorageNodeId,
+    string? StorageNodeHostname,
+    string? StorageNodeStatus,
+    string? AttachedApplicationName,
+    string? AttachedServiceId,
+    string? MountPath,
+    string? LastApplicationName,
+    bool ExistsOnConnectedManager,
+    bool CanDeleteViaApi,
+    string? DeleteHint,
+    long? CreatedAt);
+
 public sealed record ServiceListItemResponse(
     string Id, string Name, string? Image, ulong? Version = null,
     string? Digest = null, ulong? DesiredReplicas = null, ulong? RunningReplicas = null,
@@ -49,7 +79,8 @@ public sealed record ServiceListItemResponse(
     ApplicationSettingsResponse? Settings = null,
     ApplicationGitSourceResponse? GitSource = null,
     ApplicationDeploymentResponse? LatestDeployment = null,
-    ApplicationDeploymentResponse? LastWorkingDeployment = null);
+    ApplicationDeploymentResponse? LastWorkingDeployment = null,
+    ApplicationStorageResponse? Storage = null);
 
 public sealed record ServiceTaskError(string TaskId, string? State, string? Message, string? Error);
 

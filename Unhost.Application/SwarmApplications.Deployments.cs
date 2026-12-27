@@ -552,15 +552,27 @@ public sealed partial class SwarmApplications
             live.UpdateStatus is not null &&
             live.UpdateStatus.StartedAt?.ToUnixTimeMilliseconds() == baselineMs;
         var effectiveUpdateState = hasStaleUpdateBaseline ? null : live.UpdateStatus?.State;
+        var allowsRollbackCompleted = string.Equals(deployment.Trigger, "rollback", StringComparison.Ordinal);
+        var desiredReplicas = live.ServiceStatus?.DesiredTasks ?? live.Spec.Mode?.Replicated?.Replicas ?? snapshot.Replicas;
 
+        // Storage-only (and mount/placement-only) updates do not change DeploymentSnapshots fields,
+        // so Swarm's native rollback still matches the snapshot. Handle native rollback states directly
+        // instead of waiting for rollout timeout and triggering a redundant restart.
+        if (!allowsRollbackCompleted &&
+            desiredReplicas > 0 &&
+            effectiveUpdateState is "rollback_started" or "rollback_completed" or "rollback_paused")
+        {
+            await HandleSwarmNativeRollbackAsync(swarm, application, live, tasks, swarmSecrets, deployment, logger, cancellation);
+            return;
+        }
+
+        var matchLiveStorage = string.Equals(deployment.Trigger, "volume_update", StringComparison.Ordinal);
         var (convergedSlots, activeSlotFailures, allRunningMatch) = EvaluateTasksForSnapshot(
             live, tasks, snapshot, swarmSecrets, deployment.CreatedAt,
-            relaxedSecrets: false, checkForceUpdate: true);
-        var desiredReplicas = live.ServiceStatus?.DesiredTasks ?? live.Spec.Mode?.Replicated?.Replicas ?? snapshot.Replicas;
+            relaxedSecrets: false, checkForceUpdate: true, matchLiveStorage: matchLiveStorage);
 
         // Do not mark an update ready while Swarm still reports the pre-update UpdateStatus baseline.
         var canConsiderReady = !hasStaleUpdateBaseline || desiredReplicas == 0;
-        var allowsRollbackCompleted = string.Equals(deployment.Trigger, "rollback", StringComparison.Ordinal);
         var updateNotInProgress = effectiveUpdateState is not ("updating" or "paused" or "rollback_started" or "rollback_paused") &&
             (allowsRollbackCompleted || effectiveUpdateState != "rollback_completed");
         var isReady = canConsiderReady && updateNotInProgress &&
@@ -580,17 +592,18 @@ public sealed partial class SwarmApplications
             return;
 
         string? failureReason = null;
+        var storageWaitingReason = await GetStorageWaitingReasonAsync(swarm, live.Spec, tasks, cancellation);
         if (effectiveUpdateState is "paused" or "rollback_paused")
         {
-            failureReason = BuildFailureReason(live, activeSlotFailures, "Swarm paused the update due to a rollout or readiness failure.");
+            failureReason = storageWaitingReason ?? BuildFailureReason(live, activeSlotFailures, "Swarm paused the update due to a rollout or readiness failure.");
         }
         else if (desiredReplicas > 0 && convergedSlots < desiredReplicas && activeSlotFailures.Length >= 2)
         {
-            failureReason = BuildFailureReason(live, activeSlotFailures, "Replacement tasks failed readiness checks.");
+            failureReason = storageWaitingReason ?? BuildFailureReason(live, activeSlotFailures, "Replacement tasks failed readiness checks.");
         }
         else if (ageMs >= (long)DeploymentOptions.RolloutTimeout.TotalMilliseconds)
         {
-            failureReason = BuildTimeoutFailureReason(
+            failureReason = storageWaitingReason ?? BuildTimeoutFailureReason(
                 activeSlotFailures,
                 $"Rollout timed out after {(int)DeploymentOptions.RolloutTimeout.TotalSeconds}s waiting for tasks to become ready.");
         }
@@ -598,7 +611,39 @@ public sealed partial class SwarmApplications
         if (failureReason is null)
             return;
 
+        if (storageWaitingReason is not null)
+        {
+            // Keep the service pinned on its storage node instead of rolling back onto an unavailable node.
+            deployment.Status = "failed";
+            deployment.FailureReason = storageWaitingReason;
+            deployment.RecoveryStatus = "skipped";
+            deployment.RecoveryMessage = "Automatic recovery was skipped because the pinned storage node is unavailable. The application remains pinned to protect its local volume data.";
+            deployment.FinishedAt = now;
+            await deploymentStore!.SaveAsync(CancellationToken.None);
+            return;
+        }
+
         await TriggerAutomaticRecoveryAsync(swarm, application, live, swarmSecrets, deployment, failureReason, logger, cancellation);
+    }
+
+    private async Task<string?> GetStorageWaitingReasonAsync(
+        string swarm,
+        DockerServiceSpec spec,
+        DockerSwarmTask[] tasks,
+        CancellationToken cancellation)
+    {
+        var hasVolumes = ApplicationVolumes.ExtractNamedVolumeMounts(spec).Length > 0;
+        var pinnedNodeId = ExtractPinnedNodeId(spec.TaskTemplate?.Placement?.Constraints);
+        if (!hasVolumes || string.IsNullOrWhiteSpace(pinnedNodeId))
+            return null;
+
+        var (nodes, tracked) = await LoadStorageContextIfNeededAsync(swarm, needed: true, cancellation);
+        var storage = ApplicationVolumes.DescribeStorage(spec, nodes, tracked, tasks);
+        // Only skip automatic recovery when the pinned storage node itself is missing/unavailable/drained/paused,
+        // so spec-induced scheduling failures (e.g. excessive resource reservations on a healthy node) still recover.
+        return storage?.StorageNodeStatus is "missing" or "unavailable" or "drained" or "paused"
+            ? storage.WaitingReason
+            : null;
     }
 
     private async Task HandleSwarmNativeRollbackAsync(
@@ -620,6 +665,11 @@ public sealed partial class SwarmApplications
             "Swarm update failed and triggered automatic rollback.");
 
         var state = live.UpdateStatus?.State;
+        if (state is "rollback_completed" or "rollback_paused")
+        {
+            await RecordTrackedVolumesFromSpecAsync(swarm, application.Name, live.Spec, CancellationToken.None);
+        }
+
         if (state == "rollback_completed")
         {
             if (HasCredentialLabelMismatch(swarm, application, live))
@@ -637,7 +687,8 @@ public sealed partial class SwarmApplications
                     var expectedForceUpdate = live.Spec.TaskTemplate?.ForceUpdate.GetValueOrDefault() ?? 0;
                     var (convergedSlots, _, allMatch) = EvaluateTasksForSnapshot(
                         live, tasks, workingSnapshot, swarmSecrets, deployment.CreatedAt,
-                        relaxedSecrets: true, checkForceUpdate: true, expectedForceUpdate: expectedForceUpdate);
+                        relaxedSecrets: true, checkForceUpdate: true, expectedForceUpdate: expectedForceUpdate,
+                        matchLiveStorage: string.Equals(deployment.Trigger, "volume_update", StringComparison.Ordinal));
                     var desired = live.ServiceStatus?.DesiredTasks ?? live.Spec.Mode?.Replicated?.Replicas ?? workingSnapshot.Replicas;
                     if (IsReadyForSnapshot(desired, live, convergedSlots, allMatch))
                     {
@@ -688,7 +739,20 @@ public sealed partial class SwarmApplications
             return;
         }
 
-        // rollback_paused: Swarm's native rollback failed -> attempt explicit UnHost recovery to previous working version.
+        // rollback_paused: Swarm's native rollback failed -> attempt explicit UnHost recovery to previous working version,
+        // unless the pinned storage node itself is unavailable.
+        var storageWaitingReason = await GetStorageWaitingReasonAsync(swarm, live.Spec, tasks, cancellation);
+        if (storageWaitingReason is not null)
+        {
+            deployment.Status = "failed";
+            deployment.FailureReason = storageWaitingReason;
+            deployment.RecoveryStatus = "skipped";
+            deployment.RecoveryMessage = "Automatic recovery was skipped because the pinned storage node is unavailable. The application remains pinned to protect its local volume data.";
+            deployment.FinishedAt = now;
+            await deploymentStore.SaveAsync(CancellationToken.None);
+            return;
+        }
+
         await TriggerAutomaticRecoveryAsync(swarm, application, live, swarmSecrets, deployment, failureReason, logger, cancellation);
     }
 
@@ -1278,7 +1342,8 @@ public sealed partial class SwarmApplications
 
             var (convergedSlots, _, allRunningMatch) = EvaluateTasksForSnapshot(
                 effectiveLive, tasks, snapshot, swarmSecrets, latest.CreatedAt,
-                relaxedSecrets: false, checkForceUpdate: true);
+                relaxedSecrets: false, checkForceUpdate: true,
+                matchLiveStorage: string.Equals(latest.Trigger, "volume_update", StringComparison.Ordinal));
             if (!IsReadyForSnapshot(desiredReplicas, effectiveLive, convergedSlots, allRunningMatch))
                 return;
 
@@ -1630,7 +1695,8 @@ public sealed partial class SwarmApplications
         long sinceMs,
         bool relaxedSecrets,
         bool checkForceUpdate,
-        ulong? expectedForceUpdate = null)
+        ulong? expectedForceUpdate = null,
+        bool matchLiveStorage = false)
     {
         var cutoff = sinceMs > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(sinceMs).AddSeconds(-5) : (DateTimeOffset?)null;
         var allRunningMatch = true;
@@ -1647,7 +1713,8 @@ public sealed partial class SwarmApplications
                     task.Spec, snapshot, swarmSecrets,
                     relaxedSecrets: relaxedSecrets,
                     checkForceUpdate: checkForceUpdate,
-                    expectedForceUpdate: expectedForceUpdate);
+                    expectedForceUpdate: expectedForceUpdate) &&
+                (!matchLiveStorage || ApplicationVolumes.HasSameVolumeConfiguration(task.Spec, live.Spec.TaskTemplate));
 
             if (isRunning)
             {
