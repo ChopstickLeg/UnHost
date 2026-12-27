@@ -397,8 +397,10 @@ public sealed class DockerApiTests
         using var removeExternal = await client.DeleteAsync("/api/docker/service/external-test" + Scope);
         using var updateExternal = await client.PostAsJsonAsync("/api/docker/service/external-test/update" + Scope + "&version=42", new { });
         using var restartExternal = await RestartAsync(client, "external-test", "first");
-        Assert.All(new[] { scaleExternal, removeExternal, updateExternal, restartExternal },
+        Assert.All(new[] { removeExternal, updateExternal },
             response => Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode));
+        Assert.All(new[] { scaleExternal, restartExternal },
+            response => Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode));
         Assert.Equal(0, engine.UpdateCount);
         Assert.Equal(0, engine.RemoveCount);
     }

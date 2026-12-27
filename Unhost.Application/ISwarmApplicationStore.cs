@@ -22,4 +22,5 @@ public interface ISwarmApplicationStore
         string swarmId, string serviceId, string key, CancellationToken cancellationToken);
     Task FinishRemovalAsync(SwarmApplication application, CancellationToken cancellationToken);
     void Add(SwarmRestart restart);
+    void Remove(SwarmRestart restart);
 }

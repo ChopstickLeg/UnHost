@@ -78,7 +78,7 @@ public sealed class ServiceLogStreams(DockerService docker, ILogger<ServiceLogSt
                 error.Message.Contains("logging driver", StringComparison.OrdinalIgnoreCase))
             {
                 throw new HttpRequestException(
-                    "Docker cannot read logs with this logging driver. Configure the application to use local, json-file, or journald.",
+                    "Docker cannot read logs with this logging driver. Configure the service to use local, json-file, or journald.",
                     error, System.Net.HttpStatusCode.NotImplemented);
             }
             var multiplexed = response.Content.Headers.ContentType?.MediaType switch

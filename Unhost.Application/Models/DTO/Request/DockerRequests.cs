@@ -27,7 +27,7 @@ public sealed record CreateServiceRequest : DockerServiceSpec
     public override string ToString() => nameof(CreateServiceRequest);
 }
 
-public sealed record ScaleApplicationRequest(ulong? Replicas);
+public sealed record ScaleApplicationRequest(ulong? Replicas, ulong? Version = null);
 
 public sealed record UpdateEnvironmentRequest(EnvironmentVariableInput[]? Variables);
 

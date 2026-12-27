@@ -80,9 +80,29 @@ public sealed record ServiceListItemResponse(
     ApplicationGitSourceResponse? GitSource = null,
     ApplicationDeploymentResponse? LatestDeployment = null,
     ApplicationDeploymentResponse? LastWorkingDeployment = null,
-    ApplicationStorageResponse? Storage = null);
+    ApplicationStorageResponse? Storage = null,
+    string? ServiceMode = null,
+    bool CanScale = false,
+    bool CanRestart = false,
+    string? StackName = null,
+    string? LogDriver = null,
+    ulong? CompletedTasks = null,
+    ServiceTaskResponse[]? Tasks = null);
 
 public sealed record ServiceTaskError(string TaskId, string? State, string? Message, string? Error);
+
+public sealed record ServiceTaskResponse(
+    string TaskId,
+    ulong? Slot,
+    string? NodeId,
+    string? NodeHostname,
+    string? DesiredState,
+    string? State,
+    string? Message,
+    string? Error,
+    string? Image,
+    DateTimeOffset? CreatedAt,
+    DateTimeOffset? UpdatedAt);
 
 public sealed record ClusterJoinCommandsResponse(string Worker, string Manager)
 {

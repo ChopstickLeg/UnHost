@@ -138,25 +138,27 @@ internal static partial class Agents
         });
 
         group.MapPost("/docker/service/{id}/scale", ([AsParameters] Target target, string id,
-            ScaleApplicationRequest request) =>
+            [FromQuery] ulong? version, ScaleApplicationRequest request) =>
         {
             if (request.Replicas is not { } replicas)
                 return Task.FromResult<IResult>(Results.Problem("Provide the desired number of replicas.", statusCode: 400));
+            if (version is { } queryVersion && request.Version is { } bodyVersion && queryVersion != bodyVersion)
+                return Task.FromResult<IResult>(Results.Problem("Query version does not match request body version.", statusCode: 400));
             return RunApps(target, async (apps, swarm, ct) =>
             {
-                await apps.ChangeAsync(swarm, id, replicas, null, ct);
+                await apps.ChangeAsync(swarm, id, replicas, null, ct, version ?? request.Version);
                 return TypedResults.NoContent();
             });
         });
 
         group.MapPost("/docker/service/{id}/restart", ([AsParameters] Target target, string id,
-            [FromHeader(Name = "Idempotency-Key")] string? key) =>
+            [FromQuery] ulong? version, [FromHeader(Name = "Idempotency-Key")] string? key) =>
         {
             if (string.IsNullOrWhiteSpace(key) || key.Length > 128)
                 return Task.FromResult<IResult>(Results.Problem("Provide an Idempotency-Key of up to 128 characters.", statusCode: 400));
             return RunApps(target, async (apps, swarm, ct) =>
             {
-                await apps.ChangeAsync(swarm, id, null, key, ct);
+                await apps.ChangeAsync(swarm, id, null, key, ct, version);
                 return TypedResults.NoContent();
             });
         });

@@ -1,7 +1,9 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Net.Sockets;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization.Metadata;
 using Unhost.Docker.Models;
 
@@ -327,6 +329,44 @@ public sealed class DockerService : IDisposable
             : throw new JsonException("Docker returned incomplete Swarm service information.");
     }
 
+    public async Task<DockerServiceInspection> InspectServiceWithRawSpecAsync(string id, CancellationToken cancellationToken)
+    {
+        var prefix = await GetApiPrefixAsync(cancellationToken);
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"{prefix}/services/{Uri.EscapeDataString(id)}");
+            using var response = await _http.SendAsync(request, cancellationToken);
+            await EnsureSuccessAsync(response, cancellationToken);
+            var payload = await response.Content.ReadAsByteArrayAsync(cancellationToken);
+            var service = JsonSerializer.Deserialize(payload, Json.DockerServiceListItem)
+                ?? throw new JsonException("Docker returned a null service response.");
+            if (string.IsNullOrWhiteSpace(service.Id) || string.IsNullOrWhiteSpace(service.Spec?.Name))
+                throw new JsonException("Docker returned incomplete Swarm service information.");
+
+            var root = JsonNode.Parse(payload) as JsonObject
+                ?? throw new JsonException("Docker returned a non-object Swarm service payload.");
+            JsonObject? rawSpec = null;
+            foreach (var property in root)
+            {
+                if (string.Equals(property.Key, "Spec", StringComparison.OrdinalIgnoreCase))
+                {
+                    rawSpec = property.Value as JsonObject;
+                    break;
+                }
+            }
+
+            if (rawSpec is null)
+                throw new JsonException("Docker returned a Swarm service without a Spec object.");
+
+            return new DockerServiceInspection(service, rawSpec);
+        }
+        catch (Exception error) when (error is HttpRequestException or OperationCanceledException)
+        {
+            _apiPrefix = null;
+            throw;
+        }
+    }
+
     public Task<DockerSwarmTask[]> ListTasksAsync(CancellationToken cancellationToken) =>
         GetAsync("/tasks", Json.DockerSwarmTaskArray, cancellationToken);
 
@@ -501,6 +541,28 @@ public sealed class DockerService : IDisposable
         using var message = CreateServiceSpecMessage(path, request, registryAuth);
         return await SendAsync(message, Json.DockerServiceUpdateResponse, cancellationToken, _registryHttp);
     }
+
+    public async Task<DockerServiceUpdateResponse> UpdateServiceRawSpecAsync(
+        string id, ulong version, JsonObject spec, string? registryAuthFrom = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+        var path = FormattableString.Invariant($"/services/{Uri.EscapeDataString(id)}/update?version={version}");
+        if (registryAuthFrom is not null)
+        {
+            path += $"&registryAuthFrom={Uri.EscapeDataString(registryAuthFrom)}";
+        }
+
+        using var message = new HttpRequestMessage(HttpMethod.Post, path)
+        {
+            Content = new StringContent(spec.ToJsonString(), Encoding.UTF8, "application/json")
+        };
+        return await SendAsync(message, Json.DockerServiceUpdateResponse, cancellationToken, _registryHttp);
+    }
+
+    public static bool IsUpdateOutOfSequence(HttpRequestException error) =>
+        error.StatusCode == HttpStatusCode.Conflict ||
+        error.Message.Contains("update out of sequence", StringComparison.OrdinalIgnoreCase);
 
     public static int MeasureServiceSpecBytes(DockerServiceSpec spec) =>
         JsonSerializer.SerializeToUtf8Bytes(spec, Json.DockerServiceSpec).Length;
