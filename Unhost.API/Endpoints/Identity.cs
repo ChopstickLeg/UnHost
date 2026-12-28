@@ -2,6 +2,8 @@
 using Microsoft.AspNetCore.Mvc;
 using System.Security.Cryptography;
 using System.Text;
+using Unhost.API.Recovery;
+using Unhost.Application;
 using Unhost.Application.Models.Database;
 using Unhost.Application.Models.DTO.Request;
 using Unhost.Application.Models.DTO.Response;
@@ -23,7 +25,12 @@ public static class Identity
             .RequireAuthorization();
     }
 
-    private static async Task<IResult> SetupIdentity(SetupRequest request, [FromServices] FirstRunSetup setup, IConfiguration configuration, CancellationToken cancellationToken)
+    private static async Task<IResult> SetupIdentity(
+        SetupRequest request,
+        [FromServices] FirstRunSetup setup,
+        [FromServices] ApplicationMutationGate mutationGate,
+        IConfiguration configuration,
+        CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.Email) || string.IsNullOrWhiteSpace(request.Password))
         {
@@ -43,21 +50,43 @@ public static class Identity
             return TypedResults.Forbid();
         }
 
-        var result = await setup.TryCreateAdmin(new OperatorUser
-        {
-            UserName = request.Email,
-            Email = request.Email
-        }, request.Password, cancellationToken);
+        var dataDirectory = Path.GetFullPath(configuration["UnHost:DataDirectory"] ?? ".");
+        var pendingReady = Path.Combine(
+            dataDirectory,
+            ControlPlaneBackupApplier.PendingDirectoryName,
+            ControlPlaneBackupApplier.ReadyMarkerFileName);
 
-        if (result is null)
+        await mutationGate.SetupRestoreGate.WaitAsync(cancellationToken);
+        try
         {
-            return TypedResults.Forbid();
+            if (File.Exists(pendingReady))
+            {
+                return TypedResults.Problem(
+                    title: "Restore in progress",
+                    detail: "A control-plane backup restore is already staged and waiting for UnHost to restart.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            var result = await setup.TryCreateAdmin(new OperatorUser
+            {
+                UserName = request.Email,
+                Email = request.Email
+            }, request.Password, cancellationToken);
+
+            if (result is null)
+            {
+                return TypedResults.Forbid();
+            }
+            if (!result.Succeeded)
+            {
+                return TypedResults.BadRequest(result.Errors);
+            }
+            return TypedResults.Created();
         }
-        if (!result.Succeeded)
+        finally
         {
-            return TypedResults.BadRequest(result.Errors);
+            mutationGate.SetupRestoreGate.Release();
         }
-        return TypedResults.Created();
     }
 
     private static async Task<IResult> Login(LoginRequest request, SignInManager<OperatorUser> signInManager, CancellationToken cancellationToken)

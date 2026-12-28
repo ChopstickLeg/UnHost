@@ -67,6 +67,9 @@ async function signIn() {
         <p v-if="route.query.created === '1'" role="status" class="text-sm text-muted-foreground">
           Account created. Sign in to continue.
         </p>
+        <p v-else-if="route.query.restored === '1'" role="status" class="text-sm text-emerald-400">
+          Control plane restored. Sign in with your restored operator account.
+        </p>
         <Button type="submit" class="w-full" :disabled="pending">{{
           pending ? 'Please wait…' : 'Sign in'
         }}</Button>

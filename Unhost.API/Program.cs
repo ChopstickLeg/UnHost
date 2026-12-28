@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Unhost.API;
 using Unhost.API.Agents;
+using Unhost.API.Recovery;
 using Unhost.Application;
 using Unhost.API.Endpoints;
 using Unhost.Application.Models.Database;
@@ -14,10 +15,12 @@ using Unhost.Database;
 using Unhost.Docker;
 using Unhost.Git;
 using Unhost.Registry;
+using Unhost.S3;
 
 var builder = WebApplication.CreateSlimBuilder(args);
 var dataDirectory = Path.GetFullPath(builder.Configuration["UnHost:DataDirectory"] ?? ".");
 Directory.CreateDirectory(dataDirectory);
+ControlPlaneBackupApplier.ApplyPendingRestoreIfPresent(dataDirectory);
 
 var extraGrpcHostnames = (builder.Configuration["UnHost:AgentGrpcHostnames"] ?? string.Empty)
     .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -132,6 +135,11 @@ builder.Services.AddSingleton<SwarmInitialization>();
 builder.Services.AddSingleton<ServiceLogStreams>();
 builder.Services.AddSingleton<IRegistrySecretProtector, DataProtectionRegistrySecretProtector>();
 builder.Services.AddSingleton<IGitSecretProtector, DataProtectionGitSecretProtector>();
+builder.Services.AddSingleton<IBackupSecretProtector, DataProtectionBackupSecretProtector>();
+builder.Services.AddSingleton<IS3BackupStorage, AwsS3BackupStorage>();
+builder.Services.AddSingleton<IControlPlaneBackupArchive>(sp =>
+    new ControlPlaneBackupEngine(dataDirectory, sp.GetRequiredService<ApplicationMutationGate>()));
+builder.Services.AddSingleton<IBackupRestartTrigger, BackupRestartTrigger>();
 builder.Services.AddSingleton<IGitRepositoryCloner, ProcessGitRepositoryCloner>();
 builder.Services.AddSingleton<ISwarmApplicationsResolver, SwarmApplicationsResolver>();
 builder.Services.AddSingleton<IImageBuilder>(_ =>
@@ -174,6 +182,7 @@ builder.Services.AddSingleton<IRegistryValidator>(_ => new RegistryValidator(new
     Timeout = TimeSpan.FromSeconds(15)
 }));
 builder.Services.AddScoped<RegistryCredentials>();
+builder.Services.AddScoped<BackupLocations>();
 builder.Services.AddScoped<GitBuilds>();
 builder.Services.AddScoped<ClusterOperations>();
 builder.Services.AddScoped<IngressRoutes>();
@@ -257,6 +266,7 @@ apiEndpoints.MapDockerEndpoints();
 apiEndpoints.MapCaddyEndpoints();
 apiEndpoints.MapAgentEndpoints();
 apiEndpoints.MapRegistryEndpoints();
+apiEndpoints.MapBackupEndpoints();
 apiEndpoints.MapBuilderEndpoints();
 
 if (configuredAgentGrpcPort is not null)

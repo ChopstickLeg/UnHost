@@ -20,6 +20,7 @@ export function createAppRouter(
       { path: '/remote-swarms/:agent/:swarm/routes', name: 'remote-routes', component: DashboardView },
       { path: '/remote-swarms', name: 'remote', component: DashboardView },
       { path: '/registries', name: 'registries', component: DashboardView },
+      { path: '/backups', name: 'backups', component: DashboardView },
       { path: '/cluster', name: 'cluster', component: DashboardView },
       { path: '/routes', name: 'routes', component: DashboardView },
       { path: '/unavailable', name: 'unavailable', component: ConnectionErrorView },
@@ -41,7 +42,7 @@ export function createAppRouter(
         break
       case 'signed-in':
         if (to.name === 'remote-dashboard' || to.name === 'remote-routes') return true
-        if (to.name === 'remote' || to.name === 'registries' || to.name === 'cluster' || to.name === 'routes') return true
+        if (to.name === 'remote' || to.name === 'registries' || to.name === 'backups' || to.name === 'cluster' || to.name === 'routes') return true
         destination = 'dashboard'
         break
       default:

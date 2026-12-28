@@ -31,7 +31,7 @@ public interface IAgentEnrollmentStore
         string imageDigest,
         string? swarmId = null,
         CancellationToken cancellationToken = default);
-    Task<bool> ClaimSwarmAsync(string clusterId, string swarmId, CancellationToken cancellationToken = default);
+    Task<bool> ClaimSwarmAsync(string clusterId, string swarmId, CancellationToken cancellationToken = default, bool allowLocalHandover = false);
     Task<bool> OwnsSwarmAsync(string clusterId, string swarmId, CancellationToken cancellationToken = default);
     Task<bool> IsSwarmOwnedByRemoteAsync(string swarmId, CancellationToken cancellationToken = default);
     Task<bool> RevokeClusterAsync(string clusterId, CancellationToken cancellationToken = default);

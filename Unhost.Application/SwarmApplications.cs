@@ -3337,6 +3337,7 @@ public sealed class ApplicationMutationGate : IDisposable
 {
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _swarms = new(StringComparer.Ordinal);
     public SemaphoreSlim CredentialGate { get; } = new(1, 1);
+    public SemaphoreSlim SetupRestoreGate { get; } = new(1, 1);
     public SemaphoreSlim ForSwarm(string swarmId) => _swarms.GetOrAdd(swarmId, static _ => new SemaphoreSlim(1, 1));
     public ConcurrentDictionary<(string SwarmId, string Name), Task> InFlightCreates { get; } = new();
     public ConcurrentDictionary<(string SwarmId, string ServiceId, string Key), DateTimeOffset?> RestartBaselines { get; } = new();
@@ -3344,6 +3345,7 @@ public sealed class ApplicationMutationGate : IDisposable
     public void Dispose()
     {
         CredentialGate.Dispose();
+        SetupRestoreGate.Dispose();
         foreach (var semaphore in _swarms.Values)
             semaphore.Dispose();
     }

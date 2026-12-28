@@ -251,6 +251,20 @@ UnHost lets operators create or attach one or more Docker named volumes per appl
 
 See [docs/local-volumes.md](docs/local-volumes.md) for the complete backup, restore onto another node, and reattachment runbook.
 
+## Control-plane backup and recovery
+
+UnHost supports saving multiple S3-compatible backup locations (AWS S3, Cloudflare R2, Backblaze B2, MinIO, Garage, etc.), testing live bucket access before saving, exporting passphrase-encrypted consistent backups (SQLite database, `DataProtection-Keys`, and `agent-pki`), and restoring directly onto a replacement Linux host from first-run setup.
+
+- **Encryption at rest and in transit:** backups (`.uhbk`) are encrypted client-side with PBKDF2-HMAC-SHA256 + AES-256-GCM using an operator-supplied passphrase that is never stored by UnHost. Saved S3 secret access keys are encrypted with ASP.NET Core Data Protection.
+- **Atomic replacement-host recovery:** restoring validates archive integrity, SQLite `PRAGMA integrity_check`, schema compatibility, and PKI/key completeness before staging and restarting cleanly into the restored state without interrupting running Swarm services or Caddy HTTPS routes.
+- **Endpoints:**
+  - `POST /api/backups/s3/test` tests an S3 connection before saving.
+  - `GET` / `POST` / `PUT` / `DELETE /api/backups/locations` manages saved S3 backup locations.
+  - `POST /api/backups/locations/{id}/test`, `GET /api/backups/locations/{id}/snapshots`, `POST /api/backups/locations/{id}/export`, and `POST /api/backups/locations/{id}/restore` test, list, export, and restore using a saved location.
+  - `POST /api/backups/restore/snapshots` and `POST /api/backups/restore` (first-run only, guarded by `BootstrapSecret`) restore onto a fresh replacement host.
+
+See [docs/control-plane-backup.md](docs/control-plane-backup.md) for the complete backup, key custody, and replacement-host recovery runbook.
+
 ## Add a database migration
 
 From the repository root, restore the pinned EF Core CLI and scaffold a migration after changing the Unhost.Database model:

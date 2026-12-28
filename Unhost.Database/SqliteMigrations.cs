@@ -7,6 +7,17 @@ public static class SqliteMigrations
     private const string ResourcePrefix = "Unhost.Database.Migrations.Sql.";
     private const string ResourceSuffix = ".sql";
 
+    public static string[] GetExpectedMigrationIds()
+    {
+        var assembly = typeof(SqliteMigrations).Assembly;
+        return assembly.GetManifestResourceNames()
+            .Where(name => name.StartsWith(ResourcePrefix, StringComparison.Ordinal) &&
+                name.EndsWith(ResourceSuffix, StringComparison.Ordinal))
+            .Order(StringComparer.Ordinal)
+            .Select(name => name[ResourcePrefix.Length..^ResourceSuffix.Length])
+            .ToArray();
+    }
+
     public static void Apply(string connectionString)
     {
         var assembly = typeof(SqliteMigrations).Assembly;

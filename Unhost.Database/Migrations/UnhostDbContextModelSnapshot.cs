@@ -15,7 +15,7 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261226064031_AddSwarmVolumes";
+    public override string LastMigrationId => "20261228063401_AddBackupLocations";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -215,6 +215,62 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.HasIndex("RegistryCredentialId");
 
                 b.ToTable("ApplicationGitSources");
+            });
+
+        modelBuilder.Entity("Unhost.Application.Models.Database.BackupLocation", b =>
+            {
+                b.Property<string>("Id")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("AccessKeyId")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("Bucket")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<long>("CreatedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("EncryptedSecretAccessKey")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("EndpointUrl")
+                    .HasColumnType("TEXT");
+
+                b.Property<bool>("ForcePathStyle")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("INTEGER")
+                    .HasDefaultValue(false);
+
+                b.Property<long?>("LastBackupAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("LastBackupKey")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("Name")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("Prefix")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("Region")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<long>("UpdatedAt")
+                    .HasColumnType("INTEGER");
+
+                b.HasKey("Id");
+
+                b.HasIndex("Name")
+                    .IsUnique();
+
+                b.ToTable("BackupLocations");
             });
 
         modelBuilder.Entity("Unhost.Application.Models.Database.GitBuild", b =>

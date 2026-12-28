@@ -6,6 +6,8 @@ namespace Unhost.API.Endpoints;
 
 public static class Status
 {
+    private static readonly string ProcessInstanceId = Guid.NewGuid().ToString("N");
+
     public static void MapStatusEndpoints(this RouteGroupBuilder group)
     {
         group.MapGet("/status", GetStatus);
@@ -15,6 +17,6 @@ public static class Status
         CancellationToken cancellation)
     {
         var setupComplete = await efOperatorStore.Any(cancellation);
-        return TypedResults.Ok(new StatusResponse(DateTimeOffset.UtcNow, setupComplete));
+        return TypedResults.Ok(new StatusResponse(DateTimeOffset.UtcNow, setupComplete, ProcessInstanceId));
     }
 }

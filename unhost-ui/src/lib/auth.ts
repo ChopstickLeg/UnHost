@@ -35,7 +35,12 @@ export async function request(path: string, init?: RequestInit, timeout: number 
   }
 }
 
-export async function getSetupComplete(): Promise<boolean> {
+export interface ServerStatus {
+  setupComplete: boolean
+  instanceId: string | null
+}
+
+export async function getStatus(): Promise<ServerStatus> {
   const response = await request('status')
   if (!response.ok) throw new Error('Unable to check setup status. Please try again.')
   const data: unknown = await response.json()
@@ -47,7 +52,13 @@ export async function getSetupComplete(): Promise<boolean> {
   ) {
     throw new Error('UnHost returned an unexpected status response.')
   }
-  return data.setupComplete
+  const instanceId =
+    'instanceId' in data && typeof data.instanceId === 'string' ? data.instanceId : null
+  return { setupComplete: data.setupComplete, instanceId }
+}
+
+export async function getSetupComplete(): Promise<boolean> {
+  return (await getStatus()).setupComplete
 }
 
 export async function setup(credentials: Extract<Credentials, { kind: 'setup' }>): Promise<void> {

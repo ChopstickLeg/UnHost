@@ -24,6 +24,7 @@ public static class DatabaseRegistration
         services.AddScoped<IGitBuildStore, GitBuildStore>();
         services.AddScoped<IApplicationDeploymentStore, ApplicationDeploymentStore>();
         services.AddScoped<ISwarmVolumeStore, SwarmVolumeStore>();
+        services.AddScoped<IBackupLocationStore, BackupLocationStore>();
         return connectionString;
     }
 }
