@@ -407,7 +407,22 @@ public sealed class BackupsApiTests
                     passphrase = backupPassphrase
                 });
                 Assert.Equal(HttpStatusCode.Accepted, restoreResp.StatusCode);
-                Assert.True(File.Exists(Path.Combine(replacementDir, ".pending-restore", "READY")));
+                var pendingRestoreDir = Path.Combine(replacementDir, ".pending-restore");
+                Assert.True(File.Exists(Path.Combine(pendingRestoreDir, "READY")));
+
+                if (!OperatingSystem.IsWindows())
+                {
+                    const UnixFileMode ownerDir = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+                    const UnixFileMode ownerFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+                    Assert.Equal(ownerDir, File.GetUnixFileMode(pendingRestoreDir));
+                    Assert.Equal(ownerDir, File.GetUnixFileMode(Path.Combine(pendingRestoreDir, "agent-pki")));
+                    Assert.Equal(ownerDir, File.GetUnixFileMode(Path.Combine(pendingRestoreDir, "DataProtection-Keys")));
+                    Assert.Equal(ownerFile, File.GetUnixFileMode(Path.Combine(pendingRestoreDir, "unhost.db")));
+                    Assert.Equal(ownerFile, File.GetUnixFileMode(Path.Combine(pendingRestoreDir, "agent-pki", "ca.key")));
+                    Assert.Equal(ownerFile, File.GetUnixFileMode(Path.Combine(pendingRestoreDir, "READY")));
+                    foreach (var keyFile in Directory.EnumerateFiles(Path.Combine(pendingRestoreDir, "DataProtection-Keys")))
+                        Assert.Equal(ownerFile, File.GetUnixFileMode(keyFile));
+                }
 
                 // Competing second restore and concurrent setup are rejected with 409 while restore is staged
                 using var competingRestore = await freshClient.PostAsJsonAsync("/api/backups/restore", new
@@ -799,7 +814,16 @@ public sealed class BackupsApiTests
             Assert.Equal("old-ca", File.ReadAllText(Path.Combine(dir, "agent-pki", "ca.crt")));
             // READY must be gone and pending dir quarantined so next boot does not crash-loop.
             Assert.False(Directory.Exists(Path.Combine(dir, ControlPlaneBackupApplier.PendingDirectoryName)));
-            Assert.Single(Directory.EnumerateDirectories(dir, ".pending-restore.failed.*"));
+            var quarantinedDir = Assert.Single(Directory.EnumerateDirectories(dir, ".pending-restore.failed.*"));
+            if (!OperatingSystem.IsWindows())
+            {
+                const UnixFileMode ownerDir = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+                const UnixFileMode ownerFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+                Assert.Equal(ownerDir, File.GetUnixFileMode(quarantinedDir));
+                Assert.Equal(ownerDir, File.GetUnixFileMode(Path.Combine(quarantinedDir, "agent-pki")));
+                Assert.Equal(ownerFile, File.GetUnixFileMode(Path.Combine(quarantinedDir, "agent-pki", "ca.key")));
+                Assert.Equal(ownerFile, File.GetUnixFileMode(Path.Combine(quarantinedDir, "ERROR.txt")));
+            }
             Assert.False(ControlPlaneBackupApplier.ApplyPendingRestoreIfPresent(dir));
         }
         finally
@@ -833,6 +857,18 @@ public sealed class BackupsApiTests
                 }));
 
             Assert.True(File.Exists(Path.Combine(dir, ControlPlaneBackupApplier.PreRestoreDirectoryName, ControlPlaneBackupApplier.RollbackMarkerFileName)));
+            if (!OperatingSystem.IsWindows())
+            {
+                const UnixFileMode ownerDir = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+                const UnixFileMode ownerFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+                var preDir = Path.Combine(dir, ControlPlaneBackupApplier.PreRestoreDirectoryName);
+                Assert.Equal(ownerDir, File.GetUnixFileMode(preDir));
+                Assert.Equal(ownerDir, File.GetUnixFileMode(Path.Combine(preDir, "agent-pki")));
+                Assert.Equal(ownerDir, File.GetUnixFileMode(Path.Combine(preDir, "DataProtection-Keys")));
+                Assert.Equal(ownerFile, File.GetUnixFileMode(Path.Combine(preDir, "unhost.db")));
+                Assert.Equal(ownerFile, File.GetUnixFileMode(Path.Combine(preDir, "agent-pki", "ca.key")));
+                Assert.Equal(ownerFile, File.GetUnixFileMode(Path.Combine(preDir, ControlPlaneBackupApplier.RollbackMarkerFileName)));
+            }
             Assert.True(Directory.Exists(unrelatedDir));
             Assert.Equal("keep-me", File.ReadAllText(Path.Combine(unrelatedDir, "keep.txt")));
 

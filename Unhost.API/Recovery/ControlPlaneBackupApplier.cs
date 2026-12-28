@@ -90,7 +90,7 @@ public static partial class ControlPlaneBackupApplier
                 var preRestoreTemp = Path.Combine(dataDirectory, PreRestoreTempName);
                 if (Directory.Exists(preRestoreTemp))
                     Directory.Delete(preRestoreTemp, recursive: true);
-                Directory.CreateDirectory(preRestoreTemp);
+                CreateRestrictedDirectory(preRestoreTemp);
 
                 CopyFileIfExistsDurable(Path.Combine(dataDirectory, "unhost.db"), Path.Combine(preRestoreTemp, "unhost.db"));
                 CopyFileIfExistsDurable(Path.Combine(dataDirectory, "unhost.db-wal"), Path.Combine(preRestoreTemp, "unhost.db-wal"));
@@ -188,10 +188,39 @@ public static partial class ControlPlaneBackupApplier
         return true;
     }
 
+    internal static void CreateRestrictedDirectory(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(path);
+            return;
+        }
+
+        const UnixFileMode dirMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        Directory.CreateDirectory(path, dirMode);
+        File.SetUnixFileMode(path, dirMode);
+    }
+
+    internal static FileStream OpenRestrictedWriteStream(string path)
+    {
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.Create,
+            Access = FileAccess.Write,
+            Share = FileShare.None
+        };
+        if (!OperatingSystem.IsWindows())
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+
+        var stream = new FileStream(path, options);
+        RestrictFileMode(path);
+        return stream;
+    }
+
     internal static void WriteTextDurable(string path, string content)
     {
         var bytes = Encoding.UTF8.GetBytes(content);
-        using (var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
+        using (var stream = OpenRestrictedWriteStream(path))
         {
             stream.Write(bytes, 0, bytes.Length);
             stream.Flush(flushToDisk: true);
@@ -316,6 +345,7 @@ public static partial class ControlPlaneBackupApplier
             if (Directory.Exists(failedDir))
                 Directory.Delete(failedDir, recursive: true);
             Directory.Move(pendingDir, failedDir);
+            RestrictDirectoryTreeBestEffort(failedDir);
             SyncDirectory(dataDirectory);
             pendingConfirmedQuarantined = true;
             TryDeleteFile(Path.Combine(failedDir, ReadyMarkerFileName));
@@ -431,10 +461,10 @@ public static partial class ControlPlaneBackupApplier
             CopyFileDurable(sourcePath, destinationPath);
     }
 
-    private static void CopyFileDurable(string sourcePath, string destinationPath)
+    internal static void CopyFileDurable(string sourcePath, string destinationPath)
     {
         using var source = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        using var destination = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None);
+        using var destination = OpenRestrictedWriteStream(destinationPath);
         source.CopyTo(destination);
         destination.Flush(flushToDisk: true);
     }
@@ -447,7 +477,7 @@ public static partial class ControlPlaneBackupApplier
 
     private static void CopyDirectoryRecursiveDurable(string sourceDir, string destinationDir)
     {
-        Directory.CreateDirectory(destinationDir);
+        CreateRestrictedDirectory(destinationDir);
         foreach (var file in Directory.EnumerateFiles(sourceDir))
         {
             var name = Path.GetFileName(file);
@@ -489,12 +519,31 @@ public static partial class ControlPlaneBackupApplier
         }
     }
 
-    private static void RestrictFileMode(string filePath)
+    internal static void RestrictFileMode(string filePath)
     {
         if (OperatingSystem.IsWindows() || !File.Exists(filePath))
             return;
 
         File.SetUnixFileMode(filePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+    }
+
+    private static void RestrictDirectoryTreeBestEffort(string directoryPath)
+    {
+        if (OperatingSystem.IsWindows() || !Directory.Exists(directoryPath))
+            return;
+
+        try
+        {
+            File.SetUnixFileMode(directoryPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            foreach (var file in Directory.EnumerateFiles(directoryPath))
+                RestrictFileMode(file);
+            foreach (var subDir in Directory.EnumerateDirectories(directoryPath))
+                RestrictDirectoryTreeBestEffort(subDir);
+        }
+        catch
+        {
+            // Best effort tightening of quarantined artifacts.
+        }
     }
 
     private static void TryDeleteDirectory(string path)

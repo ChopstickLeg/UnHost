@@ -80,12 +80,14 @@ internal sealed class ControlPlaneBackupEngine(string dataDirectory, Application
             throw new ApplicationProblem(500, "The control-plane database file was not found.");
 
         var workDir = Path.Combine(Path.GetTempPath(), "unhost-backup-create-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(workDir);
+        ControlPlaneBackupApplier.CreateRestrictedDirectory(workDir);
 
         try
         {
             var snapshotDbPath = Path.Combine(workDir, "unhost.db");
+            using (ControlPlaneBackupApplier.OpenRestrictedWriteStream(snapshotDbPath)) { }
             SnapshotSqliteDatabase(sourceDbPath, snapshotDbPath);
+            ControlPlaneBackupApplier.RestrictFileMode(snapshotDbPath);
             var (migrationIds, requiresDataProtectionKeys) = ValidateSnapshotDatabase(snapshotDbPath, requireOperator: false);
 
             var filesToArchive = new SortedDictionary<string, string>(StringComparer.Ordinal)
@@ -98,14 +100,14 @@ internal sealed class ControlPlaneBackupEngine(string dataDirectory, Application
             var keyCount = 0;
             if (Directory.Exists(keysDir))
             {
-                Directory.CreateDirectory(stagedKeysCopy);
+                ControlPlaneBackupApplier.CreateRestrictedDirectory(stagedKeysCopy);
                 foreach (var keyFile in Directory.EnumerateFiles(keysDir, "*.xml").OrderBy(Path.GetFileName, StringComparer.Ordinal))
                 {
                     var name = Path.GetFileName(keyFile);
                     if (string.IsNullOrWhiteSpace(name))
                         continue;
                     var copiedKey = Path.Combine(stagedKeysCopy, name);
-                    File.Copy(keyFile, copiedKey, overwrite: true);
+                    ControlPlaneBackupApplier.CopyFileDurable(keyFile, copiedKey);
                     filesToArchive[$"DataProtection-Keys/{name}"] = copiedKey;
                     keyCount++;
                 }
@@ -232,7 +234,7 @@ internal sealed class ControlPlaneBackupEngine(string dataDirectory, Application
         }
 
         var stagingTempDir = Path.Combine(_dataDirectory, ".pending-restore.tmp." + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(stagingTempDir);
+        ControlPlaneBackupApplier.CreateRestrictedDirectory(stagingTempDir);
 
         try
         {
@@ -350,8 +352,8 @@ internal sealed class ControlPlaneBackupEngine(string dataDirectory, Application
 
                 var destinationPath = Path.Combine(stagingTempDir, entryName.Replace('/', Path.DirectorySeparatorChar));
                 var destinationDir = Path.GetDirectoryName(destinationPath)!;
-                Directory.CreateDirectory(destinationDir);
-                using (var fs = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                ControlPlaneBackupApplier.CreateRestrictedDirectory(destinationDir);
+                using (var fs = ControlPlaneBackupApplier.OpenRestrictedWriteStream(destinationPath))
                 {
                     fs.Write(bytes, 0, bytes.Length);
                     fs.Flush(flushToDisk: true);
