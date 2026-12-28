@@ -259,7 +259,8 @@ internal sealed class ControlPlaneBackupEngine(string dataDirectory, Application
                     Directory.Delete(pendingDir, recursive: true);
 
                 Directory.Move(stagingTempDir, pendingDir);
-                File.WriteAllText(readyMarker, manifest.CreatedAtUtc.ToString("O"));
+                ControlPlaneBackupApplier.SyncDirectory(_dataDirectory);
+                ControlPlaneBackupApplier.WriteTextDurable(readyMarker, manifest.CreatedAtUtc.ToString("O"));
             }
             finally
             {
@@ -350,7 +351,12 @@ internal sealed class ControlPlaneBackupEngine(string dataDirectory, Application
                 var destinationPath = Path.Combine(stagingTempDir, entryName.Replace('/', Path.DirectorySeparatorChar));
                 var destinationDir = Path.GetDirectoryName(destinationPath)!;
                 Directory.CreateDirectory(destinationDir);
-                File.WriteAllBytes(destinationPath, bytes);
+                using (var fs = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    fs.Write(bytes, 0, bytes.Length);
+                    fs.Flush(flushToDisk: true);
+                }
+                ControlPlaneBackupApplier.SyncDirectory(destinationDir);
             }
         }
 

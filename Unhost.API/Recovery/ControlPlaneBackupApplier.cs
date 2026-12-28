@@ -1,22 +1,25 @@
+using System.Runtime.InteropServices;
+using System.Text;
 using Microsoft.Data.Sqlite;
 
 namespace Unhost.API.Recovery;
 
 /// <summary>
 /// Crash-resumable startup applier for staged control-plane restores.
-/// Uses a three-phase non-destructive copy protocol plus a durable rollback journal:
-///   Phase A (BACKUP):   Copy current live artifacts into .pre-restore-backup and write SAVED.
-///   Phase B (APPLY):    Copy staged artifacts from .pending-restore into live locations via
-///                       applier-owned .unhost-restore-tmp.* temps without mutating either
-///                       .pending-restore or .pre-restore-backup.
-///   Phase C (COMMIT):   Delete .pending-restore/READY (commit point), then clean up temporary dirs.
-///   Rollback protocol:  If Phase B fails, write .pre-restore-backup/ROLLBACK, quarantine
-///                       .pending-restore (removing READY), and strictly restore all live artifacts
-///                       from .pre-restore-backup. .pre-restore-backup is ONLY deleted after rollback
-///                       succeeds completely; if rollback fails or crashes, startup halts and the
-///                       next boot resumes rollback from .pre-restore-backup/ROLLBACK before booting.
+/// Uses a three-phase non-destructive durable copy protocol plus a durable rollback journal:
+///   Phase A (BACKUP):   Durably copy current live artifacts into .pre-restore-backup, fsync
+///                       files and directories, then durably write SAVED.
+///   Phase B (APPLY):    Durably copy staged artifacts from .pending-restore into live locations
+///                       via applier-owned .unhost-restore-tmp.* temps without mutating either
+///                       .pending-restore or .pre-restore-backup, then fsync all restored files
+///                       and directories before committing.
+///   Phase C (COMMIT):   Delete .pending-restore/READY and fsync .pending-restore (durable commit
+///                       point) before cleaning up temporary directories.
+///   Rollback protocol:  If Phase B fails, durably write .pre-restore-backup/ROLLBACK, strictly
+///                       restore all live artifacts with fsync, strictly remove/quarantine READY
+///                       and fsync directories, and only then delete ROLLBACK and .pre-restore-backup.
 /// </summary>
-public static class ControlPlaneBackupApplier
+public static partial class ControlPlaneBackupApplier
 {
     public const string PendingDirectoryName = ".pending-restore";
     public const string ReadyMarkerFileName = "READY";
@@ -56,8 +59,11 @@ public static class ControlPlaneBackupApplier
                 pendingDir,
                 readyMarker,
                 new InvalidOperationException(string.IsNullOrWhiteSpace(rollbackReason) ? "Resumed failed restore rollback." : rollbackReason));
+            SyncDirectory(dataDirectory);
             File.Delete(rollbackMarker);
+            SyncDirectory(preRestoreDir);
             TryDeleteDirectory(preRestoreDir);
+            SyncDirectory(dataDirectory);
             return false;
         }
 
@@ -86,14 +92,16 @@ public static class ControlPlaneBackupApplier
                     Directory.Delete(preRestoreTemp, recursive: true);
                 Directory.CreateDirectory(preRestoreTemp);
 
-                CopyFileIfExists(Path.Combine(dataDirectory, "unhost.db"), Path.Combine(preRestoreTemp, "unhost.db"));
-                CopyFileIfExists(Path.Combine(dataDirectory, "unhost.db-wal"), Path.Combine(preRestoreTemp, "unhost.db-wal"));
-                CopyFileIfExists(Path.Combine(dataDirectory, "unhost.db-shm"), Path.Combine(preRestoreTemp, "unhost.db-shm"));
-                CopyDirectoryIfExists(Path.Combine(dataDirectory, "DataProtection-Keys"), Path.Combine(preRestoreTemp, "DataProtection-Keys"));
-                CopyDirectoryIfExists(Path.Combine(dataDirectory, "agent-pki"), Path.Combine(preRestoreTemp, "agent-pki"));
+                CopyFileIfExistsDurable(Path.Combine(dataDirectory, "unhost.db"), Path.Combine(preRestoreTemp, "unhost.db"));
+                CopyFileIfExistsDurable(Path.Combine(dataDirectory, "unhost.db-wal"), Path.Combine(preRestoreTemp, "unhost.db-wal"));
+                CopyFileIfExistsDurable(Path.Combine(dataDirectory, "unhost.db-shm"), Path.Combine(preRestoreTemp, "unhost.db-shm"));
+                CopyDirectoryIfExistsDurable(Path.Combine(dataDirectory, "DataProtection-Keys"), Path.Combine(preRestoreTemp, "DataProtection-Keys"));
+                CopyDirectoryIfExistsDurable(Path.Combine(dataDirectory, "agent-pki"), Path.Combine(preRestoreTemp, "agent-pki"));
+                SyncDirectory(preRestoreTemp);
 
                 Directory.Move(preRestoreTemp, preRestoreDir);
-                File.WriteAllText(savedMarker, DateTimeOffset.UtcNow.ToString("O"));
+                SyncDirectory(dataDirectory);
+                WriteTextDurable(savedMarker, DateTimeOffset.UtcNow.ToString("O"));
             }
             catch (Exception ex)
             {
@@ -106,14 +114,14 @@ public static class ControlPlaneBackupApplier
 
         onPhase?.Invoke("after-backup");
 
-        // Phase B: Copy staged artifacts into place without mutating .pending-restore or .pre-restore-backup.
+        // Phase B: Durably copy staged artifacts into place without mutating .pending-restore or .pre-restore-backup.
         try
         {
             var stagedDb = Path.Combine(pendingDir, "unhost.db");
             if (!File.Exists(stagedDb))
                 throw new InvalidOperationException("Staged restore is missing unhost.db.");
 
-            ReplaceFileFromSource(dataDirectory, stagedDb, Path.Combine(dataDirectory, "unhost.db"), "db", restrictMode: true);
+            ReplaceFileFromSourceDurable(dataDirectory, stagedDb, Path.Combine(dataDirectory, "unhost.db"), "db", restrictMode: true);
             TryDeleteFile(Path.Combine(dataDirectory, "unhost.db-wal"));
             TryDeleteFile(Path.Combine(dataDirectory, "unhost.db-shm"));
 
@@ -123,8 +131,9 @@ public static class ControlPlaneBackupApplier
             var liveKeys = Path.Combine(dataDirectory, "DataProtection-Keys");
             if (Directory.Exists(stagedKeys))
             {
-                ReplaceDirectoryFromSource(dataDirectory, stagedKeys, liveKeys, "keys");
+                ReplaceDirectoryFromSourceDurable(dataDirectory, stagedKeys, liveKeys, "keys");
                 RestrictDirectoryAndContents(liveKeys, restrictAllFiles: true);
+                SyncDirectory(liveKeys);
             }
             else if (Directory.Exists(liveKeys))
             {
@@ -138,36 +147,92 @@ public static class ControlPlaneBackupApplier
             if (!Directory.Exists(stagedPki))
                 throw new InvalidOperationException("Staged restore is missing agent-pki.");
 
-            ReplaceDirectoryFromSource(dataDirectory, stagedPki, livePki, "pki");
+            ReplaceDirectoryFromSourceDurable(dataDirectory, stagedPki, livePki, "pki");
             RestrictDirectoryAndContents(livePki, restrictAllFiles: false);
             RestrictFileMode(Path.Combine(livePki, "ca.key"));
             RestrictFileMode(Path.Combine(livePki, "server.pem"));
+            SyncDirectory(livePki);
 
+            // Flush dataDirectory metadata so every restored rename and WAL deletion is durable
+            // on disk BEFORE deleting the READY commit marker.
+            SyncDirectory(dataDirectory);
             onPhase?.Invoke("after-pki");
         }
         catch (Exception ex)
         {
-            // Persist ROLLBACK marker FIRST so any crash or failure during rollback preserves
-            // .pre-restore-backup and resumes rollback on next startup instead of losing data.
-            File.WriteAllText(rollbackMarker, ex.Message);
+            // Durably persist ROLLBACK marker FIRST so any crash or failure during rollback
+            // preserves .pre-restore-backup and resumes rollback on next startup.
+            WriteTextDurable(rollbackMarker, ex.Message);
 
-            // Strictly roll back every artifact and require READY to be cleared/quarantined BEFORE
-            // deleting ROLLBACK or .pre-restore-backup so a rejected restore can never re-run.
+            // Strictly roll back every artifact with fsync and require READY to be cleared/quarantined
+            // BEFORE deleting ROLLBACK or .pre-restore-backup so a rejected restore can never re-run.
             RollbackFromPreRestoreBackupStrict(dataDirectory, preRestoreDir, onPhase);
             QuarantineFailedRestoreStrict(dataDirectory, pendingDir, readyMarker, ex);
+            SyncDirectory(dataDirectory);
 
             File.Delete(rollbackMarker);
+            SyncDirectory(preRestoreDir);
             TryDeleteDirectory(preRestoreDir);
+            SyncDirectory(dataDirectory);
             return false;
         }
 
-        // Phase C: Atomic commit point — remove READY before deleting temporary directories.
+        // Phase C: Durable commit point — delete READY and fsync .pending-restore BEFORE deleting recovery material.
         File.Delete(readyMarker);
+        SyncDirectory(pendingDir);
         onPhase?.Invoke("after-commit");
 
         TryDeleteDirectory(pendingDir);
         TryDeleteDirectory(preRestoreDir);
+        SyncDirectory(dataDirectory);
         return true;
+    }
+
+    internal static void WriteTextDurable(string path, string content)
+    {
+        var bytes = Encoding.UTF8.GetBytes(content);
+        using (var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            stream.Write(bytes, 0, bytes.Length);
+            stream.Flush(flushToDisk: true);
+        }
+
+        var parent = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(parent))
+            SyncDirectory(parent);
+    }
+
+    internal static void SyncDirectory(string directoryPath)
+    {
+        if (OperatingSystem.IsWindows() || string.IsNullOrEmpty(directoryPath) || !Directory.Exists(directoryPath))
+            return;
+
+        // O_RDONLY is 0 on all POSIX platforms and architectures; opening a directory read-only and
+        // calling fsync() flushes directory entry creations, renames, and unlinks to durable storage.
+        var fd = PosixOpen(directoryPath, 0);
+        if (fd < 0)
+        {
+            var openErrno = Marshal.GetLastPInvokeError();
+            if (openErrno is 5 or 28 or 122) // EIO, ENOSPC, EDQUOT
+                throw new IOException($"Failed to open directory '{directoryPath}' for durability sync (errno={openErrno}).");
+            return;
+        }
+
+        try
+        {
+            if (PosixFsync(fd) < 0)
+            {
+                var syncErrno = Marshal.GetLastPInvokeError();
+                // Tolerate EINVAL (22) / EROFS (30) / ENOTSUP (95) on pseudo-filesystems that do not support
+                // directory fsync, while surfacing real storage errors (EIO, ENOSPC, EDQUOT).
+                if (syncErrno is not (22 or 30 or 95))
+                    throw new IOException($"Failed to fsync directory '{directoryPath}' (errno={syncErrno}).");
+            }
+        }
+        finally
+        {
+            _ = PosixClose(fd);
+        }
     }
 
     private static void RollbackFromPreRestoreBackupStrict(
@@ -191,8 +256,9 @@ public static class ControlPlaneBackupApplier
         var liveKeys = Path.Combine(dataDirectory, "DataProtection-Keys");
         if (Directory.Exists(backupKeys))
         {
-            ReplaceDirectoryFromSource(dataDirectory, backupKeys, liveKeys, "rb-keys");
+            ReplaceDirectoryFromSourceDurable(dataDirectory, backupKeys, liveKeys, "rb-keys");
             RestrictDirectoryAndContents(liveKeys, restrictAllFiles: true);
+            SyncDirectory(liveKeys);
         }
         else if (Directory.Exists(liveKeys))
         {
@@ -203,16 +269,18 @@ public static class ControlPlaneBackupApplier
         var livePki = Path.Combine(dataDirectory, "agent-pki");
         if (Directory.Exists(backupPki))
         {
-            ReplaceDirectoryFromSource(dataDirectory, backupPki, livePki, "rb-pki");
+            ReplaceDirectoryFromSourceDurable(dataDirectory, backupPki, livePki, "rb-pki");
             RestrictDirectoryAndContents(livePki, restrictAllFiles: false);
             RestrictFileMode(Path.Combine(livePki, "ca.key"));
             RestrictFileMode(Path.Combine(livePki, "server.pem"));
+            SyncDirectory(livePki);
         }
         else if (Directory.Exists(livePki))
         {
             RemoveDirectorySafely(dataDirectory, livePki, "rb-pki-remove");
         }
 
+        SyncDirectory(dataDirectory);
         onPhase?.Invoke("after-rollback");
     }
 
@@ -226,6 +294,7 @@ public static class ControlPlaneBackupApplier
             // makes File.Exists() return false even when READY still exists. Calling File.Delete() directly
             // raises UnauthorizedAccessException on EACCES and only succeeds when READY is truly absent/deleted.
             File.Delete(readyMarker);
+            SyncDirectory(pendingDir);
             readyConfirmedCleared = true;
         }
         catch (DirectoryNotFoundException)
@@ -247,9 +316,10 @@ public static class ControlPlaneBackupApplier
             if (Directory.Exists(failedDir))
                 Directory.Delete(failedDir, recursive: true);
             Directory.Move(pendingDir, failedDir);
+            SyncDirectory(dataDirectory);
             pendingConfirmedQuarantined = true;
             TryDeleteFile(Path.Combine(failedDir, ReadyMarkerFileName));
-            try { File.WriteAllText(Path.Combine(failedDir, "ERROR.txt"), ex.ToString()); }
+            try { WriteTextDurable(Path.Combine(failedDir, "ERROR.txt"), ex.ToString()); }
             catch { /* Best effort diagnostic note inside quarantined directory. */ }
         }
         catch (DirectoryNotFoundException)
@@ -272,7 +342,7 @@ public static class ControlPlaneBackupApplier
         Console.Error.WriteLine($"UnHost: Failed to apply staged control-plane restore; rolled back to previous state. {ex.Message}");
     }
 
-    private static void ReplaceFileFromSource(
+    private static void ReplaceFileFromSourceDurable(
         string dataDirectory,
         string sourcePath,
         string destinationPath,
@@ -282,10 +352,11 @@ public static class ControlPlaneBackupApplier
         var tempPath = Path.Combine(dataDirectory, $"{ApplierTempPrefix}{tag}.{Guid.NewGuid():N}");
         try
         {
-            File.Copy(sourcePath, tempPath, overwrite: true);
+            CopyFileDurable(sourcePath, tempPath);
             if (restrictMode)
                 RestrictFileMode(tempPath);
             File.Move(tempPath, destinationPath, overwrite: true);
+            SyncDirectory(dataDirectory);
         }
         catch
         {
@@ -303,7 +374,7 @@ public static class ControlPlaneBackupApplier
     {
         if (File.Exists(backupPath))
         {
-            ReplaceFileFromSource(dataDirectory, backupPath, livePath, tag, restrictMode);
+            ReplaceFileFromSourceDurable(dataDirectory, backupPath, livePath, tag, restrictMode);
         }
         else if (File.Exists(livePath))
         {
@@ -311,7 +382,7 @@ public static class ControlPlaneBackupApplier
         }
     }
 
-    private static void ReplaceDirectoryFromSource(
+    private static void ReplaceDirectoryFromSourceDurable(
         string dataDirectory,
         string sourceDir,
         string destinationDir,
@@ -319,7 +390,7 @@ public static class ControlPlaneBackupApplier
     {
         var tempDir = Path.Combine(dataDirectory, $"{ApplierTempPrefix}{tag}.new.{Guid.NewGuid():N}");
         var displacedDir = Path.Combine(dataDirectory, $"{ApplierTempPrefix}{tag}.old.{Guid.NewGuid():N}");
-        CopyDirectoryRecursive(sourceDir, tempDir);
+        CopyDirectoryRecursiveDurable(sourceDir, tempDir);
 
         try
         {
@@ -327,6 +398,7 @@ public static class ControlPlaneBackupApplier
                 Directory.Move(destinationDir, displacedDir);
 
             Directory.Move(tempDir, destinationDir);
+            SyncDirectory(dataDirectory);
             TryDeleteDirectory(displacedDir);
         }
         catch
@@ -334,7 +406,11 @@ public static class ControlPlaneBackupApplier
             TryDeleteDirectory(tempDir);
             if (!Directory.Exists(destinationDir) && Directory.Exists(displacedDir))
             {
-                try { Directory.Move(displacedDir, destinationDir); }
+                try
+                {
+                    Directory.Move(displacedDir, destinationDir);
+                    SyncDirectory(dataDirectory);
+                }
                 catch { /* Best effort restore of displaced directory. */ }
             }
             throw;
@@ -345,35 +421,46 @@ public static class ControlPlaneBackupApplier
     {
         var displacedDir = Path.Combine(dataDirectory, $"{ApplierTempPrefix}{tag}.old.{Guid.NewGuid():N}");
         Directory.Move(targetDir, displacedDir);
+        SyncDirectory(dataDirectory);
         Directory.Delete(displacedDir, recursive: true);
     }
 
-    private static void CopyFileIfExists(string sourcePath, string destinationPath)
+    private static void CopyFileIfExistsDurable(string sourcePath, string destinationPath)
     {
         if (File.Exists(sourcePath))
-            File.Copy(sourcePath, destinationPath, overwrite: true);
+            CopyFileDurable(sourcePath, destinationPath);
     }
 
-    private static void CopyDirectoryIfExists(string sourceDir, string destinationDir)
+    private static void CopyFileDurable(string sourcePath, string destinationPath)
+    {
+        using var source = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var destination = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None);
+        source.CopyTo(destination);
+        destination.Flush(flushToDisk: true);
+    }
+
+    private static void CopyDirectoryIfExistsDurable(string sourceDir, string destinationDir)
     {
         if (Directory.Exists(sourceDir))
-            CopyDirectoryRecursive(sourceDir, destinationDir);
+            CopyDirectoryRecursiveDurable(sourceDir, destinationDir);
     }
 
-    private static void CopyDirectoryRecursive(string sourceDir, string destinationDir)
+    private static void CopyDirectoryRecursiveDurable(string sourceDir, string destinationDir)
     {
         Directory.CreateDirectory(destinationDir);
         foreach (var file in Directory.EnumerateFiles(sourceDir))
         {
             var name = Path.GetFileName(file);
-            File.Copy(file, Path.Combine(destinationDir, name), overwrite: true);
+            CopyFileDurable(file, Path.Combine(destinationDir, name));
         }
 
         foreach (var subDir in Directory.EnumerateDirectories(sourceDir))
         {
             var name = Path.GetFileName(subDir);
-            CopyDirectoryRecursive(subDir, Path.Combine(destinationDir, name));
+            CopyDirectoryRecursiveDurable(subDir, Path.Combine(destinationDir, name));
         }
+
+        SyncDirectory(destinationDir);
     }
 
     private static void CleanupOwnedTempArtifacts(string dataDirectory)
@@ -435,4 +522,13 @@ public static class ControlPlaneBackupApplier
             // Best effort cleanup.
         }
     }
+
+    [LibraryImport("libc", EntryPoint = "open", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int PosixOpen(string pathname, int flags);
+
+    [LibraryImport("libc", EntryPoint = "fsync", SetLastError = true)]
+    private static partial int PosixFsync(int fd);
+
+    [LibraryImport("libc", EntryPoint = "close", SetLastError = true)]
+    private static partial int PosixClose(int fd);
 }
