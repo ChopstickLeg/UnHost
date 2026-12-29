@@ -44,8 +44,10 @@ public sealed class DatabaseTests : IDisposable
         connection.Open();
         using var command = connection.CreateCommand();
         command.CommandText = "SELECT COUNT(*) FROM __EFMigrationsHistory";
-        Assert.Equal(9L, command.ExecuteScalar());
+        Assert.Equal(10L, command.ExecuteScalar());
         command.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'SwarmVolumes'";
+        Assert.Equal(1L, command.ExecuteScalar());
+        command.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'BackupLocations'";
         Assert.Equal(1L, command.ExecuteScalar());
     }
 

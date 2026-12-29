@@ -11,5 +11,6 @@
   <Project Path="Unhost.Docker/Unhost.Docker.csproj" />
   <Project Path="Unhost.Git/Unhost.Git.csproj" />
   <Project Path="Unhost.Registry/Unhost.Registry.csproj" />
+  <Project Path="Unhost.S3/Unhost.S3.csproj" />
   <Project Path="Unhost.Tests/Unhost.Tests.csproj" />
 </Solution>

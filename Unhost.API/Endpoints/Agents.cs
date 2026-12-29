@@ -168,6 +168,7 @@ internal static partial class Agents
         string clusterId,
         AgentSessionRegistry sessions,
         IAgentEnrollmentStore enrollmentStore,
+        DockerService localDocker,
         CancellationToken cancellationToken)
     {
         var (reply, error) = await DispatchAsync(
@@ -191,7 +192,7 @@ internal static partial class Agents
         var imported = false;
         if (!string.IsNullOrWhiteSpace(status.SwarmId))
         {
-            imported = await enrollmentStore.ClaimSwarmAsync(clusterId, status.SwarmId, cancellationToken);
+            imported = await TryClaimRemoteSwarmAsync(enrollmentStore, localDocker, clusterId, status.SwarmId, cancellationToken);
             if (!imported)
             {
                 return TypedResults.Problem(
@@ -220,6 +221,7 @@ internal static partial class Agents
         InitializeLocalSwarmRequest request,
         AgentSessionRegistry sessions,
         IAgentEnrollmentStore enrollmentStore,
+        DockerService localDocker,
         CancellationToken cancellationToken)
     {
         // Pre-check whether the remote engine is already managing a Swarm owned by another cluster
@@ -244,7 +246,7 @@ internal static partial class Agents
         if (preflight.State == "manager")
         {
             if (string.IsNullOrWhiteSpace(preflight.SwarmId) ||
-                !await enrollmentStore.ClaimSwarmAsync(clusterId, preflight.SwarmId, cancellationToken))
+                !await TryClaimRemoteSwarmAsync(enrollmentStore, localDocker, clusterId, preflight.SwarmId, cancellationToken))
             {
                 return TypedResults.Problem(
                     title: "Swarm ownership conflict",
@@ -281,7 +283,7 @@ internal static partial class Agents
         }
 
         if (!string.IsNullOrWhiteSpace(reply.InitSwarm.SwarmId) &&
-            !await enrollmentStore.ClaimSwarmAsync(clusterId, reply.InitSwarm.SwarmId, cancellationToken))
+            !await TryClaimRemoteSwarmAsync(enrollmentStore, localDocker, clusterId, reply.InitSwarm.SwarmId, cancellationToken))
         {
             return TypedResults.Problem(
                 title: "Swarm ownership conflict",
@@ -300,6 +302,7 @@ internal static partial class Agents
         string? swarmId,
         AgentSessionRegistry sessions,
         IAgentEnrollmentStore enrollmentStore,
+        DockerService localDocker,
         CancellationToken cancellationToken)
     {
         // Always verify the live Swarm ID reported by the connected agent before claiming ownership
@@ -337,7 +340,7 @@ internal static partial class Agents
                 statusCode: StatusCodes.Status409Conflict);
         }
 
-        if (!await enrollmentStore.ClaimSwarmAsync(clusterId, liveSwarmId, cancellationToken))
+        if (!await TryClaimRemoteSwarmAsync(enrollmentStore, localDocker, clusterId, liveSwarmId, cancellationToken))
         {
             return TypedResults.Problem(
                 title: "Swarm ownership conflict",
@@ -524,6 +527,87 @@ internal static partial class Agents
                 title: "Remote agent request timed out",
                 detail: ex.Message,
                 statusCode: StatusCodes.Status504GatewayTimeout));
+        }
+    }
+
+    private enum LocalSwarmProbeResult
+    {
+        ConfirmedAbsent,
+        ConfirmedLocalManager,
+        Indeterminate
+    }
+
+    private static async Task<bool> TryClaimRemoteSwarmAsync(
+        IAgentEnrollmentStore enrollmentStore,
+        DockerService localDocker,
+        string clusterId,
+        string swarmId,
+        CancellationToken cancellationToken)
+    {
+        if (await enrollmentStore.ClaimSwarmAsync(clusterId, swarmId, cancellationToken))
+        {
+            return true;
+        }
+
+        // Replacement-host failover (Topology B): only allow a remote agent to take over a formerly
+        // local Swarm when we can definitively confirm the current host's local Docker Engine does
+        // NOT manage that Swarm. Fail closed on transient timeouts or probe errors.
+        var probe = await ProbeLocalEngineForSwarmAsync(localDocker, swarmId, cancellationToken);
+        if (probe != LocalSwarmProbeResult.ConfirmedAbsent)
+        {
+            return false;
+        }
+
+        return await enrollmentStore.ClaimSwarmAsync(clusterId, swarmId, cancellationToken, allowLocalHandover: true);
+    }
+
+    private static async Task<LocalSwarmProbeResult> ProbeLocalEngineForSwarmAsync(
+        DockerService localDocker,
+        string swarmId,
+        CancellationToken cancellationToken)
+    {
+        // A dedicated control plane without a mounted local Docker socket definitely does not manage a local Swarm.
+        if (localDocker.SocketPath is { } socketPath && !Path.Exists(socketPath))
+        {
+            return LocalSwarmProbeResult.ConfirmedAbsent;
+        }
+
+        using var probeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        probeTimeout.CancelAfter(TimeSpan.FromSeconds(3));
+        try
+        {
+            var info = await localDocker.GetInfoAsync(probeTimeout.Token);
+            var state = info.Swarm?.LocalNodeState;
+            if (string.Equals(state, "inactive", StringComparison.OrdinalIgnoreCase))
+            {
+                return LocalSwarmProbeResult.ConfirmedAbsent;
+            }
+
+            if (string.Equals(state, "active", StringComparison.OrdinalIgnoreCase))
+            {
+                if (info.Swarm?.ControlAvailable != true)
+                {
+                    return LocalSwarmProbeResult.ConfirmedAbsent;
+                }
+
+                var localSwarm = await localDocker.GetSwarmAsync(probeTimeout.Token);
+                if (string.IsNullOrWhiteSpace(localSwarm.Id))
+                {
+                    return LocalSwarmProbeResult.Indeterminate;
+                }
+
+                return string.Equals(localSwarm.Id, swarmId, StringComparison.Ordinal)
+                    ? LocalSwarmProbeResult.ConfirmedLocalManager
+                    : LocalSwarmProbeResult.ConfirmedAbsent;
+            }
+
+            // Unknown, missing, pending, locked, or error Swarm states are indeterminate; fail closed.
+            return LocalSwarmProbeResult.Indeterminate;
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Transient timeout, daemon restart, or I/O failure: fail closed rather than risking split ownership.
+            return LocalSwarmProbeResult.Indeterminate;
         }
     }
 

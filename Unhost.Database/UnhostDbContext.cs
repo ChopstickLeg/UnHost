@@ -19,6 +19,7 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
     public DbSet<GitBuild> GitBuilds => Set<GitBuild>();
     public DbSet<ApplicationDeployment> ApplicationDeployments => Set<ApplicationDeployment>();
     public DbSet<SwarmVolume> SwarmVolumes => Set<SwarmVolume>();
+    public DbSet<BackupLocation> BackupLocations => Set<BackupLocation>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -127,6 +128,15 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
             volume.HasKey(x => new { x.SwarmId, x.Name });
             volume.HasOne<LocalSwarm>().WithMany().HasForeignKey(x => x.SwarmId).OnDelete(DeleteBehavior.NoAction);
             volume.HasIndex(x => new { x.SwarmId, x.StorageNodeId });
+        });
+
+        modelBuilder.Entity<BackupLocation>(location =>
+        {
+            location.ToTable("BackupLocations");
+            location.HasKey(x => x.Id);
+            location.Property(x => x.Id).ValueGeneratedNever();
+            location.Property(x => x.ForcePathStyle).HasDefaultValue(false);
+            location.HasIndex(x => x.Name).IsUnique();
         });
     }
 }

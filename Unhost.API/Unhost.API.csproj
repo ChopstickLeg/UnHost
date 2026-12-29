@@ -5,6 +5,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <InvariantGlobalization>true</InvariantGlobalization>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <!-- Debug runs under the managed debugger. Release publishes with EF's compiled model. -->
     <PublishAot Condition="'$(Configuration)' != 'Debug'">true</PublishAot>
     <!-- Unhost.Database owns EF generation. The API references a JavaScript project that Roslyn cannot load. -->
@@ -32,6 +33,7 @@
     <ProjectReference Include="..\Unhost.Docker\Unhost.Docker.csproj" />
     <ProjectReference Include="..\Unhost.Git\Unhost.Git.csproj" />
     <ProjectReference Include="..\Unhost.Registry\Unhost.Registry.csproj" />
+    <ProjectReference Include="..\Unhost.S3\Unhost.S3.csproj" />
   </ItemGroup>
   
 </Project>

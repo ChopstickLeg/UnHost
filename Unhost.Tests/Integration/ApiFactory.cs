@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Unhost.Application;
 using Unhost.Registry;
+using Unhost.S3;
 
 namespace Unhost.Tests.Integration;
 
@@ -18,6 +19,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
     public bool? BuilderEnabled { get; init; }
     public string? CaddyAdminSocketPath { get; init; }
     public IRegistryValidator? RegistryValidator { get; init; }
+    public IS3BackupStorage? S3BackupStorage { get; init; }
     public int? DeploymentPollIntervalMs { get; init; } = 60_000;
     public int? DeploymentMinFailureAgeMs { get; init; }
     public int? DeploymentRolloutTimeoutSeconds { get; init; }
@@ -59,6 +61,14 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
             {
                 services.RemoveAll<IRegistryValidator>();
                 services.AddSingleton(RegistryValidator);
+            });
+        }
+        if (S3BackupStorage is not null)
+        {
+            builder.ConfigureServices(services =>
+            {
+                services.RemoveAll<IS3BackupStorage>();
+                services.AddSingleton(S3BackupStorage);
             });
         }
     }

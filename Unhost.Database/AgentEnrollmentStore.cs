@@ -235,7 +235,7 @@ public sealed class AgentEnrollmentStore(UnhostDbContext context) : IAgentEnroll
                 .AnyAsync(s => s.Id == targetSwarm && s.IsRemote, cancellation);
     }
 
-    public async Task<bool> ClaimSwarmAsync(string clusterId, string swarmId, CancellationToken cancellationToken = default)
+    public async Task<bool> ClaimSwarmAsync(string clusterId, string swarmId, CancellationToken cancellationToken = default, bool allowLocalHandover = false)
     {
         var database = context;
         var id = clusterId;
@@ -294,12 +294,12 @@ public sealed class AgentEnrollmentStore(UnhostDbContext context) : IAgentEnroll
                 return false;
             }
 
-            // Only block if LocalSwarms marks this Swarm as owned by the local control-plane cluster.
-            // Previously remote-owned Swarms whose agent was revoked/removed can be reclaimed by a new agent.
+            // Block claiming a Swarm marked as local unless an explicit replacement-host handover was verified.
+            // Previously remote-owned Swarms whose agent was revoked/removed can always be reclaimed by a new agent.
             var ownedByLocalCluster = await database.LocalSwarms
                 .AsNoTracking()
                 .AnyAsync(s => s.Id == targetSwarm && !s.IsRemote, cancellation);
-            if (ownedByLocalCluster)
+            if (ownedByLocalCluster && !allowLocalHandover)
             {
                 return false;
             }
@@ -309,7 +309,7 @@ public sealed class AgentEnrollmentStore(UnhostDbContext context) : IAgentEnroll
                 agent.SwarmId = targetSwarm;
                 await context.SaveChangesAsync(cancellationToken);
                 await context.Database.ExecuteSqlAsync(
-                    $"INSERT INTO LocalSwarms (Id, IsRemote) VALUES ({targetSwarm}, 1) ON CONFLICT (Id) DO NOTHING",
+                    $"INSERT INTO LocalSwarms (Id, IsRemote) VALUES ({targetSwarm}, 1) ON CONFLICT (Id) DO UPDATE SET IsRemote = 1",
                     cancellationToken);
                 await context.Database.ExecuteSqlAsync(
                     $"UPDATE ApplicationDeployments SET ClusterId = {id} WHERE SwarmId = {targetSwarm} AND (Status = 'deploying' OR RecoveryStatus = 'recovering') AND (ClusterId IS NULL OR ClusterId <> {id})",

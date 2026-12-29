@@ -17,9 +17,12 @@ public sealed class DockerService : IDisposable
     private readonly HttpClient _registryHttp;
     private volatile string? _apiPrefix;
 
+    public string? SocketPath { get; }
+
     public DockerService(string socketPath = "/var/run/docker.sock")
         : this(CreateUnixSocketHandler(socketPath))
     {
+        SocketPath = socketPath;
     }
 
     public DockerService(HttpMessageHandler handler)
