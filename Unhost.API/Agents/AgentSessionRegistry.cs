@@ -74,6 +74,7 @@ public sealed class AgentSession : IDisposable
         ClusterId = clusterId;
         _streamWriter = streamWriter;
         ClientCertIssuerFingerprint = clientCertIssuerFingerprint ?? string.Empty;
+        DisconnectedToken = _disconnectCts.Token;
         Docker = new DockerService(new AgentHttpMessageHandler(this, "docker"));
         Caddy = new CaddyService(new Uri("http://localhost"), new AgentHttpMessageHandler(this, "caddy"));
     }
@@ -81,7 +82,8 @@ public sealed class AgentSession : IDisposable
     public string ClusterId { get; }
     public DockerService Docker { get; }
     public CaddyService Caddy { get; }
-    public CancellationToken DisconnectedToken => _disconnectCts.Token;
+    public CancellationToken DisconnectedToken { get; }
+    public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
     public DateTimeOffset ConnectedAt { get; } = DateTimeOffset.UtcNow;
     public DateTimeOffset LastSeenAt => DateTimeOffset.FromUnixTimeMilliseconds(Volatile.Read(ref _lastSeenUnixMs));
     public string Hostname { get; private set; } = string.Empty;
@@ -152,7 +154,7 @@ public sealed class AgentSession : IDisposable
         CancellationTokenSource timeoutCts;
         try
         {
-            timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disconnectCts.Token);
+            timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, DisconnectedToken);
         }
         catch (ObjectDisposedException)
         {
@@ -169,7 +171,7 @@ public sealed class AgentSession : IDisposable
                 await WriteAsync(command, timeout, timeoutCts.Token);
                 return await tcs.Task.WaitAsync(timeoutCts.Token);
             }
-            catch (OperationCanceledException) when (_disconnectCts.IsCancellationRequested)
+            catch (OperationCanceledException) when (DisconnectedToken.IsCancellationRequested)
             {
                 throw new IOException("Agent session closed.");
             }
@@ -202,7 +204,7 @@ public sealed class AgentSession : IDisposable
 
         try
         {
-            if (Volatile.Read(ref _disposed) != 0 || _disconnectCts.IsCancellationRequested)
+            if (Volatile.Read(ref _disposed) != 0 || DisconnectedToken.IsCancellationRequested)
             {
                 throw new IOException("Agent session closed.");
             }
@@ -213,14 +215,14 @@ public sealed class AgentSession : IDisposable
             var writeTask = _streamWriter.WriteAsync(command);
             try
             {
-                await writeTask.WaitAsync(timeout, _disconnectCts.Token);
+                await writeTask.WaitAsync(timeout, DisconnectedToken);
             }
             catch (TimeoutException)
             {
                 ForceDisconnect("Agent stream write timed out.");
                 throw new TimeoutException("Agent stream write timed out.");
             }
-            catch (OperationCanceledException) when (_disconnectCts.IsCancellationRequested)
+            catch (OperationCanceledException) when (DisconnectedToken.IsCancellationRequested)
             {
                 throw new IOException("Agent session closed.");
             }

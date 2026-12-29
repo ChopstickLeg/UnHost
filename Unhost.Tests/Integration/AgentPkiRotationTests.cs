@@ -202,7 +202,7 @@ public sealed class AgentPkiRotationTests
         var running = runner.RunAsync(ct: cts.Token);
         try
         {
-            await WaitUntilAsync(() => server.Sessions.TryGet(token.ClusterId, out _), cts.Token);
+            await WaitForConnectedSessionAsync(server, token.ClusterId, cts.Token);
 
             // Move clock to UtcNow (CA has 20 days remaining <= 30-day CA renewal window).
             clock.Advance(TimeSpan.FromDays(40));
@@ -275,7 +275,7 @@ public sealed class AgentPkiRotationTests
         var run1 = runner.RunAsync(ct: run1Cts.Token);
         try
         {
-            await WaitUntilAsync(() => server.Sessions.TryGet(token.ClusterId, out _), cts.Token);
+            await WaitForConnectedSessionAsync(server, token.ClusterId, cts.Token);
 
             // Stage next CA while the upgraded agent is connected so dual-CA trust is persisted in SQLite.
             var staged = await server.Coordinator.StageNextCaAsync(cts.Token);
@@ -291,7 +291,8 @@ public sealed class AgentPkiRotationTests
         // Wait for the upgraded session to unregister, then reconnect presenting an empty legacy HelloNotice.
         await WaitUntilAsync(() => !server.Sessions.TryGet(token.ClusterId, out _), cts.Token);
         Assert.True(AgentIdentity.TryLoad(agentDir.Path, out var creds));
-        using (creds!)
+        Assert.NotNull(creds);
+        using (creds)
         {
             using var handler = new SocketsHttpHandler
             {
@@ -355,7 +356,7 @@ public sealed class AgentPkiRotationTests
         var run1 = runner.RunAsync(ct: run1Cts.Token);
         try
         {
-            await WaitUntilAsync(() => server.Sessions.TryGet(token.ClusterId, out _), cts.Token);
+            await WaitForConnectedSessionAsync(server, token.ClusterId, cts.Token);
             var staged = await server.Coordinator.StageNextCaAsync(cts.Token);
             Assert.True(staged.ReadyToPromote);
         }
@@ -368,6 +369,7 @@ public sealed class AgentPkiRotationTests
         await WaitUntilAsync(() => !server.Sessions.TryGet(token.ClusterId, out _), cts.Token);
         Assert.True(AgentIdentity.TryLoad(agentDir.Path, out var creds));
         Assert.NotNull(creds);
+        AgentSession? legacySession;
         using (creds)
         {
             using var handler = new SocketsHttpHandler
@@ -387,7 +389,7 @@ public sealed class AgentPkiRotationTests
             // Wait for HelloAck so the stream is active on the server, then send an empty legacy Hello.
             Assert.True(await stream.ResponseStream.MoveNext(cts.Token));
             Assert.Equal(AgentApp::Unhost.Agent.V1.ControlMessage.PayloadOneofCase.HelloAck, stream.ResponseStream.Current.PayloadCase);
-            Assert.True(server.Sessions.TryGet(token.ClusterId, out var legacySession));
+            Assert.True(server.Sessions.TryGet(token.ClusterId, out legacySession));
 
             // Hold clusterLock briefly so we can prove the server received the empty legacy Hello
             // BEFORE abruptly cancelling the client stream, then release it so the CancellationToken.None
@@ -418,7 +420,7 @@ public sealed class AgentPkiRotationTests
             }
         }
 
-        await WaitUntilAsync(() => !server.Sessions.TryGet(token.ClusterId, out _), cts.Token);
+        await WaitUntilAsync(() => legacySession!.IsDisposed && !server.Sessions.TryGet(token.ClusterId, out _), cts.Token);
         var postDisconnect = await server.Coordinator.GetOverviewAsync(cts.Token);
         Assert.False(postDisconnect.ReadyToPromote);
         Assert.False(Assert.Single(postDisconnect.Agents).HasStagedCa);
@@ -444,7 +446,7 @@ public sealed class AgentPkiRotationTests
             var runInit = runner.RunAsync(ct: initCts.Token);
             try
             {
-                await WaitUntilAsync(() => server.Sessions.TryGet(token.ClusterId, out _), cts.Token);
+                await WaitForConnectedSessionAsync(server, token.ClusterId, cts.Token);
                 var staged = await server.Coordinator.StageNextCaAsync(cts.Token);
                 Assert.True(staged.ReadyToPromote);
             }
@@ -505,10 +507,9 @@ public sealed class AgentPkiRotationTests
                 clusterLock.Release();
             }
 
-            // Wait until session 1 finishes unwinding after acquiring clusterLock and seeing IsCurrent == false.
-            await WaitUntilAsync(() => session1!.DisconnectedToken.IsCancellationRequested, cts.Token);
-            await clusterLock.WaitAsync(cts.Token);
-            clusterLock.Release();
+            // Wait until session 1 finishes unwinding Connect() after acquiring clusterLock and seeing IsCurrent == false.
+            await WaitUntilAsync(() => session1!.IsDisposed, cts.Token);
+            Assert.True(session1!.DisconnectedToken.IsCancellationRequested);
         }
 
         var finalOverview = await server.Coordinator.GetOverviewAsync(cts.Token);
@@ -516,6 +517,19 @@ public sealed class AgentPkiRotationTests
         Assert.False(Assert.Single(finalOverview.Agents).HasStagedCa);
         await Assert.ThrowsAsync<AgentPkiRotationBlockedException>(() =>
             server.Coordinator.PromoteNextCaAsync(force: false, cts.Token));
+    }
+
+    [Fact]
+    public void AgentSession_DisconnectedToken_RemainsReadableAfterDispose()
+    {
+        var session = new AgentSession("cluster-disposed", new NoOpServerStreamWriter());
+        Assert.False(session.IsDisposed);
+        Assert.False(session.DisconnectedToken.IsCancellationRequested);
+
+        session.Dispose();
+
+        Assert.True(session.IsDisposed);
+        Assert.True(session.DisconnectedToken.IsCancellationRequested);
     }
 
     [Fact]
@@ -586,7 +600,7 @@ public sealed class AgentPkiRotationTests
         Task? run2 = null;
         try
         {
-            await WaitUntilAsync(() => server.Sessions.TryGet(token1.ClusterId, out _), cts.Token);
+            await WaitForConnectedSessionAsync(server, token1.ClusterId, cts.Token);
 
             var initialPresentedSerial = await ProbePresentedServerCertSerialAsync(server.GrpcAddress, cts.Token);
             Assert.Equal(server.Ca.ServerCertificate.SerialNumber, initialPresentedSerial);
@@ -617,7 +631,7 @@ public sealed class AgentPkiRotationTests
             var token2 = await server.CreateTokenAsync("cluster-2");
             var runner2 = CreateRunner(server, agent2Dir.Path, token2.Token, new AgentCommandHandler(dummyDocker, dummyCaddy));
             run2 = runner2.RunAsync(ct: cts.Token);
-            await WaitUntilAsync(() => server.Sessions.TryGet(token2.ClusterId, out _), cts.Token);
+            await WaitForConnectedSessionAsync(server, token2.ClusterId, cts.Token);
 
             Assert.True(server.Sessions.TryGet(token2.ClusterId, out var session2));
             var pong2 = await session2!.SendCommandAsync(
@@ -654,7 +668,7 @@ public sealed class AgentPkiRotationTests
         var running = runner.RunAsync(ct: cts.Token);
         try
         {
-            await WaitUntilAsync(() => server.Sessions.TryGet(token.ClusterId, out _), cts.Token);
+            await WaitForConnectedSessionAsync(server, token.ClusterId, cts.Token);
 
             // Capture a copy of the original CA #1 client credential before rotation to prove it is rejected after Retire.
             Assert.True(AgentIdentity.TryLoad(agentDir.Path, out var preRotationCreds));
@@ -769,7 +783,7 @@ public sealed class AgentPkiRotationTests
         Task? run2 = null;
         try
         {
-            await WaitUntilAsync(() => server.Sessions.TryGet(token1.ClusterId, out _), cts.Token);
+            await WaitForConnectedSessionAsync(server, token1.ClusterId, cts.Token);
 
             // Stage next CA while agent2 is offline.
             var staged = await server.Coordinator.StageNextCaAsync(cts.Token);
@@ -956,6 +970,12 @@ public sealed class AgentPkiRotationTests
         return serial!;
     }
 
+    private static Task WaitForConnectedSessionAsync(
+        RotationTestControlPlane server,
+        string clusterId,
+        CancellationToken ct) =>
+        WaitUntilAsync(() => server.Sessions.TryGet(clusterId, out var session) && session is { HelloReceived: true }, ct);
+
     private static async Task WaitUntilAsync(Func<bool> condition, CancellationToken ct)
     {
         while (!condition())
@@ -970,6 +990,12 @@ public sealed class AgentPkiRotationTests
         {
             await Task.Delay(50, ct);
         }
+    }
+
+    private sealed class NoOpServerStreamWriter : IServerStreamWriter<ControlMessage>
+    {
+        public WriteOptions? WriteOptions { get; set; }
+        public Task WriteAsync(ControlMessage message) => Task.CompletedTask;
     }
 
     private sealed class MutableTimeProvider(DateTimeOffset initialUtc) : TimeProvider
