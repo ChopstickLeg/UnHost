@@ -70,7 +70,7 @@ public sealed class AgentControlGrpcService(
         {
             ClusterId = consumed.ClusterId,
             ClientCertificatePem = ByteString.CopyFromUtf8(signed.CertificatePem),
-            CaCertificatePem = ByteString.CopyFromUtf8(ca.CaCertificatePem),
+            CaCertificatePem = ByteString.CopyFromUtf8(snapshot.ActiveCaCertificatePem),
             CaBundlePem = ByteString.CopyFromUtf8(snapshot.TrustBundlePem)
         };
     }
@@ -130,7 +130,7 @@ public sealed class AgentControlGrpcService(
         {
             ClusterId = clusterId,
             ClientCertificatePem = ByteString.CopyFromUtf8(signed.CertificatePem),
-            CaCertificatePem = ByteString.CopyFromUtf8(ca.CaCertificatePem),
+            CaCertificatePem = ByteString.CopyFromUtf8(snapshot.ActiveCaCertificatePem),
             CaBundlePem = ByteString.CopyFromUtf8(snapshot.TrustBundlePem)
         };
     }

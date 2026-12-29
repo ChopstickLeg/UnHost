@@ -62,12 +62,13 @@ internal static partial class Agents
         }
 
         var issued = await enrollmentStore.CreateTokenAsync(request?.Label, cancellationToken: cancellationToken);
+        var (caFingerprintSha256, caRawData) = ca.ExportActiveCaMaterial();
         return TypedResults.Ok(new AgentJoinTokenResponse(
             issued.Token,
             issued.ClusterId,
             issued.ExpiresAt,
-            ca.CaFingerprintSha256,
-            Convert.ToBase64String(ca.ExportActiveCaRawData())));
+            caFingerprintSha256,
+            Convert.ToBase64String(caRawData)));
     }
 
     private static async Task<IResult> GetAgentPkiStatus(

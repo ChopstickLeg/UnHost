@@ -27,6 +27,7 @@ public sealed record AgentPkiSnapshot(
     AgentCaRotationPhase RotationPhase,
     string ActiveCaFingerprintSha256,
     DateTimeOffset ActiveCaExpiresAt,
+    string ActiveCaCertificatePem,
     string? NextCaFingerprintSha256,
     DateTimeOffset? NextCaExpiresAt,
     string? PreviousCaFingerprintSha256,
@@ -190,6 +191,16 @@ public sealed class AgentCertificateAuthority : IDisposable
         }
     }
 
+    public (string FingerprintSha256, byte[] RawData) ExportActiveCaMaterial()
+    {
+        lock (_pkiLock)
+        {
+            var rawData = _activeCaCertificate.RawData.ToArray();
+            var fingerprint = Convert.ToHexStringLower(SHA256.HashData(rawData));
+            return (fingerprint, rawData);
+        }
+    }
+
     public AgentPkiSnapshot GetSnapshot()
     {
         lock (_pkiLock)
@@ -201,6 +212,7 @@ public sealed class AgentCertificateAuthority : IDisposable
                 RotationPhase: GetRotationPhaseLocked(),
                 ActiveCaFingerprintSha256: ComputeSha256Fingerprint(_activeCaCertificate),
                 ActiveCaExpiresAt: _activeCaCertificate.NotAfter.ToUniversalTime(),
+                ActiveCaCertificatePem: _activeCaCertificate.ExportCertificatePem(),
                 NextCaFingerprintSha256: _nextCaCertificate is null ? null : ComputeSha256Fingerprint(_nextCaCertificate),
                 NextCaExpiresAt: _nextCaCertificate?.NotAfter.ToUniversalTime(),
                 PreviousCaFingerprintSha256: _previousCaCertificate is null ? null : ComputeSha256Fingerprint(_previousCaCertificate),
