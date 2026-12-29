@@ -35,5 +35,9 @@
     <ProjectReference Include="..\Unhost.Registry\Unhost.Registry.csproj" />
     <ProjectReference Include="..\Unhost.S3\Unhost.S3.csproj" />
   </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Unhost.Benchmarks" />
+  </ItemGroup>
   
 </Project>

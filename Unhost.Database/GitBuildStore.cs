@@ -19,6 +19,20 @@ public sealed class GitBuildStore(UnhostDbContext context) : IGitBuildStore
             cancellation);
     }
 
+    public Task<ApplicationGitSource?> FindSourceReadOnlyAsync(
+        string swarmId, string applicationName, CancellationToken cancellationToken)
+    {
+        var database = context;
+        var cluster = swarmId;
+        var appName = applicationName;
+        var cancellation = cancellationToken;
+        return database.ApplicationGitSources
+            .AsNoTracking()
+            .SingleOrDefaultAsync(
+                source => source.SwarmId == cluster && source.ApplicationName == appName,
+                cancellation);
+    }
+
     public Task<ApplicationGitSource?> ReloadSourceAsync(
         ApplicationGitSource source, CancellationToken cancellationToken)
     {

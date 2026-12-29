@@ -238,6 +238,7 @@ public sealed class ApplicationDeploymentStore(UnhostDbContext context) : IAppli
         var cluster = swarmId;
         var cancellation = cancellationToken;
         return database.ApplicationDeployments
+            .AsNoTracking()
             .Where(deployment =>
                 deployment.SwarmId == cluster &&
                 (deployment.Status == "deploying" || deployment.RecoveryStatus == "recovering"))

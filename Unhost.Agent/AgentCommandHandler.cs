@@ -468,7 +468,7 @@ public sealed class AgentCommandHandler(
         var proxied = new HttpProxyResponse
         {
             StatusCode = (int)response.StatusCode,
-            Body = ByteString.CopyFrom(body),
+            Body = UnsafeByteOperations.UnsafeWrap(body),
             ContentType = response.Content.Headers.ContentType?.ToString() ?? string.Empty
         };
 
@@ -538,18 +538,21 @@ public sealed class AgentCommandHandler(
                  routePath[prefix.Length] == '/'));
     }
 
-    private static async Task<(byte[] Bytes, bool Exceeded)> ReadBoundedBytesAsync(
+    private static async Task<(ReadOnlyMemory<byte> Bytes, bool Exceeded)> ReadBoundedBytesAsync(
         HttpContent content,
         int maxBytes,
         CancellationToken ct)
     {
         if (content.Headers.ContentLength is { } contentLength && contentLength > maxBytes)
         {
-            return ([], true);
+            return (ReadOnlyMemory<byte>.Empty, true);
         }
 
         await using var stream = await content.ReadAsStreamAsync(ct);
-        using var memory = new MemoryStream();
+        var initialCapacity = content.Headers.ContentLength is > 0 and <= 256 * 1024
+            ? (int)content.Headers.ContentLength.Value
+            : 4096;
+        using var memory = new MemoryStream(initialCapacity);
         var buffer = new byte[8192];
         var total = 0;
 
@@ -558,13 +561,15 @@ public sealed class AgentCommandHandler(
             var read = await stream.ReadAsync(buffer, ct);
             if (read == 0)
             {
-                return (memory.ToArray(), false);
+                return memory.TryGetBuffer(out var segment)
+                    ? (segment.AsMemory(), false)
+                    : (memory.ToArray(), false);
             }
 
             total += read;
             if (total > maxBytes)
             {
-                return ([], true);
+                return (ReadOnlyMemory<byte>.Empty, true);
             }
 
             memory.Write(buffer, 0, read);

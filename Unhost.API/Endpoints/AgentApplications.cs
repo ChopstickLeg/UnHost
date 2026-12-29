@@ -42,13 +42,13 @@ internal static partial class Agents
                 // Recover interrupted deployments and removals when the workspace is refreshed.
                 await apps.ReconcileAsync(target.Logger, ct, expectedSwarmId: swarm);
                 return TypedResults.Ok(await apps.ListAsync(swarm, ct));
-            }));
+            }, isReadOnly: true));
 
         group.MapGet("/docker/service/{id}", ([AsParameters] Target target, string id, HttpContext context) =>
         {
             context.Response.Headers.CacheControl = "no-store";
             return RunApps(target, async (apps, swarm, ct) =>
-                TypedResults.Ok(await apps.InspectAsync(swarm, id, ct)));
+                TypedResults.Ok(await apps.InspectAsync(swarm, id, ct)), isReadOnly: true);
         });
 
         group.MapPost("/docker/service", ([AsParameters] Target target, DeployRequest request,
@@ -298,13 +298,14 @@ internal static partial class Agents
 
     private static Task<IResult> RunApps(
         Target target,
-        Func<SwarmApplications, string, CancellationToken, Task<IResult>> action) =>
-        RunOnRemoteCluster(target, isCaddy: false, (apps, _, swarm, ct) => action(apps, swarm, ct));
+        Func<SwarmApplications, string, CancellationToken, Task<IResult>> action,
+        bool isReadOnly = false) =>
+        RunOnRemoteCluster(target, isCaddy: false, isReadOnly, (apps, _, swarm, ct) => action(apps, swarm, ct));
 
     private static Task<IResult> RunRoutes(
         Target target,
         Func<IngressRoutes, string, CancellationToken, Task<IResult>> action) =>
-        RunOnRemoteCluster(target, isCaddy: true, (_, routes, swarm, ct) => action(routes, swarm, ct));
+        RunOnRemoteCluster(target, isCaddy: true, isReadOnly: false, (_, routes, swarm, ct) => action(routes, swarm, ct));
 
     private static async Task<IResult> RunRemoteBuildCoordinatorAsync(
         Target target,
@@ -330,6 +331,7 @@ internal static partial class Agents
     private static async Task<IResult> RunOnRemoteCluster(
         Target target,
         bool isCaddy,
+        bool isReadOnly,
         Func<SwarmApplications, IngressRoutes, string, CancellationToken, Task<IResult>> action)
     {
         if (!target.Sessions.TryGet(target.ClusterId, out var session) || session is null)
@@ -340,12 +342,24 @@ internal static partial class Agents
 
         try
         {
-            // Verify live Swarm identity on the connected remote manager before claiming ownership,
-            // so an unverified query parameter can never mutate RemoteAgents or LocalSwarms.
-            var info = await docker.GetInfoAsync(target.Cancellation);
-            if (SwarmIngress.EngineState(info) != "manager" ||
-                (await docker.GetSwarmAsync(target.Cancellation)).Id != target.SwarmId)
+            // Verify live Swarm manager status and identity on the connected remote manager once
+            // before claiming ownership, so an unverified query parameter can never mutate RemoteAgents or LocalSwarms.
+            Unhost.Docker.Models.DockerSwarmResponse liveSwarm;
+            try
             {
+                liveSwarm = isReadOnly
+                    ? await docker.GetSwarmCoalescedAsync(target.Cancellation)
+                    : await docker.GetSwarmAsync(target.Cancellation);
+            }
+            catch (HttpRequestException error) when (DockerService.IsNotActiveSwarmManagerError(error))
+            {
+                docker.ReadCache.ClearAll();
+                return Results.Problem("The agent is no longer managing the selected swarm.", statusCode: 409);
+            }
+
+            if (!string.Equals(liveSwarm.Id, target.SwarmId, StringComparison.Ordinal))
+            {
+                docker.ReadCache.ClearAll();
                 return Results.Problem("The agent is no longer managing the selected swarm.", statusCode: 409);
             }
 
@@ -363,7 +377,6 @@ internal static partial class Agents
                 clusterId: target.ClusterId,
                 deploymentOptions: target.DeploymentOptions,
                 volumeStore: target.VolumeStore);
-            await apps.CheckClusterAsync(target.SwarmId, target.Cancellation);
 
             var routes = new IngressRoutes(
                 apps,

@@ -20,10 +20,20 @@ internal sealed class SwarmApplicationsResolver(AgentSessionRegistry sessions) :
             throw new ApplicationProblem(503, "The remote agent is offline.");
 
         var docker = session.Docker;
-        var info = await docker.GetInfoAsync(cancellationToken);
-        if (SwarmIngress.EngineState(info) != "manager" ||
-            (await docker.GetSwarmAsync(cancellationToken)).Id != swarmId)
+        Unhost.Docker.Models.DockerSwarmResponse liveSwarm;
+        try
         {
+            liveSwarm = await docker.GetSwarmAsync(cancellationToken);
+        }
+        catch (HttpRequestException error) when (DockerService.IsNotActiveSwarmManagerError(error))
+        {
+            docker.ReadCache.ClearAll();
+            throw new ApplicationProblem(409, "The agent is no longer managing the selected swarm.");
+        }
+
+        if (!string.Equals(liveSwarm.Id, swarmId, StringComparison.Ordinal))
+        {
+            docker.ReadCache.ClearAll();
             throw new ApplicationProblem(409, "The agent is no longer managing the selected swarm.");
         }
 
@@ -43,7 +53,7 @@ internal sealed class SwarmApplicationsResolver(AgentSessionRegistry sessions) :
         var deploymentOptions = scopedServices.GetRequiredService<DeploymentTrackingOptions>();
         var volumeStore = scopedServices.GetRequiredService<ISwarmVolumeStore>();
 
-        var apps = new SwarmApplications(
+        return new SwarmApplications(
             docker,
             swarmStore,
             appStore,
@@ -57,7 +67,5 @@ internal sealed class SwarmApplicationsResolver(AgentSessionRegistry sessions) :
             clusterId: clusterId,
             deploymentOptions: deploymentOptions,
             volumeStore: volumeStore);
-        await apps.CheckClusterAsync(swarmId, cancellationToken);
-        return apps;
     }
 }

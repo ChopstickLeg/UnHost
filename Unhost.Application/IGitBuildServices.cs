@@ -12,6 +12,8 @@ public interface IGitSecretProtector
 public interface IGitBuildStore
 {
     Task<ApplicationGitSource?> FindSourceAsync(string swarmId, string applicationName, CancellationToken cancellationToken);
+    Task<ApplicationGitSource?> FindSourceReadOnlyAsync(string swarmId, string applicationName, CancellationToken cancellationToken) =>
+        FindSourceAsync(swarmId, applicationName, cancellationToken);
     Task<ApplicationGitSource?> ReloadSourceAsync(ApplicationGitSource source, CancellationToken cancellationToken);
     Task<ApplicationGitSource[]> ListSourcesAsync(string swarmId, CancellationToken cancellationToken);
     void AddSource(ApplicationGitSource source);

@@ -7,4 +7,9 @@
     <IsAotCompatible>true</IsAotCompatible>
   </PropertyGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Unhost.Benchmarks" />
+    <InternalsVisibleTo Include="Unhost.Tests" />
+  </ItemGroup>
+
 </Project>

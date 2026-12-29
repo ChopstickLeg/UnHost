@@ -370,3 +370,7 @@ FodyWeavers.xsd
 # UnHost agent PKI and local identity directories
 agent-pki/
 agent-data/
+
+# BenchmarkDotNet generated artifacts
+BenchmarkDotNet.Artifacts/
+.bdn/

@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Runtime.InteropServices;
 using Google.Protobuf;
 using Unhost.Agent.V1;
 
@@ -81,9 +82,12 @@ public sealed class AgentHttpMessageHandler(AgentSession session, string target,
         }
 
         var proxied = reply.HttpProxy;
+        HttpContent responseContent = MemoryMarshal.TryGetArray(proxied.Body.Memory, out var segment) && segment.Array is not null
+            ? new ByteArrayContent(segment.Array, segment.Offset, segment.Count)
+            : new ByteArrayContent(proxied.Body.ToByteArray());
         var response = new HttpResponseMessage((HttpStatusCode)proxied.StatusCode)
         {
-            Content = new ByteArrayContent(proxied.Body.ToByteArray())
+            Content = responseContent
         };
 
         if (!string.IsNullOrWhiteSpace(proxied.ContentType) &&

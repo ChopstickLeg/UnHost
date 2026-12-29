@@ -37,15 +37,30 @@ public sealed partial class SwarmApplications(
     private const string AttachmentOwnershipLabel = "unhost.ingress.attachment";
     private const string RegistryCredentialLabel = "unhost.registry.credential";
     private static readonly ApplicationJsonContext Json = ApplicationJsonContext.Default;
+    private static readonly IReadOnlyDictionary<string, DockerSecret> EmptySecretMap =
+        new Dictionary<string, DockerSecret>(StringComparer.Ordinal);
 
-    public async Task<string> CheckClusterAsync(string? selected, CancellationToken cancellation)
+    public async Task<string> CheckClusterAsync(
+        string? selected, CancellationToken cancellation, bool coalesce = false)
     {
-        if ((await docker.GetInfoAsync(cancellation)).Swarm is not { LocalNodeState: "active", ControlAvailable: true })
+        DockerSwarmResponse swarm;
+        try
+        {
+            swarm = coalesce
+                ? await docker.GetSwarmCoalescedAsync(cancellation)
+                : await docker.GetSwarmAsync(cancellation);
+        }
+        catch (HttpRequestException error) when (DockerService.IsNotActiveSwarmManagerError(error))
+        {
+            docker.ReadCache.ClearAll();
             throw new ApplicationProblem(409, "Connect UnHost to an active Swarm manager.");
+        }
 
-        var swarm = await docker.GetSwarmAsync(cancellation);
         if (selected != swarm.Id)
+        {
+            docker.ReadCache.ClearAll();
             throw new ApplicationProblem(409, "The selected Swarm does not match the connected cluster. Refresh the cluster selection.");
+        }
 
         if (!await clusters.ContainsAsync(swarm.Id, cancellation, isRemote))
             throw new ApplicationProblem(409, "Import this Swarm before managing its applications.");
@@ -226,6 +241,7 @@ public sealed partial class SwarmApplications(
                     };
                     store.Add(persistedIntent);
                     await store.SaveAsync(cancellation);
+                    gate.MarkApplicationsDirty();
 
                     var nowMs = NowMs();
                     var references = new DockerSecretReference[initialSecrets.Length];
@@ -267,11 +283,13 @@ public sealed partial class SwarmApplications(
                         }
 
                         references[i] = ApplicationSettings.BuildSecretReference(created.Id, dockerSecretName, secret.Target);
-                        initialSecretMetadata[created.Id] = new DockerSecret(
+                        var createdSecret = new DockerSecret(
                             created.Id, null,
                             DateTimeOffset.FromUnixTimeMilliseconds(nowMs),
                             DateTimeOffset.FromUnixTimeMilliseconds(nowMs),
                             new DockerSecretSpec(dockerSecretName, labels));
+                        initialSecretMetadata[created.Id] = createdSecret;
+                        docker.ReadCache.CacheManagedSecret(swarm, name, intentId, createdSecret);
                     }
 
                     cancellation.ThrowIfCancellationRequested();
@@ -313,6 +331,7 @@ public sealed partial class SwarmApplications(
                 }
 
                 await store.SaveAsync(cancellation);
+                gate.MarkApplicationsDirty();
                 if (validatedVolumes.Length > 0 && selectedStorageNode is not null)
                     await RecordTrackedVolumesAsync(swarm, name, validatedVolumes, selectedStorageNode, cancellation);
                 readyToDeploy = true;
@@ -469,6 +488,7 @@ public sealed partial class SwarmApplications(
                 {
                     application.Removing = true;
                     await store.SaveAsync(CancellationToken.None);
+                    gate.MarkApplicationsDirty();
                 }
                 throw;
             }
@@ -520,12 +540,19 @@ public sealed partial class SwarmApplications(
         var created = await docker.CreateServiceAsync(spec, CancellationToken.None, registryAuth);
         try
         {
-            var info = await docker.GetInfoAsync(CancellationToken.None);
-            if (info.Swarm is not { LocalNodeState: "active", ControlAvailable: true } ||
-                (await docker.GetSwarmAsync(CancellationToken.None)).Id != swarmId)
+            var liveSwarm = await docker.GetSwarmAsync(CancellationToken.None);
+            if (liveSwarm.Id != swarmId)
             {
+                docker.ReadCache.ClearAll();
                 throw new ApplicationProblem(409, "The selected Swarm does not match the connected cluster. Refresh the cluster selection.");
             }
+        }
+        catch (HttpRequestException error) when (DockerService.IsNotActiveSwarmManagerError(error))
+        {
+            docker.ReadCache.ClearAll();
+            try { await docker.RemoveServiceAsync(created.Id, CancellationToken.None); }
+            catch { /* Best-effort cleanup of service created in switched Swarm. */ }
+            throw new ApplicationProblem(409, "The selected Swarm does not match the connected cluster. Refresh the cluster selection.");
         }
         catch (ApplicationProblem)
         {
@@ -537,46 +564,114 @@ public sealed partial class SwarmApplications(
         return created;
     }
 
+    private static bool LooksLikeGeneratedIntentId(string id)
+    {
+        if (id.Length != 32)
+            return false;
+        for (var i = 0; i < id.Length; i++)
+        {
+            var ch = id[i];
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')))
+                return false;
+        }
+        return true;
+    }
+
     public async Task<ServiceListItemResponse> InspectAsync(
         string swarm, string id, CancellationToken cancellation)
     {
-        if (await store.FindByIntentIdAsync(swarm, id, cancellation) is { } byIntent)
+        if (LooksLikeGeneratedIntentId(id) &&
+            await store.FindByIntentIdReadOnlyAsync(swarm, id, cancellation) is { } byIntent)
         {
-            if (byIntent.ServiceId is { } serviceId && await docker.InspectIfPresentAsync(serviceId, cancellation) is { } live && IsOwned(byIntent, live))
-                return await DescribeAsync(swarm, live, cancellation);
-
-            var existing = await docker.InspectByExactNameAsync(byIntent.Name, cancellation);
-            if (existing is not null && IsOwned(byIntent, existing))
-                return await DescribeAsync(swarm, existing, cancellation);
-
-            return await DescribeRecordAsync(swarm, byIntent, nameConflict: existing is not null, cancellation);
+            return await DescribeByIntentRecordAsync(swarm, byIntent, cancellation);
         }
 
-        if (await docker.InspectIfPresentAsync(id, cancellation) is { } service)
+        if (await InspectServiceCoalescedAsync(id, cancellation) is { } service)
             return await DescribeAsync(swarm, service, cancellation);
 
-        var application = await store.FindByServiceIdAsync(swarm, id, cancellation)
-            ?? await store.FindAsync(swarm, id, cancellation);
+        if (!LooksLikeGeneratedIntentId(id) &&
+            await store.FindByIntentIdReadOnlyAsync(swarm, id, cancellation) is { } fallbackIntent)
+        {
+            return await DescribeByIntentRecordAsync(swarm, fallbackIntent, cancellation);
+        }
+
+        var application = await store.FindByServiceIdReadOnlyAsync(swarm, id, cancellation)
+            ?? await store.FindReadOnlyAsync(swarm, id, cancellation);
         if (application is not null)
             return await DescribeRecordAsync(swarm, application, nameConflict: false, cancellation);
 
         throw new ApplicationProblem(404, "The application was not found in this Swarm cluster.");
     }
 
+    private async Task<ServiceListItemResponse> DescribeByIntentRecordAsync(
+        string swarm, SwarmApplication byIntent, CancellationToken cancellation)
+    {
+        if (byIntent.ServiceId is { } serviceId &&
+            await InspectServiceCoalescedAsync(serviceId, cancellation) is { } live &&
+            IsOwned(byIntent, live))
+        {
+            return await DescribeAsync(swarm, live, cancellation);
+        }
+
+        var existing = await docker.InspectByExactNameAsync(byIntent.Name, cancellation);
+        if (existing is not null && IsOwned(byIntent, existing))
+            return await DescribeAsync(swarm, existing, cancellation);
+
+        return await DescribeRecordAsync(swarm, byIntent, nameConflict: existing is not null, cancellation);
+    }
+
+    private Task<DockerServiceListItem?> InspectServiceCoalescedAsync(string id, CancellationToken cancellation) =>
+        docker.ReadCache.CoalesceAsync($"service:{id}", ct => docker.InspectIfPresentAsync(id, ct), cancellation);
+
+    private async Task<DockerSwarmTask[]> ListServiceTasksCoalescedAsync(string serviceId, CancellationToken cancellation)
+    {
+        var raw = await docker.ReadCache.CoalesceAsync($"tasks:{serviceId}", ct => docker.ListTasksAsync(serviceId, ct), cancellation);
+        var count = 0;
+        for (var i = 0; i < raw.Length; i++)
+        {
+            if (raw[i].ServiceId == serviceId)
+                count++;
+        }
+
+        if (count == raw.Length)
+            return raw;
+
+        var filtered = new DockerSwarmTask[count];
+        var index = 0;
+        for (var i = 0; i < raw.Length; i++)
+        {
+            if (raw[i].ServiceId == serviceId)
+                filtered[index++] = raw[i];
+        }
+        return filtered;
+    }
+
     public async Task<ServiceListItemResponse> DescribeAsync(
         string swarm, DockerServiceListItem service, CancellationToken cancellation)
     {
-        var tasks = (await docker.ListTasksAsync(service.Id, cancellation))
-            .Where(task => task.ServiceId == service.Id).ToArray();
-        var application = await store.FindAsync(swarm, service.Spec.Name!, cancellation);
+        // Overlap independent Docker task fetch with the SQLite application record lookup
+        // while keeping all EF Core queries on the scoped DbContext strictly sequential.
+        var tasksTask = ListServiceTasksCoalescedAsync(service.Id, cancellation);
+        SwarmApplication? application;
+        try
+        {
+            application = await store.FindReadOnlyAsync(swarm, service.Spec.Name!, cancellation);
+        }
+        catch
+        {
+            ObserveFaultedTask(tasksTask);
+            throw;
+        }
+        var tasks = await tasksTask;
+
         application = await ReconcileLiveCredentialReadPathAsync(swarm, application, service, cancellation);
         var needsStorageContext =
             ApplicationVolumes.ExtractNamedVolumeMounts(service.Spec).Length > 0 ||
             ExtractPinnedNodeId(service.Spec.TaskTemplate?.Placement?.Constraints) is not null;
         var (nodes, trackedVolumes) = await LoadStorageContextIfNeededAsync(swarm, needsStorageContext, cancellation);
         var storage = ApplicationVolumes.DescribeStorage(service.Spec, nodes, trackedVolumes, tasks);
-        var taskNodes = await TryLoadNodesForTasksAsync(nodes, tasks, cancellation);
-        var taskResponses = DescribeTasks(tasks, taskNodes);
+        var taskNodeHostnames = await TryLoadNodeHostnamesForTasksAsync(swarm, nodes, tasks, cancellation);
+        var taskResponses = DescribeTasks(tasks, taskNodeHostnames);
         ApplicationSettingsResponse? settings = null;
         ApplicationGitSourceResponse? gitSource = null;
         ApplicationDeploymentResponse? latestDeployment = null;
@@ -586,28 +681,48 @@ public sealed partial class SwarmApplications(
         {
             var desired = service.ServiceStatus?.DesiredTasks ?? service.Spec.Mode?.Replicated?.Replicas ??
                 (ulong)tasks.Count(task => task.DesiredState == "running");
-            var hasSecrets = service.Spec.TaskTemplate?.ContainerSpec?.Secrets is { Length: > 0 } ||
-                tasks.Any(task => task.Spec?.ContainerSpec?.Secrets is { Length: > 0 });
-            swarmSecrets = hasSecrets
-                ? await LoadApplicationSecretsAsync(swarm, application.Name, application.IntentId, cancellation)
-                : new Dictionary<string, DockerSecret>(StringComparer.Ordinal);
+            swarmSecrets = await LoadApplicationSecretsForReadAsync(
+                swarm, application.Name, application.IntentId, service, tasks, cancellation);
             settings = ApplicationSettings.DescribeSettings(service, tasks, swarmSecrets, desired);
             if (gitBuildStore is not null)
             {
-                var source = await gitBuildStore.FindSourceAsync(swarm, application.Name, cancellation);
+                var source = await gitBuildStore.FindSourceReadOnlyAsync(swarm, application.Name, cancellation);
                 if (source is not null)
                     gitSource = GitBuilds.ToSourceResponse(source);
             }
             if (deploymentStore is not null)
             {
-                await TryPromoteReadyDeploymentOnReadAsync(swarm, application, service, cancellation, tasks, swarmSecrets);
                 var latest = await deploymentStore.FindLatestAsync(swarm, application.Name, cancellation);
-                var lastWorking = await deploymentStore.FindLastWorkingAsync(swarm, application.Name, application.IntentId, beforeConfigVersion: null, cancellation);
-                var lastWorkingId = lastWorking?.Id;
+                if (latest is not null &&
+                    (latest.Status == "deploying" || latest.Status == "failed" || latest.RecoveryStatus == "recovering"))
+                {
+                    await TryPromoteReadyDeploymentOnReadAsync(
+                        swarm, application, service, cancellation, tasks, swarmSecrets,
+                        knownActive: latest.Status == "deploying");
+                    // Always reload latest after attempting promotion so a concurrent inspection that
+                    // lost the swarmGate race never returns its pre-promotion snapshot alongside a newer lastWorking.
+                    latest = await deploymentStore.FindLatestAsync(swarm, application.Name, cancellation);
+                }
+
                 if (latest is not null)
-                    latestDeployment = DeploymentSnapshots.ToResponse(latest, lastWorkingId);
-                if (lastWorking is not null)
-                    lastWorkingDeployment = DeploymentSnapshots.ToResponse(lastWorking, lastWorkingId);
+                {
+                    if (string.Equals(latest.Status, "succeeded", StringComparison.Ordinal) &&
+                        string.Equals(latest.IntentId, application.IntentId, StringComparison.Ordinal))
+                    {
+                        var response = DeploymentSnapshots.ToResponse(latest, latest.Id);
+                        latestDeployment = response;
+                        lastWorkingDeployment = response;
+                    }
+                    else
+                    {
+                        var lastWorking = await deploymentStore.FindLastWorkingAsync(
+                            swarm, application.Name, application.IntentId, beforeConfigVersion: null, cancellation);
+                        var lastWorkingId = lastWorking?.Id;
+                        latestDeployment = DeploymentSnapshots.ToResponse(latest, lastWorkingId);
+                        if (lastWorking is not null)
+                            lastWorkingDeployment = DeploymentSnapshots.ToResponse(lastWorking, lastWorkingId);
+                    }
+                }
             }
         }
 
@@ -616,8 +731,18 @@ public sealed partial class SwarmApplications(
 
     public async Task<ServiceListItemResponse[]> ListAsync(string swarm, CancellationToken cancellation)
     {
-        var services = await docker.ListServicesAsync(cancellation);
-        var applications = (await store.ListAsync(swarm, cancellation)).ToDictionary(application => application.Name);
+        var servicesTask = docker.ListServicesAsync(cancellation);
+        Dictionary<string, SwarmApplication> applications;
+        try
+        {
+            applications = (await store.ListReadOnlyAsync(swarm, cancellation)).ToDictionary(application => application.Name);
+        }
+        catch
+        {
+            ObserveFaultedTask(servicesTask);
+            throw;
+        }
+        var services = await servicesTask;
         var needsStorageContext = services.Any(s =>
             ApplicationVolumes.ExtractNamedVolumeMounts(s.Spec).Length > 0 ||
             ExtractPinnedNodeId(s.Spec.TaskTemplate?.Placement?.Constraints) is not null);
@@ -736,7 +861,7 @@ public sealed partial class SwarmApplications(
         return !sawRunningTask;
     }
 
-    private static ServiceListItemResponse Describe(
+    internal static ServiceListItemResponse Describe(
         DockerServiceListItem service, DockerSwarmTask[] tasks, SwarmApplication? application,
         ApplicationSettingsResponse? settings = null,
         IReadOnlyDictionary<string, DockerSecret>? swarmSecrets = null,
@@ -800,47 +925,97 @@ public sealed partial class SwarmApplications(
         var template = service.Spec.TaskTemplate;
         var updateState = service.UpdateStatus?.State;
         var rolledBack = updateState?.StartsWith("rollback", StringComparison.Ordinal) == true;
-        var currentTemplateTasks = relevantTasks
-            .Where(task => rolledBack || task.Spec is null || template is null ||
-                (task.Spec.ForceUpdate.GetValueOrDefault() == template.ForceUpdate.GetValueOrDefault() &&
-                 task.Spec.ContainerSpec?.Image == template.ContainerSpec?.Image &&
-                 ApplicationSettings.EnvEquals(task.Spec.ContainerSpec?.Env, template.ContainerSpec?.Env) &&
-                 ApplicationSettings.SecretRefsEqual(task.Spec.ContainerSpec?.Secrets, template.ContainerSpec?.Secrets, swarmSecrets)))
-            .Where(task => service.UpdateStatus?.StartedAt is not { } started || task.CreatedAt is not { } created ||
-                created >= started)
-            .ToArray();
+        var runningTasksInSync = settings is { InSync: true, TaskSpecsComplete: true };
+        var startedAt = service.UpdateStatus?.StartedAt;
+        var templateForceUpdate = template?.ForceUpdate.GetValueOrDefault() ?? 0UL;
+        var templateImage = template?.ContainerSpec?.Image;
+        var templateEnv = template?.ContainerSpec?.Env;
+        var templateSecrets = template?.ContainerSpec?.Secrets;
+
+        var currentTemplateTasks = new List<DockerSwarmTask>(relevantTasks.Length);
+        for (var i = 0; i < relevantTasks.Length; i++)
+        {
+            var task = relevantTasks[i];
+            if (startedAt is { } started && task.CreatedAt is { } created && created < started)
+                continue;
+
+            if (!rolledBack && task.Spec is not null && template is not null)
+            {
+                if (task.Spec.ForceUpdate.GetValueOrDefault() != templateForceUpdate ||
+                    !string.Equals(task.Spec.ContainerSpec?.Image, templateImage, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                // When DescribeSettings already proved every running task matches desired Env & Secrets,
+                // skip repeating EnvEquals/SecretRefsEqual for running tasks.
+                var skipSettingsCheck = runningTasksInSync &&
+                    string.Equals(task.Status?.State, "running", StringComparison.Ordinal);
+                if (!skipSettingsCheck &&
+                    (!ApplicationSettings.EnvEquals(task.Spec.ContainerSpec?.Env, templateEnv) ||
+                     !ApplicationSettings.SecretRefsEqual(task.Spec.ContainerSpec?.Secrets, templateSecrets, swarmSecrets)))
+                {
+                    continue;
+                }
+            }
+
+            currentTemplateTasks.Add(task);
+        }
 
         var managed = application is not null && IsOwned(application, service);
         var settingsMismatch = managed && !rolledBack && desired > 0 &&
-            (settings is { InSync: false } || HasRunningTaskSettingsMismatch(service, tasks, swarmSecrets));
+            (settings is not null
+                ? !settings.InSync
+                : HasRunningTaskSettingsMismatch(service, tasks, swarmSecrets));
         var jobCompleted = isJob && completedTasks is { } done && done >= desired && running == 0;
         var ready = isJob ? jobCompleted : running == desired && !settingsMismatch;
 
         // Keep the latest failure per unavailable slot even when SwarmKit spawns a preparing replacement,
         // and retain rollback-causing task errors after SwarmKit restores the previous spec.
         var slotErrors = new List<DockerSwarmTask>();
-        foreach (var slot in currentTemplateTasks.GroupBy(task => (task.Slot, UnslottedId: task.Slot == 0 ? task.Id : null)))
+        if (currentTemplateTasks.Count > 0)
         {
-            var ordered = slot.OrderByDescending(task => task.CreatedAt ?? task.UpdatedAt)
-                .ThenByDescending(task => task.DesiredState == "running")
-                .ToArray();
-            var latest = ordered[0];
-            if ((latest.Status?.State == "running" || (isJob && latest.Status?.State == "complete")) && !rolledBack)
-                continue;
+            var allRunningClean = !rolledBack && !isJob;
+            if (allRunningClean)
+            {
+                for (var i = 0; i < currentTemplateTasks.Count; i++)
+                {
+                    if (!string.Equals(currentTemplateTasks[i].Status?.State, "running", StringComparison.Ordinal))
+                    {
+                        allRunningClean = false;
+                        break;
+                    }
+                }
+            }
 
-            var failure = ordered.FirstOrDefault(task =>
-                (!string.IsNullOrWhiteSpace(task.Status?.Err) || task.Status?.State is "rejected" or "failed") &&
-                (rolledBack || task.DesiredState == "running" || (isJob && task.DesiredState == "complete") ||
-                    ((!ready || updateState is "updating" or "paused") &&
-                     (service.Spec.Mode?.Replicated?.Replicas is not { } replicas || task.Slot <= replicas))));
-            if (failure is not null)
-                slotErrors.Add(failure);
+            if (!allRunningClean)
+            {
+                foreach (var slot in currentTemplateTasks.GroupBy(task => (task.Slot, UnslottedId: task.Slot == 0 ? task.Id : null)))
+                {
+                    var ordered = slot.OrderByDescending(task => task.CreatedAt ?? task.UpdatedAt)
+                        .ThenByDescending(task => task.DesiredState == "running")
+                        .ToArray();
+                    var latest = ordered[0];
+                    if ((latest.Status?.State == "running" || (isJob && latest.Status?.State == "complete")) && !rolledBack)
+                        continue;
+
+                    var failure = ordered.FirstOrDefault(task =>
+                        (!string.IsNullOrWhiteSpace(task.Status?.Err) || task.Status?.State is "rejected" or "failed") &&
+                        (rolledBack || task.DesiredState == "running" || (isJob && task.DesiredState == "complete") ||
+                            ((!ready || updateState is "updating" or "paused") &&
+                             (service.Spec.Mode?.Replicated?.Replicas is not { } replicas || task.Slot <= replicas))));
+                    if (failure is not null)
+                        slotErrors.Add(failure);
+                }
+            }
         }
 
-        var errors = slotErrors
-            .OrderByDescending(task => task.UpdatedAt ?? task.CreatedAt)
-            .Select(task => new ServiceTaskError(task.Id, task.Status?.State, task.Status?.Message, task.Status?.Err))
-            .ToArray();
+        var errors = slotErrors.Count == 0
+            ? []
+            : slotErrors
+                .OrderByDescending(task => task.UpdatedAt ?? task.CreatedAt)
+                .Select(task => new ServiceTaskError(task.Id, task.Status?.State, task.Status?.Message, task.Status?.Err))
+                .ToArray();
         var storageWaiting = storage?.WaitingReason is { Length: > 0 } && desired > 0 && running < desired;
         var status = storageWaiting && updateState is not ("paused" or "rollback_paused" or "rollback_started")
             ? "waiting"
@@ -1196,6 +1371,7 @@ public sealed partial class SwarmApplications(
                 application.PendingExpectsRollout = willRollout;
                 application.PendingExpiresAt = DateTimeOffset.UtcNow.AddMinutes(2).ToUnixTimeMilliseconds();
                 await store.SaveAsync(cancellation);
+                gate.MarkApplicationsDirty();
                 prePersistedPending = true;
             }
 
@@ -1299,6 +1475,8 @@ public sealed partial class SwarmApplications(
                     application.PendingExpectsRollout = false;
                     application.PendingExpiresAt = null;
                     await store.SaveAsync(CancellationToken.None);
+                    if (nextPrevious is not null)
+                        gate.MarkApplicationsDirty();
                 }
 
                 if (nextPrevious is null || service.UpdateStatus?.StartedAt is null)
@@ -1542,6 +1720,8 @@ public sealed partial class SwarmApplications(
             application.PendingExpectsRollout = nextPendingExpectsRollout;
             application.PendingExpiresAt = nextPendingExpiresAt;
             await store.SaveAsync(CancellationToken.None);
+            if (nextPrevious is not null || nextPendingCredentialId is not null || nextPendingVersion is not null)
+                gate.MarkApplicationsDirty();
         }
 
         if (nextPrevious is null)
@@ -1713,6 +1893,7 @@ public sealed partial class SwarmApplications(
                     ? existing
                     : deadline;
                 await store.SaveAsync(cancellation);
+                gate.MarkApplicationsDirty();
             }
 
             // Decouple dispatched secret creation and service update from caller cancellation so
@@ -1734,6 +1915,11 @@ public sealed partial class SwarmApplications(
                 throw;
             }
             createdSecretId = created.Id;
+            docker.ReadCache.CacheManagedSecret(swarm, service.Spec.Name!, intentId, new DockerSecret(
+                created.Id, null,
+                DateTimeOffset.FromUnixTimeMilliseconds(nowMs),
+                DateTimeOffset.FromUnixTimeMilliseconds(nowMs),
+                new DockerSecretSpec(dockerSecretName, labels)));
 
             cancellation.ThrowIfCancellationRequested();
             await CheckClusterAsync(swarm, cancellation);
@@ -1895,6 +2081,7 @@ public sealed partial class SwarmApplications(
                     ? existing
                     : deadline;
                 await store.SaveAsync(cancellation);
+                gate.MarkApplicationsDirty();
             }
 
             // Decouple dispatched secret creation and service update from caller cancellation so
@@ -1916,6 +2103,11 @@ public sealed partial class SwarmApplications(
                 throw;
             }
             createdSecretId = created.Id;
+            docker.ReadCache.CacheManagedSecret(swarm, service.Spec.Name!, intentId, new DockerSecret(
+                created.Id, null,
+                DateTimeOffset.FromUnixTimeMilliseconds(nowMs),
+                DateTimeOffset.FromUnixTimeMilliseconds(nowMs),
+                new DockerSecretSpec(dockerSecretName, labels)));
 
             cancellation.ThrowIfCancellationRequested();
             await CheckClusterAsync(swarm, cancellation);
@@ -2158,29 +2350,55 @@ public sealed partial class SwarmApplications(
         }
     }
 
+    private async Task<IReadOnlyDictionary<string, DockerSecret>> LoadApplicationSecretsForReadAsync(
+        string swarm,
+        string appName,
+        string intentId,
+        DockerServiceListItem service,
+        DockerSwarmTask[] tasks,
+        CancellationToken cancellation)
+    {
+        HashSet<string>? requiredIds = null;
+        var desiredRefs = service.Spec.TaskTemplate?.ContainerSpec?.Secrets;
+        if (desiredRefs is { Length: > 0 })
+        {
+            requiredIds = new HashSet<string>(desiredRefs.Length, StringComparer.Ordinal);
+            AddReferencedSecretIds(requiredIds, desiredRefs);
+        }
+
+        for (var i = 0; i < tasks.Length; i++)
+        {
+            var taskRefs = tasks[i].Spec?.ContainerSpec?.Secrets;
+            if (taskRefs is { Length: > 0 })
+            {
+                requiredIds ??= new HashSet<string>(taskRefs.Length, StringComparer.Ordinal);
+                AddReferencedSecretIds(requiredIds, taskRefs);
+            }
+        }
+
+        if (requiredIds is null || requiredIds.Count == 0)
+            return EmptySecretMap;
+
+        if (docker.ReadCache.TryGetManagedSecrets(swarm, appName, intentId, requiredIds, out var cached))
+            return cached;
+
+        return await LoadApplicationSecretsAsync(swarm, appName, intentId, cancellation, coalesce: true);
+    }
+
     private async Task<Dictionary<string, DockerSecret>> LoadApplicationSecretsAsync(
-        string swarm, string appName, string intentId, CancellationToken cancellation)
+        string swarm, string appName, string intentId, CancellationToken cancellation, bool coalesce = false)
     {
         try
         {
-            var secrets = await docker.ListSecretsAsync(
-                new Dictionary<string, string[]>
-                {
-                    ["label"] = [$"{SwarmLabel}={swarm}", $"{ApplicationLabel}={appName}", $"{IntentLabel}={intentId}"]
-                },
-                cancellation);
-            var map = new Dictionary<string, DockerSecret>(secrets.Length, StringComparer.Ordinal);
-            foreach (var secret in secrets)
+            if (coalesce)
             {
-                if (secret.Spec.Labels?.GetValueOrDefault(SwarmLabel) == swarm &&
-                    secret.Spec.Labels?.GetValueOrDefault(ApplicationLabel) == appName &&
-                    secret.Spec.Labels?.GetValueOrDefault(IntentLabel) == intentId)
-                {
-                    map[secret.Id] = secret;
-                }
+                return await docker.ReadCache.CoalesceAsync(
+                    $"secrets:{swarm}:{appName}:{intentId}",
+                    ct => FetchAndPublishApplicationSecretsAsync(swarm, appName, intentId, ct),
+                    cancellation);
             }
 
-            return map;
+            return await FetchAndPublishApplicationSecretsAsync(swarm, appName, intentId, cancellation);
         }
         catch (HttpRequestException error) when (isRemote && error.StatusCode == HttpStatusCode.BadRequest)
         {
@@ -2191,6 +2409,32 @@ public sealed partial class SwarmApplications(
         {
             throw new ApplicationProblem(502, "Docker Swarm could not list application secrets.");
         }
+    }
+
+    private async Task<Dictionary<string, DockerSecret>> FetchAndPublishApplicationSecretsAsync(
+        string swarm, string appName, string intentId, CancellationToken cancellation)
+    {
+        var expectedRevision = docker.ReadCache.CaptureSecretRevision();
+        var secrets = await docker.ListSecretsAsync(
+            new Dictionary<string, string[]>
+            {
+                ["label"] = [$"{SwarmLabel}={swarm}", $"{ApplicationLabel}={appName}", $"{IntentLabel}={intentId}"]
+            },
+            cancellation);
+
+        var map = new Dictionary<string, DockerSecret>(secrets.Length, StringComparer.Ordinal);
+        foreach (var secret in secrets)
+        {
+            if (secret.Spec.Labels?.GetValueOrDefault(SwarmLabel) == swarm &&
+                secret.Spec.Labels?.GetValueOrDefault(ApplicationLabel) == appName &&
+                secret.Spec.Labels?.GetValueOrDefault(IntentLabel) == intentId)
+            {
+                map[secret.Id] = secret;
+            }
+        }
+
+        docker.ReadCache.ReplaceApplicationSecrets(swarm, appName, intentId, map, expectedRevision);
+        return map;
     }
 
     private static int NextSecretVersion(
@@ -2328,6 +2572,7 @@ public sealed partial class SwarmApplications(
             ? existing
             : deadline;
         await store.SaveAsync(cancellation);
+        gate.MarkApplicationsDirty();
         return (true, priorHold);
     }
 
@@ -2626,6 +2871,8 @@ public sealed partial class SwarmApplications(
             {
                 application.SecretHoldExpiresAt = nextSecretHoldExpiresAt;
                 await store.SaveAsync(cancellation);
+                if (nextSecretHoldExpiresAt is not null)
+                    gate.MarkApplicationsDirty();
             }
         }
         catch
@@ -2983,6 +3230,7 @@ public sealed partial class SwarmApplications(
 
         application.Removing = true;
         await store.SaveAsync(cancellation);
+        gate.MarkApplicationsDirty();
         await FinishRemovalAsync(application, cancellation);
     }
 
@@ -3065,6 +3313,7 @@ public sealed partial class SwarmApplications(
             }
         }
         await store.FinishRemovalAsync(application, cancellation);
+        docker.ReadCache.EvictApplicationSecrets(application.SwarmId, application.Name, application.IntentId);
     }
 
     public async Task ReconcileAsync(ILogger logger, CancellationToken cancellation, string? expectedSwarmId = null)
@@ -3072,10 +3321,16 @@ public sealed partial class SwarmApplications(
         if (!await store.HasPendingAsync(cancellation))
             return;
 
-        if ((await docker.GetInfoAsync(cancellation)).Swarm is not { LocalNodeState: "active", ControlAvailable: true })
+        DockerSwarmResponse swarm;
+        try
+        {
+            swarm = await docker.GetSwarmAsync(cancellation);
+        }
+        catch (HttpRequestException error) when (DockerService.IsNotActiveSwarmManagerError(error))
+        {
             return;
+        }
 
-        var swarm = await docker.GetSwarmAsync(cancellation);
         if (expectedSwarmId is not null && !string.Equals(swarm.Id, expectedSwarmId, StringComparison.Ordinal))
             return;
 
@@ -3321,6 +3576,21 @@ public sealed partial class SwarmApplications(
             [IntentLabel] = intent
         };
 
+    private static void ObserveFaultedTask(Task task)
+    {
+        if (task.IsCompleted)
+        {
+            _ = task.Exception;
+            return;
+        }
+
+        _ = task.ContinueWith(
+            static t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
     private static DockerServiceMode ReplicatedMode(DockerServiceMode? mode)
     {
         if (mode is { } && (mode.Global is not null || mode.ReplicatedJob is not null || mode.GlobalJob is not null))
@@ -3336,6 +3606,11 @@ public sealed partial class SwarmApplications(
 public sealed class ApplicationMutationGate : IDisposable
 {
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _swarms = new(StringComparer.Ordinal);
+    private long _applicationsDirtyEpoch = 1;
+    private long _applicationsCleanEpoch;
+    private long _deploymentsDirtyEpoch = 1;
+    private long _deploymentsCleanEpoch;
+
     public SemaphoreSlim CredentialGate { get; } = new(1, 1);
     public SemaphoreSlim SetupRestoreGate { get; } = new(1, 1);
     public SemaphoreSlim AgentPkiGate { get; } = new(1, 1);
@@ -3343,6 +3618,17 @@ public sealed class ApplicationMutationGate : IDisposable
     public ConcurrentDictionary<(string SwarmId, string Name), Task> InFlightCreates { get; } = new();
     public ConcurrentDictionary<(string SwarmId, string ServiceId, string Key), DateTimeOffset?> RestartBaselines { get; } = new();
     public ConcurrentDictionary<(string SwarmId, string ServiceId), DateTimeOffset> UpdateBaselines { get; } = new();
+
+    public void MarkApplicationsDirty() => Interlocked.Increment(ref _applicationsDirtyEpoch);
+    public long CaptureApplicationsEpoch() => Volatile.Read(ref _applicationsDirtyEpoch);
+    public bool HasDirtyApplications => Volatile.Read(ref _applicationsDirtyEpoch) != Volatile.Read(ref _applicationsCleanEpoch);
+    public void MarkApplicationsClean(long capturedEpoch) => Interlocked.Exchange(ref _applicationsCleanEpoch, capturedEpoch);
+
+    public void MarkDeploymentsDirty() => Interlocked.Increment(ref _deploymentsDirtyEpoch);
+    public long CaptureDeploymentsEpoch() => Volatile.Read(ref _deploymentsDirtyEpoch);
+    public bool HasDirtyDeployments => Volatile.Read(ref _deploymentsDirtyEpoch) != Volatile.Read(ref _deploymentsCleanEpoch);
+    public void MarkDeploymentsClean(long capturedEpoch) => Interlocked.Exchange(ref _deploymentsCleanEpoch, capturedEpoch);
+
     public void Dispose()
     {
         CredentialGate.Dispose();
