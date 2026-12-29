@@ -106,6 +106,9 @@ public static partial class ApplicationSettings
 
     public static bool EnvEquals(string[]? left, string[]? right)
     {
+        if (ReferenceEquals(left, right))
+            return true;
+
         var leftEmpty = left is null || left.Length == 0;
         var rightEmpty = right is null || right.Length == 0;
         if (leftEmpty && rightEmpty)
@@ -113,8 +116,24 @@ public static partial class ApplicationSettings
         if (leftEmpty || rightEmpty)
             return false;
 
-        var leftMap = ToEnvDictionary(left!);
-        var rightMap = ToEnvDictionary(right!);
+        if (left!.Length == right!.Length)
+        {
+            var exactMatch = true;
+            for (var i = 0; i < left.Length; i++)
+            {
+                if (!string.Equals(left[i], right[i], StringComparison.Ordinal))
+                {
+                    exactMatch = false;
+                    break;
+                }
+            }
+
+            if (exactMatch)
+                return true;
+        }
+
+        var leftMap = ToEnvDictionary(left);
+        var rightMap = ToEnvDictionary(right);
         if (leftMap.Count != rightMap.Count)
             return false;
 
@@ -251,6 +270,9 @@ public static partial class ApplicationSettings
         DockerSecretReference[]? right,
         IReadOnlyDictionary<string, DockerSecret>? swarmSecrets = null)
     {
+        if (ReferenceEquals(left, right))
+            return true;
+
         var leftEmpty = left is null || left.Length == 0;
         var rightEmpty = right is null || right.Length == 0;
         if (leftEmpty && rightEmpty)
@@ -258,8 +280,25 @@ public static partial class ApplicationSettings
         if (leftEmpty || rightEmpty)
             return false;
 
-        var leftSet = ToSecretRefSet(left!, swarmSecrets);
-        var rightSet = ToSecretRefSet(right!, swarmSecrets);
+        if (left!.Length == right!.Length)
+        {
+            var exactMatch = true;
+            for (var i = 0; i < left.Length; i++)
+            {
+                if (!string.Equals(left[i].SecretID ?? string.Empty, right[i].SecretID ?? string.Empty, StringComparison.Ordinal) ||
+                    !string.Equals(ResolveReferenceTarget(left[i], swarmSecrets), ResolveReferenceTarget(right[i], swarmSecrets), StringComparison.Ordinal))
+                {
+                    exactMatch = false;
+                    break;
+                }
+            }
+
+            if (exactMatch)
+                return true;
+        }
+
+        var leftSet = ToSecretRefSet(left, swarmSecrets);
+        var rightSet = ToSecretRefSet(right, swarmSecrets);
         return leftSet.SetEquals(rightSet);
     }
 
@@ -339,27 +378,22 @@ public static partial class ApplicationSettings
         var desiredEnv = ParseEnv(desiredRawEnv);
         var desiredSecretRefs = desiredContainer?.Secrets ?? [];
 
-        var runningTasks = tasks
-            .Where(task => string.Equals(task.Status?.State, "running", StringComparison.Ordinal))
-            .OrderByDescending(task => task.CreatedAt ?? task.UpdatedAt)
-            .ToArray();
-
-        if (runningTasks.Length == 0)
+        var runningCount = 0;
+        for (var i = 0; i < tasks.Length; i++)
         {
-            var waitingEnv = desiredEnv
-                .Select(item => item with { ActiveStatus = "waiting", RunningValues = null })
-                .ToArray();
-            var desiredSecrets = desiredSecretRefs
-                .Select(reference =>
-                {
-                    var (name, target, version, updatedAt, managed) = ResolveSecretMetadata(reference, swarmSecrets);
-                    return new ApplicationSecretResponse(
-                        name, target, MountPath(target), version, updatedAt,
-                        reference.SecretID ?? string.Empty, ActiveOnRunningTasks: false, ActiveVersion: null, Managed: managed);
-                })
-                .OrderBy(secret => secret.Name, StringComparer.Ordinal)
-                .ThenBy(secret => secret.Target, StringComparer.Ordinal)
-                .ToArray();
+            if (string.Equals(tasks[i].Status?.State, "running", StringComparison.Ordinal))
+                runningCount++;
+        }
+
+        if (runningCount == 0)
+        {
+            var waitingEnv = desiredEnv.Length == 0
+                ? desiredEnv
+                : new EnvironmentVariableResponse[desiredEnv.Length];
+            for (var i = 0; i < desiredEnv.Length; i++)
+                waitingEnv[i] = desiredEnv[i] with { ActiveStatus = "waiting", RunningValues = null };
+
+            var desiredSecrets = BuildDesiredSecretsWithoutActive(desiredSecretRefs, swarmSecrets);
 
             return new ApplicationSettingsResponse(
                 waitingEnv,
@@ -372,28 +406,36 @@ public static partial class ApplicationSettings
                 TaskSpecsComplete: true);
         }
 
-        var knownTaskContainers = runningTasks
-            .Select(task => task.Spec?.ContainerSpec)
-            .Where(container => container is not null)
-            .Select(container => container!)
-            .ToArray();
-
-        if (knownTaskContainers.Length == 0)
+        var runningTasks = new DockerSwarmTask[runningCount];
+        var runningIndex = 0;
+        for (var i = 0; i < tasks.Length; i++)
         {
-            var unknownEnv = desiredEnv
-                .Select(item => item with { ActiveStatus = "unknown", RunningValues = null })
-                .ToArray();
-            var unknownSecrets = desiredSecretRefs
-                .Select(reference =>
-                {
-                    var (name, target, version, updatedAt, managed) = ResolveSecretMetadata(reference, swarmSecrets);
-                    return new ApplicationSecretResponse(
-                        name, target, MountPath(target), version, updatedAt,
-                        reference.SecretID ?? string.Empty, ActiveOnRunningTasks: false, ActiveVersion: null, Managed: managed);
-                })
-                .OrderBy(secret => secret.Name, StringComparer.Ordinal)
-                .ThenBy(secret => secret.Target, StringComparer.Ordinal)
-                .ToArray();
+            if (string.Equals(tasks[i].Status?.State, "running", StringComparison.Ordinal))
+                runningTasks[runningIndex++] = tasks[i];
+        }
+
+        if (runningCount > 1)
+        {
+            Array.Sort(runningTasks, static (a, b) =>
+                Nullable.Compare(b.CreatedAt ?? b.UpdatedAt, a.CreatedAt ?? a.UpdatedAt));
+        }
+
+        var knownCount = 0;
+        for (var i = 0; i < runningTasks.Length; i++)
+        {
+            if (runningTasks[i].Spec?.ContainerSpec is not null)
+                knownCount++;
+        }
+
+        if (knownCount == 0)
+        {
+            var unknownEnv = desiredEnv.Length == 0
+                ? desiredEnv
+                : new EnvironmentVariableResponse[desiredEnv.Length];
+            for (var i = 0; i < desiredEnv.Length; i++)
+                unknownEnv[i] = desiredEnv[i] with { ActiveStatus = "unknown", RunningValues = null };
+
+            var unknownSecrets = BuildDesiredSecretsWithoutActive(desiredSecretRefs, swarmSecrets);
 
             return new ApplicationSettingsResponse(
                 unknownEnv,
@@ -404,6 +446,14 @@ public static partial class ApplicationSettings
                 RunningTaskCount: runningTasks.Length,
                 RunningTasksConsistent: false,
                 TaskSpecsComplete: false);
+        }
+
+        var knownTaskContainers = new DockerServiceContainerSpec[knownCount];
+        var knownIndex = 0;
+        for (var i = 0; i < runningTasks.Length; i++)
+        {
+            if (runningTasks[i].Spec?.ContainerSpec is { } container)
+                knownTaskContainers[knownIndex++] = container;
         }
 
         var allTasksKnown = knownTaskContainers.Length == runningTasks.Length;
@@ -422,33 +472,67 @@ public static partial class ApplicationSettings
             }
         }
 
-        var inSync = consistent &&
-            EnvEquals(firstContainer.Env, desiredRawEnv) &&
-            SecretRefsEqual(firstContainer.Secrets, desiredSecretRefs, swarmSecrets);
+        var envInSync = consistent && EnvEquals(firstContainer.Env, desiredRawEnv);
+        var secretsInSync = consistent && SecretRefsEqual(firstContainer.Secrets, desiredSecretRefs, swarmSecrets);
+        var inSync = envInSync && secretsInSync;
 
-        var taskEnvMaps = knownTaskContainers
-            .Select(container => ToEnvDictionary(container.Env ?? []))
-            .ToArray();
-        var desiredEnvWithStatus = AnnotateDesiredEnvironment(desiredEnv, taskEnvMaps, allTasksKnown);
-        var activeEnv = BuildActiveEnvironment(knownTaskContainers, taskEnvMaps, desiredEnv, consistent);
-        var activeSecrets = BuildActiveSecrets(knownTaskContainers, allTasksKnown, swarmSecrets);
-
-        var desiredSecretsWithStatus = desiredSecretRefs
-            .Select(reference =>
+        EnvironmentVariableResponse[] desiredEnvWithStatus;
+        EnvironmentVariableResponse[] activeEnv;
+        if (envInSync)
+        {
+            if (desiredEnv.Length == 0)
             {
-                var (name, target, version, updatedAt, managed) = ResolveSecretMetadata(reference, swarmSecrets);
-                var activeOnAll = allTasksKnown && knownTaskContainers.All(container =>
-                    HasSecretReference(container.Secrets, reference.SecretID, target, swarmSecrets));
-                var activeVersion = allTasksKnown
-                    ? FindConsistentActiveVersion(knownTaskContainers, name, target, managed, swarmSecrets)
-                    : null;
-                return new ApplicationSecretResponse(
-                    name, target, MountPath(target), version, updatedAt,
-                    reference.SecretID ?? string.Empty, ActiveOnRunningTasks: activeOnAll, ActiveVersion: activeVersion, Managed: managed);
-            })
-            .OrderBy(secret => secret.Name, StringComparer.Ordinal)
-            .ThenBy(secret => secret.Target, StringComparer.Ordinal)
-            .ToArray();
+                desiredEnvWithStatus = desiredEnv;
+                activeEnv = desiredEnv;
+            }
+            else
+            {
+                desiredEnvWithStatus = new EnvironmentVariableResponse[desiredEnv.Length];
+                for (var i = 0; i < desiredEnv.Length; i++)
+                {
+                    var item = desiredEnv[i];
+                    desiredEnvWithStatus[i] = item with { ActiveStatus = "active", RunningValues = [item.Value] };
+                }
+                activeEnv = ParseEnv(firstContainer.Env);
+            }
+        }
+        else if (consistent)
+        {
+            var singleTaskEnvMap = ToEnvDictionary(firstContainer.Env ?? []);
+            desiredEnvWithStatus = AnnotateDesiredEnvironmentSingle(desiredEnv, singleTaskEnvMap);
+            activeEnv = ParseEnv(firstContainer.Env);
+        }
+        else
+        {
+            var taskEnvMaps = new Dictionary<string, string>[knownTaskContainers.Length];
+            for (var i = 0; i < knownTaskContainers.Length; i++)
+                taskEnvMaps[i] = ToEnvDictionary(knownTaskContainers[i].Env ?? []);
+            desiredEnvWithStatus = AnnotateDesiredEnvironment(desiredEnv, taskEnvMaps, allTasksKnown);
+            activeEnv = BuildActiveEnvironment(knownTaskContainers, taskEnvMaps, desiredEnv, consistent: false);
+        }
+
+        ApplicationSecretResponse[] activeSecrets;
+        ApplicationSecretResponse[] desiredSecretsWithStatus;
+        if (secretsInSync)
+        {
+            desiredSecretsWithStatus = BuildInSyncSecrets(desiredSecretRefs, swarmSecrets);
+            activeSecrets = BuildInSyncActiveSecrets(firstContainer.Secrets, swarmSecrets);
+        }
+        else if (consistent)
+        {
+            var resolvedFirst = ResolveContainerSecrets(firstContainer.Secrets, swarmSecrets);
+            activeSecrets = BuildConsistentActiveSecrets(resolvedFirst);
+            desiredSecretsWithStatus = BuildConsistentDesiredSecrets(desiredSecretRefs, resolvedFirst, swarmSecrets);
+        }
+        else
+        {
+            var resolvedPerTask = new ResolvedSecretEntry[knownTaskContainers.Length][];
+            for (var i = 0; i < knownTaskContainers.Length; i++)
+                resolvedPerTask[i] = ResolveContainerSecrets(knownTaskContainers[i].Secrets, swarmSecrets);
+
+            activeSecrets = BuildActiveSecrets(resolvedPerTask, allTasksKnown);
+            desiredSecretsWithStatus = BuildDesiredSecrets(desiredSecretRefs, resolvedPerTask, allTasksKnown, swarmSecrets);
+        }
 
         return new ApplicationSettingsResponse(
             desiredEnvWithStatus,
@@ -459,6 +543,245 @@ public static partial class ApplicationSettings
             runningTasks.Length,
             consistent,
             allTasksKnown);
+    }
+
+    private readonly record struct ResolvedSecretEntry(
+        string SecretId,
+        string Name,
+        string Target,
+        int Version,
+        long? UpdatedAt,
+        bool Managed);
+
+    private static ResolvedSecretEntry[] ResolveContainerSecrets(
+        DockerSecretReference[]? refs,
+        IReadOnlyDictionary<string, DockerSecret> swarmSecrets)
+    {
+        if (refs is not { Length: > 0 })
+            return [];
+
+        var resolved = new ResolvedSecretEntry[refs.Length];
+        for (var i = 0; i < refs.Length; i++)
+        {
+            var reference = refs[i];
+            var (name, target, version, updatedAt, managed) = ResolveSecretMetadata(reference, swarmSecrets);
+            resolved[i] = new ResolvedSecretEntry(reference.SecretID ?? string.Empty, name, target, version, updatedAt, managed);
+        }
+        return resolved;
+    }
+
+    private static ApplicationSecretResponse[] BuildDesiredSecretsWithoutActive(
+        DockerSecretReference[] desiredSecretRefs,
+        IReadOnlyDictionary<string, DockerSecret> swarmSecrets)
+    {
+        if (desiredSecretRefs.Length == 0)
+            return [];
+
+        var results = new ApplicationSecretResponse[desiredSecretRefs.Length];
+        for (var i = 0; i < desiredSecretRefs.Length; i++)
+        {
+            var reference = desiredSecretRefs[i];
+            var (name, target, version, updatedAt, managed) = ResolveSecretMetadata(reference, swarmSecrets);
+            results[i] = new ApplicationSecretResponse(
+                name, target, MountPath(target), version, updatedAt,
+                reference.SecretID ?? string.Empty, ActiveOnRunningTasks: false, ActiveVersion: null, Managed: managed);
+        }
+
+        SortDesiredSecrets(results);
+        return results;
+    }
+
+    private static ApplicationSecretResponse[] BuildInSyncSecrets(
+        DockerSecretReference[] desiredSecretRefs,
+        IReadOnlyDictionary<string, DockerSecret> swarmSecrets)
+    {
+        if (desiredSecretRefs.Length == 0)
+            return [];
+
+        var results = new ApplicationSecretResponse[desiredSecretRefs.Length];
+        for (var i = 0; i < desiredSecretRefs.Length; i++)
+        {
+            var reference = desiredSecretRefs[i];
+            var (name, target, version, updatedAt, managed) = ResolveSecretMetadata(reference, swarmSecrets);
+            results[i] = new ApplicationSecretResponse(
+                name, target, MountPath(target), version, updatedAt,
+                reference.SecretID ?? string.Empty, ActiveOnRunningTasks: true, ActiveVersion: version, Managed: managed);
+        }
+
+        SortDesiredSecrets(results);
+        return results;
+    }
+
+    private static ApplicationSecretResponse[] BuildInSyncActiveSecrets(
+        DockerSecretReference[]? firstSecrets,
+        IReadOnlyDictionary<string, DockerSecret> swarmSecrets)
+    {
+        if (firstSecrets is not { Length: > 0 })
+            return [];
+
+        var resolved = ResolveContainerSecrets(firstSecrets, swarmSecrets);
+        return BuildConsistentActiveSecrets(resolved);
+    }
+
+    private static ApplicationSecretResponse[] BuildConsistentActiveSecrets(ResolvedSecretEntry[] resolvedFirst)
+    {
+        if (resolvedFirst.Length == 0)
+            return [];
+
+        var seen = new HashSet<(string SecretId, string Target)>(resolvedFirst.Length);
+        var results = new List<ApplicationSecretResponse>(resolvedFirst.Length);
+        for (var i = 0; i < resolvedFirst.Length; i++)
+        {
+            var item = resolvedFirst[i];
+            if (!seen.Add((item.SecretId, item.Target)))
+                continue;
+
+            results.Add(new ApplicationSecretResponse(
+                item.Name, item.Target, MountPath(item.Target), item.Version, item.UpdatedAt,
+                item.SecretId, ActiveOnRunningTasks: true, ActiveVersion: item.Version, Managed: item.Managed));
+        }
+
+        var array = results.ToArray();
+        SortActiveSecrets(array);
+        return array;
+    }
+
+    private static ApplicationSecretResponse[] BuildConsistentDesiredSecrets(
+        DockerSecretReference[] desiredSecretRefs,
+        ResolvedSecretEntry[] resolvedFirst,
+        IReadOnlyDictionary<string, DockerSecret> swarmSecrets)
+    {
+        if (desiredSecretRefs.Length == 0)
+            return [];
+
+        var results = new ApplicationSecretResponse[desiredSecretRefs.Length];
+        for (var i = 0; i < desiredSecretRefs.Length; i++)
+        {
+            var reference = desiredSecretRefs[i];
+            var (name, target, version, updatedAt, managed) = ResolveSecretMetadata(reference, swarmSecrets);
+            var secretId = reference.SecretID ?? string.Empty;
+            var activeOnAll = HasResolvedSecret(resolvedFirst, secretId, target);
+            int? activeVersion = null;
+            for (var j = 0; j < resolvedFirst.Length; j++)
+            {
+                var candidate = resolvedFirst[j];
+                if (candidate.Managed == managed &&
+                    string.Equals(candidate.Name, name, StringComparison.Ordinal) &&
+                    string.Equals(candidate.Target, target, StringComparison.Ordinal))
+                {
+                    activeVersion = candidate.Version;
+                    break;
+                }
+            }
+
+            results[i] = new ApplicationSecretResponse(
+                name, target, MountPath(target), version, updatedAt,
+                secretId, ActiveOnRunningTasks: activeOnAll, ActiveVersion: activeVersion, Managed: managed);
+        }
+
+        SortDesiredSecrets(results);
+        return results;
+    }
+
+    private static ApplicationSecretResponse[] BuildDesiredSecrets(
+        DockerSecretReference[] desiredSecretRefs,
+        ResolvedSecretEntry[][] resolvedPerTask,
+        bool allTasksKnown,
+        IReadOnlyDictionary<string, DockerSecret> swarmSecrets)
+    {
+        if (desiredSecretRefs.Length == 0)
+            return [];
+
+        var results = new ApplicationSecretResponse[desiredSecretRefs.Length];
+        for (var i = 0; i < desiredSecretRefs.Length; i++)
+        {
+            var reference = desiredSecretRefs[i];
+            var (name, target, version, updatedAt, managed) = ResolveSecretMetadata(reference, swarmSecrets);
+            var secretId = reference.SecretID ?? string.Empty;
+            var activeOnAll = allTasksKnown && AllTasksHaveSecret(resolvedPerTask, secretId, target);
+            var activeVersion = allTasksKnown
+                ? FindConsistentActiveVersion(resolvedPerTask, name, target, managed)
+                : null;
+            results[i] = new ApplicationSecretResponse(
+                name, target, MountPath(target), version, updatedAt,
+                secretId, ActiveOnRunningTasks: activeOnAll, ActiveVersion: activeVersion, Managed: managed);
+        }
+
+        SortDesiredSecrets(results);
+        return results;
+    }
+
+    private static EnvironmentVariableResponse[] AnnotateDesiredEnvironmentSingle(
+        EnvironmentVariableResponse[] desiredEnv,
+        Dictionary<string, string> singleTaskEnvMap)
+    {
+        if (desiredEnv.Length == 0)
+            return desiredEnv;
+
+        var results = new EnvironmentVariableResponse[desiredEnv.Length];
+        for (var i = 0; i < desiredEnv.Length; i++)
+        {
+            var item = desiredEnv[i];
+            if (!singleTaskEnvMap.TryGetValue(item.Name, out var runningValue))
+            {
+                results[i] = item with { ActiveStatus = "adding", RunningValues = [] };
+            }
+            else if (string.Equals(runningValue, item.Value, StringComparison.Ordinal))
+            {
+                results[i] = item with { ActiveStatus = "active", RunningValues = [runningValue] };
+            }
+            else
+            {
+                results[i] = item with { ActiveStatus = "changing", RunningValues = [runningValue] };
+            }
+        }
+
+        return results;
+    }
+
+    private static void SortDesiredSecrets(ApplicationSecretResponse[] secrets)
+    {
+        if (secrets.Length <= 1)
+            return;
+        Array.Sort(secrets, static (a, b) =>
+        {
+            var cmp = string.CompareOrdinal(a.Name, b.Name);
+            return cmp != 0 ? cmp : string.CompareOrdinal(a.Target, b.Target);
+        });
+    }
+
+    private static void SortActiveSecrets(ApplicationSecretResponse[] secrets)
+    {
+        if (secrets.Length <= 1)
+            return;
+        Array.Sort(secrets, static (a, b) =>
+        {
+            var cmp = string.CompareOrdinal(a.Name, b.Name);
+            return cmp != 0 ? cmp : a.Version.CompareTo(b.Version);
+        });
+    }
+
+    private static bool HasResolvedSecret(ResolvedSecretEntry[] entries, string secretId, string target)
+    {
+        for (var i = 0; i < entries.Length; i++)
+        {
+            if (string.Equals(entries[i].SecretId, secretId, StringComparison.Ordinal) &&
+                string.Equals(entries[i].Target, target, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool AllTasksHaveSecret(ResolvedSecretEntry[][] resolvedPerTask, string secretId, string target)
+    {
+        for (var i = 0; i < resolvedPerTask.Length; i++)
+        {
+            if (!HasResolvedSecret(resolvedPerTask[i], secretId, target))
+                return false;
+        }
+        return true;
     }
 
     private static EnvironmentVariableResponse[] AnnotateDesiredEnvironment(
@@ -566,76 +889,72 @@ public static partial class ApplicationSettings
     }
 
     private static ApplicationSecretResponse[] BuildActiveSecrets(
-        DockerServiceContainerSpec[] knownTaskContainers,
-        bool allTasksKnown,
-        IReadOnlyDictionary<string, DockerSecret> swarmSecrets)
+        ResolvedSecretEntry[][] resolvedPerTask,
+        bool allTasksKnown)
     {
         var seen = new HashSet<(string SecretId, string Target)>();
         var results = new List<ApplicationSecretResponse>();
 
-        foreach (var container in knownTaskContainers)
+        for (var i = 0; i < resolvedPerTask.Length; i++)
         {
-            foreach (var reference in container.Secrets ?? [])
+            var entries = resolvedPerTask[i];
+            for (var j = 0; j < entries.Length; j++)
             {
-                var (name, target, version, updatedAt, managed) = ResolveSecretMetadata(reference, swarmSecrets);
-                var key = (reference.SecretID ?? string.Empty, target);
-                if (!seen.Add(key))
+                var item = entries[j];
+                if (!seen.Add((item.SecretId, item.Target)))
                     continue;
 
-                var activeOnAll = allTasksKnown && knownTaskContainers.All(c =>
-                    HasSecretReference(c.Secrets, reference.SecretID, target, swarmSecrets));
+                var activeOnAll = allTasksKnown && AllTasksHaveSecret(resolvedPerTask, item.SecretId, item.Target);
                 results.Add(new ApplicationSecretResponse(
-                    name, target, MountPath(target), version, updatedAt,
-                    reference.SecretID ?? string.Empty,
+                    item.Name, item.Target, MountPath(item.Target), item.Version, item.UpdatedAt,
+                    item.SecretId,
                     ActiveOnRunningTasks: activeOnAll,
-                    ActiveVersion: activeOnAll ? version : null,
-                    Managed: managed));
+                    ActiveVersion: activeOnAll ? item.Version : null,
+                    Managed: item.Managed));
             }
         }
 
-        return results
-            .OrderBy(secret => secret.Name, StringComparer.Ordinal)
-            .ThenBy(secret => secret.Version)
-            .ToArray();
+        var array = results.ToArray();
+        SortActiveSecrets(array);
+        return array;
     }
 
     private static int? FindConsistentActiveVersion(
-        DockerServiceContainerSpec[] taskContainers,
+        ResolvedSecretEntry[][] resolvedPerTask,
         string logicalName,
         string target,
-        bool managed,
-        IReadOnlyDictionary<string, DockerSecret> swarmSecrets)
+        bool managed)
     {
         int? commonVersion = null;
-        foreach (var container in taskContainers)
+        for (var i = 0; i < resolvedPerTask.Length; i++)
         {
-            var match = (container.Secrets ?? [])
-                .Select(r => (Ref: r, Meta: ResolveSecretMetadata(r, swarmSecrets)))
-                .FirstOrDefault(item =>
-                    item.Meta.Managed == managed &&
-                    string.Equals(item.Meta.Name, logicalName, StringComparison.Ordinal) &&
-                    string.Equals(item.Meta.Target, target, StringComparison.Ordinal));
-            if (match.Ref is null)
+            var entries = resolvedPerTask[i];
+            var found = false;
+            var matchedVersion = 0;
+            for (var j = 0; j < entries.Length; j++)
+            {
+                var item = entries[j];
+                if (item.Managed == managed &&
+                    string.Equals(item.Name, logicalName, StringComparison.Ordinal) &&
+                    string.Equals(item.Target, target, StringComparison.Ordinal))
+                {
+                    found = true;
+                    matchedVersion = item.Version;
+                    break;
+                }
+            }
+
+            if (!found)
                 return null;
 
             if (commonVersion is null)
-                commonVersion = match.Meta.Version;
-            else if (commonVersion != match.Meta.Version)
+                commonVersion = matchedVersion;
+            else if (commonVersion != matchedVersion)
                 return null;
         }
 
         return commonVersion;
     }
-
-    private static bool HasSecretReference(
-        DockerSecretReference[]? refs,
-        string? secretId,
-        string target,
-        IReadOnlyDictionary<string, DockerSecret>? swarmSecrets = null) =>
-        refs is { Length: > 0 } &&
-        refs.Any(r =>
-            string.Equals(r.SecretID, secretId, StringComparison.Ordinal) &&
-            string.Equals(ResolveReferenceTarget(r, swarmSecrets), target, StringComparison.Ordinal));
 
     private static Dictionary<string, string> ToEnvDictionary(string[] entries)
     {

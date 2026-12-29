@@ -1086,10 +1086,21 @@ public sealed class DockerApiTests
                 engine._manager = true;
                 return Results.StatusCode(500);
             });
-            api.MapGet("/swarm", () => new
+            api.MapGet("/swarm", IResult () =>
             {
-                ID = swarmId,
-                JoinTokens = new { Worker = "SWMTKN-1-test-worker", Manager = "SWMTKN-1-test-manager" },
+                if (!engine._manager || !string.Equals(engine._nodeState, "active", StringComparison.Ordinal))
+                {
+                    var message = string.Equals(engine._nodeState, "locked", StringComparison.Ordinal)
+                        ? "Swarm is encrypted and needs to be unlocked before it can be used. Please use \"docker swarm unlock\" to unlock it."
+                        : "This node is not a swarm manager. Use \"docker swarm init\" or \"docker swarm join\" to connect this node to swarm and try again.";
+                    return Results.Json(new { message }, statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
+
+                return Results.Json(new
+                {
+                    ID = swarmId,
+                    JoinTokens = new { Worker = "SWMTKN-1-test-worker", Manager = "SWMTKN-1-test-manager" },
+                });
             });
             api.MapGet("/nodes", () =>
             {

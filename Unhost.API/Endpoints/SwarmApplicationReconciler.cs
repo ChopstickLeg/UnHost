@@ -1,21 +1,44 @@
+using System.Diagnostics;
 using Unhost.API.Agents;
 using Unhost.Application;
+using Unhost.Docker;
+using Unhost.Docker.Models;
 
 namespace Unhost.API.Endpoints;
 
 internal sealed class SwarmApplicationReconciler(
     IServiceScopeFactory scopes,
     AgentSessionRegistry sessions,
+    ApplicationMutationGate gate,
     ILogger<SwarmApplicationReconciler> logger) : BackgroundService
 {
+    private static readonly long FallbackSweepIntervalTicks = TimeSpan.FromSeconds(60).Ticks;
+    private long _lastSweepStopwatchTicks;
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
         do
         {
+            var now = Stopwatch.GetTimestamp();
+            var fallbackDue = _lastSweepStopwatchTicks == 0 ||
+                Stopwatch.GetElapsedTime(_lastSweepStopwatchTicks, now).Ticks >= FallbackSweepIntervalTicks;
+            if (!gate.HasDirtyApplications && !fallbackDue)
+                continue;
+
+            var epoch = gate.CaptureApplicationsEpoch();
+            _lastSweepStopwatchTicks = now;
+
             try
             {
                 await using var scope = scopes.CreateAsyncScope();
+                var appStore = scope.ServiceProvider.GetRequiredService<ISwarmApplicationStore>();
+                if (!await appStore.HasPendingAsync(stoppingToken))
+                {
+                    gate.MarkApplicationsClean(epoch);
+                    continue;
+                }
+
                 await scope.ServiceProvider.GetRequiredService<SwarmApplications>().ReconcileAsync(logger, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -51,19 +74,21 @@ internal sealed class SwarmApplicationReconciler(
 
                 var enrollmentStore = scope.ServiceProvider.GetRequiredService<IAgentEnrollmentStore>();
                 var swarmStore = scope.ServiceProvider.GetRequiredService<ILocalSwarmStore>();
-                var gate = scope.ServiceProvider.GetRequiredService<ApplicationMutationGate>();
                 var registries = scope.ServiceProvider.GetRequiredService<RegistryCredentials>();
                 var deploymentStore = scope.ServiceProvider.GetRequiredService<IApplicationDeploymentStore>();
                 var deploymentOptions = scope.ServiceProvider.GetRequiredService<DeploymentTrackingOptions>();
                 var volumeStore = scope.ServiceProvider.GetRequiredService<ISwarmVolumeStore>();
 
-                var info = await session.Docker.GetInfoAsync(stoppingToken);
-                if (info.Swarm is not { LocalNodeState: "active", ControlAvailable: true })
+                DockerSwarmResponse swarm;
+                try
+                {
+                    swarm = await session.Docker.GetSwarmAsync(stoppingToken);
+                }
+                catch (HttpRequestException error) when (DockerService.IsNotActiveSwarmManagerError(error))
                 {
                     continue;
                 }
 
-                var swarm = await session.Docker.GetSwarmAsync(stoppingToken);
                 if (!await enrollmentStore.OwnsSwarmAsync(session.ClusterId, swarm.Id, stoppingToken))
                 {
                     continue;

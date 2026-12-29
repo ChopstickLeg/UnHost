@@ -41,6 +41,8 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
             application.HasIndex(x => x.RegistryCredentialId);
             application.HasIndex(x => x.PreviousRegistryCredentialId);
             application.HasIndex(x => x.PendingRegistryCredentialId);
+            application.HasIndex(x => new { x.SwarmId, x.IntentId });
+            application.HasIndex(x => new { x.SwarmId, x.ServiceId });
         });
 
         modelBuilder.Entity<SwarmRestart>(restart =>

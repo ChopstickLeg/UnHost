@@ -35,6 +35,16 @@ public static class SqliteMigrations
         var options = new SqliteConnectionStringBuilder(connectionString) { ForeignKeys = false, Pooling = false };
         using var connection = new SqliteConnection(options.ConnectionString);
         connection.Open();
+
+        // Enable WAL mode once at startup (outside any transaction) with FULL durability so
+        // concurrent HTTP reads never block behind writers and committed control-plane ownership
+        // records survive sudden power loss.
+        using (var pragma = connection.CreateCommand())
+        {
+            pragma.CommandText = "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;";
+            pragma.ExecuteNonQuery();
+        }
+
         using var transaction = connection.BeginTransaction(deferred: false);
         using var command = connection.CreateCommand();
 

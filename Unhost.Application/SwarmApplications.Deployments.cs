@@ -222,6 +222,7 @@ public sealed partial class SwarmApplications
                 application.PendingExpectsRollout = willRollout;
                 application.PendingExpiresAt = DateTimeOffset.UtcNow.AddMinutes(2).ToUnixTimeMilliseconds();
                 await store.SaveAsync(cancellation);
+                gate.MarkApplicationsDirty();
                 prePersistedPending = true;
             }
 
@@ -312,6 +313,8 @@ public sealed partial class SwarmApplications
                 application.PendingExpectsRollout = false;
                 application.PendingExpiresAt = null;
                 await store.SaveAsync(CancellationToken.None);
+                if (nextPrevious is not null)
+                    gate.MarkApplicationsDirty();
 
                 if (nextPrevious is null || service.UpdateStatus?.StartedAt is null)
                     gate.UpdateBaselines.TryRemove((swarm, service.Id), out _);
@@ -347,10 +350,16 @@ public sealed partial class SwarmApplications
         if (!await deploymentStore.HasActiveAsync(cancellation))
             return;
 
-        if ((await docker.GetInfoAsync(cancellation)).Swarm is not { LocalNodeState: "active", ControlAvailable: true })
+        DockerSwarmResponse swarm;
+        try
+        {
+            swarm = await docker.GetSwarmAsync(cancellation);
+        }
+        catch (HttpRequestException error) when (DockerService.IsNotActiveSwarmManagerError(error))
+        {
             return;
+        }
 
-        var swarm = await docker.GetSwarmAsync(cancellation);
         if (expectedSwarmId is not null && !string.Equals(swarm.Id, expectedSwarmId, StringComparison.Ordinal))
             return;
 
@@ -736,6 +745,7 @@ public sealed partial class SwarmApplications
             deployment.FinishedAt = now;
             deployment.RecoveryStartedAt = now;
             await deploymentStore.SaveAsync(CancellationToken.None);
+            gate.MarkDeploymentsDirty();
             return;
         }
 
@@ -970,6 +980,9 @@ public sealed partial class SwarmApplications
                 : null;
             deployment.RecoveryStartedAt = now;
             await deploymentStore.SaveAsync(CancellationToken.None);
+            gate.MarkDeploymentsDirty();
+            if (prePersistedPending || prePersistedHold)
+                gate.MarkApplicationsDirty();
 
             try
             {
@@ -1043,6 +1056,8 @@ public sealed partial class SwarmApplications
                 application.PendingExpectsRollout = false;
                 application.PendingExpiresAt = null;
                 await store.SaveAsync(CancellationToken.None);
+                if (nextPrevious is not null)
+                    gate.MarkApplicationsDirty();
 
                 if (nextPrevious is null || live.UpdateStatus?.StartedAt is null)
                     gate.UpdateBaselines.TryRemove((swarm, live.Id), out _);
@@ -1262,21 +1277,22 @@ public sealed partial class SwarmApplications
         throw new ApplicationProblem(404, "The application was not found in this Swarm cluster.");
     }
 
-    private async Task TryPromoteReadyDeploymentOnReadAsync(
+    private async Task<bool> TryPromoteReadyDeploymentOnReadAsync(
         string swarm,
         SwarmApplication application,
         DockerServiceListItem live,
         CancellationToken cancellation,
         DockerSwarmTask[]? preloadedTasks = null,
         IReadOnlyDictionary<string, DockerSecret>? preloadedSecrets = null,
-        bool alreadyHoldsSwarmGate = false)
+        bool alreadyHoldsSwarmGate = false,
+        bool knownActive = false)
     {
         if (deploymentStore is null)
-            return;
+            return false;
 
         // Fast-path check before acquiring swarmGate so steady-state reads have zero lock contention.
-        if (!await deploymentStore.HasActiveForApplicationAsync(swarm, application.Name, cancellation))
-            return;
+        if (!knownActive && !await deploymentStore.HasActiveForApplicationAsync(swarm, application.Name, cancellation))
+            return false;
 
         var swarmGate = gate.ForSwarm(swarm);
         if (!alreadyHoldsSwarmGate)
@@ -1285,21 +1301,21 @@ public sealed partial class SwarmApplications
         {
             var activeList = await deploymentStore.ListActiveForApplicationAsync(swarm, application.Name, cancellation);
             if (activeList.Length == 0)
-                return;
+                return false;
 
             var latest = activeList[^1];
             if (latest.Status != "deploying")
-                return;
+                return false;
 
             var snapshot = DeploymentSnapshots.Deserialize(latest.SpecSnapshotJson);
             if (snapshot is null)
-                return;
+                return false;
 
             var effectiveLive = alreadyHoldsSwarmGate
                 ? live
                 : await docker.InspectIfPresentAsync(live.Id, cancellation);
             if (effectiveLive is null || !IsOwned(application, effectiveLive))
-                return;
+                return false;
 
             var tasks = alreadyHoldsSwarmGate && preloadedTasks is not null
                 ? preloadedTasks
@@ -1314,15 +1330,15 @@ public sealed partial class SwarmApplications
                         t.Spec?.ContainerSpec?.Secrets is { Length: > 0 });
                 swarmSecrets = hasSecrets
                     ? await LoadApplicationSecretsAsync(swarm, application.Name, application.IntentId, cancellation)
-                    : new Dictionary<string, DockerSecret>(StringComparer.Ordinal);
+                    : EmptySecretMap;
             }
 
             var isUpdate = latest.PreviousServiceVersion is not null;
             if (isUpdate && effectiveLive.Version?.Index is { } curVer && curVer <= (ulong)latest.PreviousServiceVersion!.Value)
-                return;
+                return false;
 
             if (!DeploymentSnapshots.SpecMatchesSnapshot(effectiveLive.Spec, snapshot, swarmSecrets, checkForceUpdate: isUpdate))
-                return;
+                return false;
 
             var hasStaleUpdateBaseline = isUpdate &&
                 latest.BaselineUpdateStartedAt is { } baselineMs &&
@@ -1330,14 +1346,14 @@ public sealed partial class SwarmApplications
                 effectiveLive.UpdateStatus.StartedAt?.ToUnixTimeMilliseconds() == baselineMs;
             var desiredReplicas = effectiveLive.ServiceStatus?.DesiredTasks ?? effectiveLive.Spec.Mode?.Replicated?.Replicas ?? snapshot.Replicas;
             if (hasStaleUpdateBaseline && desiredReplicas > 0)
-                return;
+                return false;
 
             var effectiveUpdateState = hasStaleUpdateBaseline ? null : effectiveLive.UpdateStatus?.State;
             var allowsRollbackCompleted = string.Equals(latest.Trigger, "rollback", StringComparison.Ordinal);
             if (effectiveUpdateState is "updating" or "paused" or "rollback_started" or "rollback_paused" ||
                 (!allowsRollbackCompleted && effectiveUpdateState == "rollback_completed"))
             {
-                return;
+                return false;
             }
 
             var (convergedSlots, _, allRunningMatch) = EvaluateTasksForSnapshot(
@@ -1345,12 +1361,13 @@ public sealed partial class SwarmApplications
                 relaxedSecrets: false, checkForceUpdate: true,
                 matchLiveStorage: string.Equals(latest.Trigger, "volume_update", StringComparison.Ordinal));
             if (!IsReadyForSnapshot(desiredReplicas, effectiveLive, convergedSlots, allRunningMatch))
-                return;
+                return false;
 
             latest.Status = "succeeded";
             latest.ServiceId ??= effectiveLive.Id;
             latest.FinishedAt = NowMs();
             await deploymentStore.SaveAsync(CancellationToken.None);
+            return true;
         }
         finally
         {
@@ -1548,6 +1565,7 @@ public sealed partial class SwarmApplications
 
         deploymentStore.Add(entity);
         await deploymentStore.SaveAsync(cancellation);
+        gate.MarkDeploymentsDirty();
         return (entity, supersededPriors);
     }
 

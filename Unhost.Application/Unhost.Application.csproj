@@ -17,4 +17,9 @@
     <ProjectReference Include="../Unhost.S3/Unhost.S3.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Unhost.Benchmarks" />
+    <InternalsVisibleTo Include="Unhost.Tests" />
+  </ItemGroup>
+
 </Project>

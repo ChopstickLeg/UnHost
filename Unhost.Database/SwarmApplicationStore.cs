@@ -16,6 +16,18 @@ public sealed class SwarmApplicationStore(UnhostDbContext context) : ISwarmAppli
             application => application.SwarmId == cluster && application.Name == applicationName, cancellation);
     }
 
+    public Task<SwarmApplication?> FindReadOnlyAsync(string swarmId, string name, CancellationToken cancellationToken)
+    {
+        var database = context;
+        var cluster = swarmId;
+        var applicationName = name;
+        var cancellation = cancellationToken;
+        return database.SwarmApplications
+            .AsNoTracking()
+            .SingleOrDefaultAsync(
+                application => application.SwarmId == cluster && application.Name == applicationName, cancellation);
+    }
+
     public Task<SwarmApplication?> FindByServiceIdAsync(
         string swarmId, string serviceId, CancellationToken cancellationToken)
     {
@@ -25,6 +37,19 @@ public sealed class SwarmApplicationStore(UnhostDbContext context) : ISwarmAppli
         var cancellation = cancellationToken;
         return database.SwarmApplications.SingleOrDefaultAsync(
             application => application.SwarmId == cluster && application.ServiceId == id, cancellation);
+    }
+
+    public Task<SwarmApplication?> FindByServiceIdReadOnlyAsync(
+        string swarmId, string serviceId, CancellationToken cancellationToken)
+    {
+        var database = context;
+        var cluster = swarmId;
+        var id = serviceId;
+        var cancellation = cancellationToken;
+        return database.SwarmApplications
+            .AsNoTracking()
+            .SingleOrDefaultAsync(
+                application => application.SwarmId == cluster && application.ServiceId == id, cancellation);
     }
 
     public Task<SwarmApplication?> FindByIntentIdAsync(
@@ -38,12 +63,36 @@ public sealed class SwarmApplicationStore(UnhostDbContext context) : ISwarmAppli
             application => application.SwarmId == cluster && application.IntentId == id, cancellation);
     }
 
+    public Task<SwarmApplication?> FindByIntentIdReadOnlyAsync(
+        string swarmId, string intentId, CancellationToken cancellationToken)
+    {
+        var database = context;
+        var cluster = swarmId;
+        var id = intentId;
+        var cancellation = cancellationToken;
+        return database.SwarmApplications
+            .AsNoTracking()
+            .SingleOrDefaultAsync(
+                application => application.SwarmId == cluster && application.IntentId == id, cancellation);
+    }
+
     public Task<SwarmApplication[]> ListAsync(string swarmId, CancellationToken cancellationToken)
     {
         var database = context;
         var cluster = swarmId;
         var cancellation = cancellationToken;
         return database.SwarmApplications.Where(application => application.SwarmId == cluster)
+            .ToArrayAsync(cancellation);
+    }
+
+    public Task<SwarmApplication[]> ListReadOnlyAsync(string swarmId, CancellationToken cancellationToken)
+    {
+        var database = context;
+        var cluster = swarmId;
+        var cancellation = cancellationToken;
+        return database.SwarmApplications
+            .AsNoTracking()
+            .Where(application => application.SwarmId == cluster)
             .ToArrayAsync(cancellation);
     }
 

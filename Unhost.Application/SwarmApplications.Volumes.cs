@@ -859,10 +859,11 @@ public sealed partial class SwarmApplications
         DockerNodeResponse[]? nodes = null;
         try
         {
-            nodes = await docker.ListNodesAsync(cancellation);
+            nodes = await docker.ReadCache.CoalesceAsync("nodes", docker.ListNodesAsync, cancellation);
         }
         catch (Exception error) when (error is HttpRequestException or JsonException or TimeoutException)
         {
+            docker.ReadCache.InvalidateNodeHostnames();
             nodes = null;
         }
 

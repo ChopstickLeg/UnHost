@@ -18,6 +18,7 @@ public sealed class DockerService : IDisposable
     private volatile string? _apiPrefix;
 
     public string? SocketPath { get; }
+    public DockerReadCache ReadCache { get; } = new();
 
     public DockerService(string socketPath = "/var/run/docker.sock")
         : this(CreateUnixSocketHandler(socketPath))
@@ -231,7 +232,9 @@ public sealed class DockerService : IDisposable
             Content = JsonContent.Create(new DockerVolumeCreateRequest(name, labels, driver),
                 Json.DockerVolumeCreateRequest)
         };
-        return await SendAsync(message, Json.DockerVolume, cancellationToken);
+        var created = await SendAsync(message, Json.DockerVolume, cancellationToken);
+        ReadCache.NotifyMutation();
+        return created;
     }
 
     public async Task RemoveVolumeAsync(string name, bool force = false, CancellationToken cancellationToken = default)
@@ -242,10 +245,11 @@ public sealed class DockerService : IDisposable
         {
             using var response = await _http.DeleteAsync($"{prefix}/volumes/{Uri.EscapeDataString(name)}{suffix}", cancellationToken);
             await EnsureSuccessAsync(response, cancellationToken);
+            ReadCache.NotifyMutation();
         }
-        catch (HttpRequestException)
+        catch (HttpRequestException error)
         {
-            _apiPrefix = null;
+            ResetPrefixIfTransportOrServerFailure(error);
             throw;
         }
     }
@@ -256,6 +260,21 @@ public sealed class DockerService : IDisposable
         return !string.IsNullOrWhiteSpace(swarm.Id)
             ? swarm
             : throw new JsonException("Docker returned a Swarm without an ID.");
+    }
+
+    public Task<DockerSwarmResponse> GetSwarmCoalescedAsync(CancellationToken cancellationToken = default) =>
+        ReadCache.CoalesceAsync("swarm", GetSwarmAsync, cancellationToken);
+
+    public static bool IsNotActiveSwarmManagerError(HttpRequestException error)
+    {
+        if (error.StatusCode is not (HttpStatusCode.ServiceUnavailable or HttpStatusCode.NotAcceptable))
+            return false;
+
+        var message = error.Message;
+        return message.Contains("not a swarm manager", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("not part of a swarm", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("needs to be unlocked", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains("swarm is encrypted", StringComparison.OrdinalIgnoreCase);
     }
 
     public async Task<DockerNodeResponse[]> ListNodesAsync(CancellationToken cancellationToken = default)
@@ -278,7 +297,9 @@ public sealed class DockerService : IDisposable
         {
             Content = JsonContent.Create(request, Json.DockerSwarmInitRequest)
         };
-        return await SendAsync(message, Json.String, cancellationToken);
+        var result = await SendAsync(message, Json.String, cancellationToken);
+        ReadCache.ClearAll();
+        return result;
     }
 
     public async Task<DockerDistributionInspectResponse> InspectDistributionAsync(
@@ -352,10 +373,11 @@ public sealed class DockerService : IDisposable
         {
             using var response = await _http.DeleteAsync($"{prefix}/services/{Uri.EscapeDataString(id)}", cancellationToken);
             await EnsureSuccessAsync(response, cancellationToken);
+            ReadCache.NotifyMutation();
         }
-        catch (HttpRequestException)
+        catch (HttpRequestException error)
         {
-            _apiPrefix = null;
+            ResetPrefixIfTransportOrServerFailure(error);
             throw;
         }
     }
@@ -395,13 +417,15 @@ public sealed class DockerService : IDisposable
 
             var created = await response.Content.ReadFromJsonAsync(Json.DockerSecretCreateResponse, cancellationToken)
                 ?? throw new JsonException("Docker returned an empty Swarm secret creation response.");
-            return !string.IsNullOrWhiteSpace(created.Id)
-                ? created
-                : throw new JsonException("Docker created a secret without returning its ID.");
+            if (string.IsNullOrWhiteSpace(created.Id))
+                throw new JsonException("Docker created a secret without returning its ID.");
+
+            ReadCache.NotifyMutation();
+            return created;
         }
         catch (HttpRequestException error)
         {
-            _apiPrefix = null;
+            ResetPrefixIfTransportOrServerFailure(error);
             throw new HttpRequestException(
                 ControlledSecretCreateErrorMessage(error.StatusCode), null, error.StatusCode);
         }
@@ -427,10 +451,12 @@ public sealed class DockerService : IDisposable
         {
             using var response = await _http.DeleteAsync($"{prefix}/secrets/{Uri.EscapeDataString(id)}", cancellationToken);
             await EnsureSuccessAsync(response, cancellationToken);
+            ReadCache.EvictSecret(id);
+            ReadCache.NotifyMutation();
         }
-        catch (HttpRequestException)
+        catch (HttpRequestException error)
         {
-            _apiPrefix = null;
+            ResetPrefixIfTransportOrServerFailure(error);
             throw;
         }
     }
@@ -463,9 +489,11 @@ public sealed class DockerService : IDisposable
     {
         using var message = CreateServiceSpecMessage("/services/create", request, registryAuth);
         var service = await SendAsync(message, Json.DockerServiceCreateResponse, cancellationToken, _registryHttp);
-        return !string.IsNullOrWhiteSpace(service.Id)
-            ? service
-            : throw new JsonException("Docker created a service without returning its ID.");
+        if (string.IsNullOrWhiteSpace(service.Id))
+            throw new JsonException("Docker created a service without returning its ID.");
+
+        ReadCache.NotifyMutation();
+        return service;
     }
 
     public async Task<HttpResponseMessage> OpenServiceLogsAsync(
@@ -476,11 +504,17 @@ public sealed class DockerService : IDisposable
             $"{prefix}/services/{Uri.EscapeDataString(id)}/logs?stdout=true&stderr=true&follow={(follow ? "true" : "false")}&tail={tail}");
         try
         {
-            return await _http.GetAsync(path, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            var response = await _http.GetAsync(path, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            if (!response.IsSuccessStatusCode &&
+                (response.StatusCode == HttpStatusCode.BadRequest || (int)response.StatusCode >= 500))
+            {
+                _apiPrefix = null;
+            }
+            return response;
         }
-        catch (HttpRequestException)
+        catch (HttpRequestException error)
         {
-            _apiPrefix = null;
+            ResetPrefixIfTransportOrServerFailure(error);
             throw;
         }
     }
@@ -502,7 +536,9 @@ public sealed class DockerService : IDisposable
         }
 
         using var message = CreateServiceSpecMessage(path, request, registryAuth);
-        return await SendAsync(message, Json.DockerServiceUpdateResponse, cancellationToken, _registryHttp);
+        var updated = await SendAsync(message, Json.DockerServiceUpdateResponse, cancellationToken, _registryHttp);
+        ReadCache.NotifyMutation();
+        return updated;
     }
 
     public static bool IsUpdateOutOfSequence(HttpRequestException error) =>
@@ -528,8 +564,20 @@ public sealed class DockerService : IDisposable
 
     public void Dispose()
     {
+        ReadCache.ClearAll();
         _registryHttp.Dispose();
         _http.Dispose();
+    }
+
+    private void ResetPrefixIfTransportOrServerFailure(HttpRequestException error)
+    {
+        // Reset the negotiated Engine API prefix on transport errors, 5xx failures, or HTTP 400
+        // (which Docker returns when a replaced/downgraded daemon rejects the cached API version).
+        // Preserve the prefix across routine 404/409 responses so missing resources don't force /version.
+        if (error.StatusCode is null or HttpStatusCode.BadRequest || (int)error.StatusCode >= 500)
+        {
+            _apiPrefix = null;
+        }
     }
 
     private async Task<T> GetAsync<T>(
@@ -542,14 +590,30 @@ public sealed class DockerService : IDisposable
     private async Task<T> SendAsync<T>(
         HttpRequestMessage request, JsonTypeInfo<T> type, CancellationToken cancellationToken, HttpClient? client = null)
     {
+        var http = client ?? _http;
         var prefix = await GetApiPrefixAsync(cancellationToken);
         request.RequestUri = new Uri(prefix + request.RequestUri, UriKind.Relative);
+
+        // ResponseHeadersRead ends HttpClient.Timeout at response headers, so apply a linked
+        // deadline across both SendAsync and streaming body deserialization.
+        using var timeoutCts = http.Timeout != Timeout.InfiniteTimeSpan
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : null;
+        timeoutCts?.CancelAfter(http.Timeout);
+        var effectiveToken = timeoutCts?.Token ?? cancellationToken;
+
         try
         {
-            using var response = await (client ?? _http).SendAsync(request, cancellationToken);
-            return await ReadAsync(response, type, cancellationToken);
+            using var response = await http.SendAsync(
+                request, HttpCompletionOption.ResponseHeadersRead, effectiveToken);
+            return await ReadAsync(response, type, effectiveToken);
         }
-        catch (Exception error) when (error is HttpRequestException or OperationCanceledException)
+        catch (HttpRequestException error)
+        {
+            ResetPrefixIfTransportOrServerFailure(error);
+            throw;
+        }
+        catch (OperationCanceledException)
         {
             _apiPrefix = null;
             throw;

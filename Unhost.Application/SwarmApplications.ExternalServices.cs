@@ -29,7 +29,7 @@ public sealed partial class SwarmApplications
         task.Status?.State is "new" or "allocated" or "pending" or "assigned" or "accepted" or "preparing" or "ready" or "starting" or "running"
         || string.Equals(task.DesiredState, "running", StringComparison.Ordinal);
 
-    private static ServiceTaskResponse[] DescribeTasks(DockerSwarmTask[] tasks, DockerNodeResponse[]? nodes)
+    internal static ServiceTaskResponse[] DescribeTasks(DockerSwarmTask[] tasks, DockerNodeResponse[]? nodes)
     {
         if (tasks.Length == 0)
             return [];
@@ -45,55 +45,125 @@ public sealed partial class SwarmApplications
             }
         }
 
-        var active = tasks
-            .Where(IsActiveTask)
-            .OrderBy(task => task.Slot)
-            .ThenByDescending(task => task.CreatedAt ?? task.UpdatedAt)
-            .ThenBy(task => task.Id, StringComparer.Ordinal);
-
-        var inactive = tasks
-            .Where(task => !IsActiveTask(task))
-            .OrderByDescending(task => task.UpdatedAt ?? task.Status?.Timestamp ?? task.CreatedAt)
-            .ThenBy(task => task.Slot)
-            .ThenBy(task => task.Id, StringComparer.Ordinal)
-            .Take(MaxInactiveTasksReturned);
-
-        return active.Concat(inactive)
-            .Select(task =>
-            {
-                string? hostname = null;
-                if (!string.IsNullOrWhiteSpace(task.NodeId) && hostnames is not null)
-                    hostnames.TryGetValue(task.NodeId, out hostname);
-
-                return new ServiceTaskResponse(
-                    task.Id,
-                    task.Slot > 0 ? task.Slot : null,
-                    string.IsNullOrWhiteSpace(task.NodeId) ? null : task.NodeId,
-                    hostname,
-                    task.DesiredState,
-                    task.Status?.State,
-                    string.IsNullOrWhiteSpace(task.Status?.Message) ? null : task.Status.Message,
-                    string.IsNullOrWhiteSpace(task.Status?.Err) ? null : task.Status.Err,
-                    task.Spec?.ContainerSpec?.Image,
-                    task.CreatedAt,
-                    task.UpdatedAt ?? task.Status?.Timestamp);
-            })
-            .ToArray();
+        return DescribeTasks(tasks, hostnames);
     }
 
-    private async Task<DockerNodeResponse[]?> TryLoadNodesForTasksAsync(
-        DockerNodeResponse[]? existingNodes, DockerSwarmTask[] tasks, CancellationToken cancellation)
+    internal static ServiceTaskResponse[] DescribeTasks(
+        DockerSwarmTask[] tasks,
+        IReadOnlyDictionary<string, string>? hostnames)
     {
-        if (existingNodes is not null || !tasks.Any(task => !string.IsNullOrWhiteSpace(task.NodeId)))
-            return existingNodes;
+        if (tasks.Length == 0)
+            return [];
+
+        var active = new List<DockerSwarmTask>(tasks.Length);
+        List<DockerSwarmTask>? inactive = null;
+        for (var i = 0; i < tasks.Length; i++)
+        {
+            var task = tasks[i];
+            if (IsActiveTask(task))
+                active.Add(task);
+            else
+                (inactive ??= []).Add(task);
+        }
+
+        if (active.Count > 1)
+        {
+            active.Sort(static (a, b) =>
+            {
+                var cmp = a.Slot.CompareTo(b.Slot);
+                if (cmp != 0) return cmp;
+                cmp = Nullable.Compare(b.CreatedAt ?? b.UpdatedAt, a.CreatedAt ?? a.UpdatedAt);
+                return cmp != 0 ? cmp : string.CompareOrdinal(a.Id, b.Id);
+            });
+        }
+
+        var inactiveCount = 0;
+        if (inactive is { Count: > 0 })
+        {
+            if (inactive.Count > 1)
+            {
+                inactive.Sort(static (a, b) =>
+                {
+                    var cmp = Nullable.Compare(
+                        b.UpdatedAt ?? b.Status?.Timestamp ?? b.CreatedAt,
+                        a.UpdatedAt ?? a.Status?.Timestamp ?? a.CreatedAt);
+                    if (cmp != 0) return cmp;
+                    cmp = a.Slot.CompareTo(b.Slot);
+                    return cmp != 0 ? cmp : string.CompareOrdinal(a.Id, b.Id);
+                });
+            }
+            inactiveCount = Math.Min(inactive.Count, MaxInactiveTasksReturned);
+        }
+
+        var result = new ServiceTaskResponse[active.Count + inactiveCount];
+        var index = 0;
+        for (var i = 0; i < active.Count; i++)
+            result[index++] = MapTaskResponse(active[i], hostnames);
+        if (inactive is not null)
+        {
+            for (var i = 0; i < inactiveCount; i++)
+                result[index++] = MapTaskResponse(inactive[i], hostnames);
+        }
+
+        return result;
+    }
+
+    private static ServiceTaskResponse MapTaskResponse(
+        DockerSwarmTask task,
+        IReadOnlyDictionary<string, string>? hostnames)
+    {
+        string? hostname = null;
+        if (!string.IsNullOrWhiteSpace(task.NodeId) && hostnames is not null)
+            hostnames.TryGetValue(task.NodeId, out hostname);
+
+        return new ServiceTaskResponse(
+            task.Id,
+            task.Slot > 0 ? task.Slot : null,
+            string.IsNullOrWhiteSpace(task.NodeId) ? null : task.NodeId,
+            hostname,
+            task.DesiredState,
+            task.Status?.State,
+            string.IsNullOrWhiteSpace(task.Status?.Message) ? null : task.Status.Message,
+            string.IsNullOrWhiteSpace(task.Status?.Err) ? null : task.Status.Err,
+            task.Spec?.ContainerSpec?.Image,
+            task.CreatedAt,
+            task.UpdatedAt ?? task.Status?.Timestamp);
+    }
+
+    private async Task<IReadOnlyDictionary<string, string>?> TryLoadNodeHostnamesForTasksAsync(
+        string swarm,
+        DockerNodeResponse[]? existingNodes,
+        DockerSwarmTask[] tasks,
+        CancellationToken cancellation)
+    {
+        var hasNodeId = false;
+        for (var i = 0; i < tasks.Length; i++)
+        {
+            if (!string.IsNullOrWhiteSpace(tasks[i].NodeId))
+            {
+                hasNodeId = true;
+                break;
+            }
+        }
+
+        if (!hasNodeId)
+            return null;
+
+        if (existingNodes is not null)
+            return docker.ReadCache.CacheNodeHostnames(swarm, existingNodes);
+
+        if (docker.ReadCache.TryGetNodeHostnames(swarm, tasks, out var cachedHostnames))
+            return cachedHostnames;
 
         try
         {
-            return await docker.ListNodesAsync(cancellation);
+            var nodes = await docker.ReadCache.CoalesceAsync("nodes", docker.ListNodesAsync, cancellation);
+            return docker.ReadCache.CacheNodeHostnames(swarm, nodes);
         }
         catch (Exception error) when (!cancellation.IsCancellationRequested &&
             error is HttpRequestException or JsonException or TimeoutException or OperationCanceledException)
         {
+            docker.ReadCache.InvalidateNodeHostnames();
             return null;
         }
     }

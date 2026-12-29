@@ -53,8 +53,9 @@ public static class Docker
         {
             var http = context.HttpContext;
             var manager = http.RequestServices.GetRequiredService<SwarmApplications>();
+            var isReadOnly = HttpMethods.IsGet(http.Request.Method) || HttpMethods.IsHead(http.Request.Method);
             http.Items[typeof(SwarmApplications)] = await manager.CheckClusterAsync(
-                http.Request.Query["swarmId"], http.RequestAborted);
+                http.Request.Query["swarmId"], http.RequestAborted, coalesce: isReadOnly);
             return await next(context);
         });
         applications.MapGet("/services", GetServices);

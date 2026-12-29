@@ -1,5 +1,8 @@
+using System.Diagnostics;
 using Unhost.API.Agents;
 using Unhost.Application;
+using Unhost.Docker;
+using Unhost.Docker.Models;
 
 namespace Unhost.API.Endpoints;
 
@@ -7,19 +10,32 @@ internal sealed class DeploymentRolloutMonitor(
     IServiceScopeFactory scopes,
     AgentSessionRegistry sessions,
     DeploymentTrackingOptions options,
+    ApplicationMutationGate gate,
     ILogger<DeploymentRolloutMonitor> logger) : BackgroundService
 {
+    private static readonly long FallbackSweepIntervalTicks = TimeSpan.FromSeconds(60).Ticks;
+    private long _lastSweepStopwatchTicks;
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         using var timer = new PeriodicTimer(options.PollInterval);
         while (await timer.WaitForNextTickAsync(stoppingToken))
         {
+            var now = Stopwatch.GetTimestamp();
+            var fallbackDue = _lastSweepStopwatchTicks == 0 ||
+                Stopwatch.GetElapsedTime(_lastSweepStopwatchTicks, now).Ticks >= FallbackSweepIntervalTicks;
+            if (!gate.HasDirtyDeployments && !fallbackDue)
+                continue;
+
             await ReconcileOnceAsync(stoppingToken);
         }
     }
 
     internal async Task ReconcileOnceAsync(CancellationToken stoppingToken)
     {
+        var epoch = gate.CaptureDeploymentsEpoch();
+        _lastSweepStopwatchTicks = Stopwatch.GetTimestamp();
+
         string?[] activeClusters;
         try
         {
@@ -38,7 +54,10 @@ internal sealed class DeploymentRolloutMonitor(
         }
 
         if (activeClusters.Length == 0)
+        {
+            gate.MarkDeploymentsClean(epoch);
             return;
+        }
 
         var hasLocal = false;
         HashSet<string>? remoteClusterIds = null;
@@ -97,17 +116,21 @@ internal sealed class DeploymentRolloutMonitor(
                 var enrollmentStore = scope.ServiceProvider.GetRequiredService<IAgentEnrollmentStore>();
                 var swarmStore = scope.ServiceProvider.GetRequiredService<ILocalSwarmStore>();
                 var appStore = scope.ServiceProvider.GetRequiredService<ISwarmApplicationStore>();
-                var gate = scope.ServiceProvider.GetRequiredService<ApplicationMutationGate>();
                 var registries = scope.ServiceProvider.GetRequiredService<RegistryCredentials>();
                 var gitBuildStore = scope.ServiceProvider.GetRequiredService<IGitBuildStore>();
                 var coordinator = scope.ServiceProvider.GetRequiredService<GitBuildCoordinator>();
                 var volumeStore = scope.ServiceProvider.GetRequiredService<ISwarmVolumeStore>();
 
-                var info = await session.Docker.GetInfoAsync(stoppingToken);
-                if (info.Swarm is not { LocalNodeState: "active", ControlAvailable: true })
+                DockerSwarmResponse swarm;
+                try
+                {
+                    swarm = await session.Docker.GetSwarmAsync(stoppingToken);
+                }
+                catch (HttpRequestException error) when (DockerService.IsNotActiveSwarmManagerError(error))
+                {
                     continue;
+                }
 
-                var swarm = await session.Docker.GetSwarmAsync(stoppingToken);
                 if (!await enrollmentStore.OwnsSwarmAsync(session.ClusterId, swarm.Id, stoppingToken))
                     continue;
 

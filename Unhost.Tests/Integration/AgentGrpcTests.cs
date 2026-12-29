@@ -902,7 +902,7 @@ public sealed class AgentGrpcTests
     private static HttpResponseMessage JsonResponse(string json) =>
         new(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
 
-    private static AgentRunner CreateRunner(
+    internal static AgentRunner CreateRunner(
         TestGrpcControlPlane server,
         string dataDir,
         string? token,
@@ -939,7 +939,7 @@ public sealed class AgentGrpcTests
             Task.FromResult(responder(request));
     }
 
-    private sealed class TestGrpcControlPlane : IAsyncDisposable
+    internal sealed class TestGrpcControlPlane : IAsyncDisposable
     {
         private readonly WebApplication _app;
         private readonly TempDirectory _dataDir;
