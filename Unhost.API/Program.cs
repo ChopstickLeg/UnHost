@@ -24,9 +24,17 @@ ControlPlaneBackupApplier.ApplyPendingRestoreIfPresent(dataDirectory);
 
 var extraGrpcHostnames = (builder.Configuration["UnHost:AgentGrpcHostnames"] ?? string.Empty)
     .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-var agentCa = new AgentCertificateAuthority(dataDirectory, extraGrpcHostnames);
+var agentPkiOptions = new AgentPkiOptions
+{
+    RotationCheckInterval = int.TryParse(builder.Configuration["UnHost:AgentPki:CheckIntervalSeconds"], out var checkSec) && checkSec > 0
+        ? TimeSpan.FromSeconds(checkSec)
+        : TimeSpan.FromHours(24)
+};
+var agentCa = new AgentCertificateAuthority(dataDirectory, extraGrpcHostnames, agentPkiOptions);
+builder.Services.AddSingleton(agentPkiOptions);
 builder.Services.AddSingleton(agentCa);
 builder.Services.AddSingleton<AgentSessionRegistry>();
+builder.Services.AddSingleton<AgentPkiCoordinator>();
 builder.Services.AddGrpc(options =>
 {
     options.MaxReceiveMessageSize = 16 * 1024 * 1024;
@@ -75,11 +83,7 @@ if (configuredAgentGrpcPort is { } agentGrpcPort)
             listen.Protocols = HttpProtocols.Http2;
             listen.UseHttps(https =>
             {
-                https.ServerCertificate = agentCa.ServerCertificate;
-                https.OnAuthenticate = (_, sslOptions) =>
-                {
-                    sslOptions.ServerCertificateContext = agentCa.ServerCertificateContext;
-                };
+                https.ServerCertificateSelector = (_, _) => agentCa.ServerCertificate;
                 https.ClientCertificateMode = ClientCertificateMode.AllowCertificate;
                 // Validate client certificates explicitly against AgentCertificateAuthority in Connect() / Renew()
                 // so Enroll() works without a client cert and Connect() returns clear gRPC status codes.
@@ -138,7 +142,10 @@ builder.Services.AddSingleton<IGitSecretProtector, DataProtectionGitSecretProtec
 builder.Services.AddSingleton<IBackupSecretProtector, DataProtectionBackupSecretProtector>();
 builder.Services.AddSingleton<IS3BackupStorage, AwsS3BackupStorage>();
 builder.Services.AddSingleton<IControlPlaneBackupArchive>(sp =>
-    new ControlPlaneBackupEngine(dataDirectory, sp.GetRequiredService<ApplicationMutationGate>()));
+    new ControlPlaneBackupEngine(
+        dataDirectory,
+        sp.GetRequiredService<ApplicationMutationGate>(),
+        sp.GetRequiredService<AgentCertificateAuthority>()));
 builder.Services.AddSingleton<IBackupRestartTrigger, BackupRestartTrigger>();
 builder.Services.AddSingleton<IGitRepositoryCloner, ProcessGitRepositoryCloner>();
 builder.Services.AddSingleton<ISwarmApplicationsResolver, SwarmApplicationsResolver>();
@@ -210,6 +217,7 @@ builder.Services.AddScoped(sp => new SwarmApplications(
 builder.Services.AddSingleton<ApplicationMutationGate>();
 builder.Services.AddHostedService<SwarmApplicationReconciler>();
 builder.Services.AddHostedService<DeploymentRolloutMonitor>();
+builder.Services.AddHostedService<AgentPkiRotationService>();
 
 // Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
 builder.Services.AddOpenApi();

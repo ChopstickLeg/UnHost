@@ -9,7 +9,9 @@ public sealed class AgentControlGrpcService(
     AgentCertificateAuthority ca,
     IServiceScopeFactory scopeFactory,
     AgentSessionRegistry sessions,
-    ILogger<AgentControlGrpcService> logger) : AgentControl.AgentControlBase
+    ILogger<AgentControlGrpcService> logger,
+    AgentPkiCoordinator? pkiCoordinator = null,
+    ApplicationMutationGate? mutationGate = null) : AgentControl.AgentControlBase
 {
     public override async Task<EnrollResponse> Enroll(EnrollRequest request, ServerCallContext context)
     {
@@ -33,18 +35,33 @@ public sealed class AgentControlGrpcService(
             throw new RpcException(new Status(StatusCode.Unauthenticated, consumed.FailureReason));
         }
 
-        var signed = ca.SignValidatedCsr(parsedCsr, consumed.ClusterId);
+        SignedAgentCertificate signed;
+        AgentPkiSnapshot snapshot;
+        if (mutationGate is not null) await mutationGate.AgentPkiGate.WaitAsync(CancellationToken.None);
+        try
+        {
+            signed = ca.SignValidatedCsr(parsedCsr, consumed.ClusterId);
+            snapshot = ca.GetSnapshot();
 
-        // Use CancellationToken.None once the single-use token is consumed so a client disconnect
-        // cannot burn the token without persisting the enrollment record.
-        await enrollmentStore.RecordEnrollmentAsync(
-            consumed.ClusterId,
-            request.Hostname ?? string.Empty,
-            request.AgentVersion ?? string.Empty,
-            signed.SerialNumber,
-            signed.ExpiresAt,
-            consumed.Label,
-            CancellationToken.None);
+            // Use CancellationToken.None once the single-use token is consumed so a client disconnect
+            // cannot burn the token without persisting the enrollment record.
+            // Do NOT pre-populate TrustedCaFingerprints here: only confirm trust from HelloNotice or TrustBundleAck
+            // so legacy agents that ignore ca_bundle_pem are never falsely treated as staged-CA ready.
+            await enrollmentStore.RecordEnrollmentAsync(
+                consumed.ClusterId,
+                request.Hostname ?? string.Empty,
+                request.AgentVersion ?? string.Empty,
+                signed.SerialNumber,
+                signed.ExpiresAt,
+                consumed.Label,
+                CancellationToken.None,
+                certificateIssuerFingerprint: signed.IssuerCaFingerprintSha256,
+                trustedCaFingerprints: null);
+        }
+        finally
+        {
+            mutationGate?.AgentPkiGate.Release();
+        }
 
         logger.LogInformation("Enrolled remote agent for cluster {ClusterId} ({Hostname}, version {Version}).",
             consumed.ClusterId, request.Hostname, request.AgentVersion);
@@ -53,14 +70,15 @@ public sealed class AgentControlGrpcService(
         {
             ClusterId = consumed.ClusterId,
             ClientCertificatePem = ByteString.CopyFromUtf8(signed.CertificatePem),
-            CaCertificatePem = ByteString.CopyFromUtf8(ca.CaCertificatePem)
+            CaCertificatePem = ByteString.CopyFromUtf8(snapshot.ActiveCaCertificatePem),
+            CaBundlePem = ByteString.CopyFromUtf8(snapshot.TrustBundlePem)
         };
     }
 
     public override async Task<EnrollResponse> Renew(RenewRequest request, ServerCallContext context)
     {
         var clientCert = context.GetHttpContext().Connection.ClientCertificate;
-        if (!ca.ValidateClientCertificate(clientCert, out var clusterId, out var error))
+        if (!ca.ValidateClientCertificate(clientCert, out var clusterId, out _, out var error))
         {
             throw new RpcException(new Status(StatusCode.Unauthenticated, error ?? "Invalid client certificate."));
         }
@@ -82,25 +100,38 @@ public sealed class AgentControlGrpcService(
             throw new RpcException(new Status(StatusCode.PermissionDenied, "Agent certificate is no longer active."));
         }
 
-        var signed = ca.SignValidatedCsr(parsedCsr, clusterId);
-        if (!await enrollmentStore.RenewCertificateAsync(
-                clusterId,
-                clientCert.SerialNumber,
-                signed.SerialNumber,
-                signed.ExpiresAt,
-                context.CancellationToken))
+        SignedAgentCertificate signed;
+        AgentPkiSnapshot snapshot;
+        if (mutationGate is not null) await mutationGate.AgentPkiGate.WaitAsync(context.CancellationToken);
+        try
         {
-            throw new RpcException(new Status(StatusCode.PermissionDenied, "Agent certificate was revoked or superseded during renewal."));
-        }
+            signed = ca.SignValidatedCsr(parsedCsr, clusterId);
+            if (!await enrollmentStore.RenewCertificateAsync(
+                    clusterId,
+                    clientCert.SerialNumber,
+                    signed.SerialNumber,
+                    signed.ExpiresAt,
+                    context.CancellationToken,
+                    newIssuerFingerprint: signed.IssuerCaFingerprintSha256))
+            {
+                throw new RpcException(new Status(StatusCode.PermissionDenied, "Agent certificate was revoked or superseded during renewal."));
+            }
 
-        logger.LogInformation("Renewed client certificate for cluster {ClusterId} (expires {ExpiresAt:O}).",
-            clusterId, signed.ExpiresAt);
+            snapshot = ca.GetSnapshot();
+        }
+        finally
+        {
+            mutationGate?.AgentPkiGate.Release();
+        }
+        logger.LogInformation("Renewed client certificate for cluster {ClusterId} (expires {ExpiresAt:O}, issuer={Issuer}).",
+            clusterId, signed.ExpiresAt, signed.IssuerCaFingerprintSha256);
 
         return new EnrollResponse
         {
             ClusterId = clusterId,
             ClientCertificatePem = ByteString.CopyFromUtf8(signed.CertificatePem),
-            CaCertificatePem = ByteString.CopyFromUtf8(ca.CaCertificatePem)
+            CaCertificatePem = ByteString.CopyFromUtf8(snapshot.ActiveCaCertificatePem),
+            CaBundlePem = ByteString.CopyFromUtf8(snapshot.TrustBundlePem)
         };
     }
 
@@ -112,7 +143,7 @@ public sealed class AgentControlGrpcService(
         var httpContext = context.GetHttpContext();
         var clientCert = httpContext.Connection.ClientCertificate;
 
-        if (!ca.ValidateClientCertificate(clientCert, out var clusterId, out var error))
+        if (!ca.ValidateClientCertificate(clientCert, out var clusterId, out var issuerCaFingerprint, out var error))
         {
             throw new RpcException(new Status(StatusCode.Unauthenticated, error ?? "Invalid client certificate."));
         }
@@ -125,12 +156,12 @@ public sealed class AgentControlGrpcService(
         {
             // Serialize certificate activation + session registration with concurrent renewals and revocations
             // so a superseded or revoked credential can never displace an authenticated session.
-            if (!await ActivateCertificateAsync(clusterId, certSerial, context.CancellationToken))
+            if (!await ActivateCertificateAsync(clusterId, certSerial, issuerCaFingerprint, context.CancellationToken))
             {
                 throw new RpcException(new Status(StatusCode.PermissionDenied, "Agent certificate is not active or has been revoked."));
             }
 
-            session = sessions.Register(clusterId, responseStream);
+            session = sessions.Register(clusterId, responseStream, issuerCaFingerprint);
         }
         finally
         {
@@ -153,8 +184,38 @@ public sealed class AgentControlGrpcService(
                     {
                         case AgentMessage.PayloadOneofCase.Hello:
                             session.ApplyHello(message.Hello);
-                            using (var metaScope = scopeFactory.CreateScope())
+                            // Serialize Hello trust-state persistence under clusterLock and verify session ownership
+                            // so a superseded session's delayed Hello can never overwrite a newer session's state.
+                            await clusterLock.WaitAsync(CancellationToken.None);
+                            try
                             {
+                                if (sessions.IsCurrent(clusterId, session))
+                                {
+                                    using var trustScope = scopeFactory.CreateScope();
+                                    var trustStore = trustScope.ServiceProvider.GetRequiredService<IAgentEnrollmentStore>();
+                                    if (message.Hello.TrustedCaFingerprints.Count == 0)
+                                    {
+                                        await trustStore.ClearTrustedCaFingerprintsAsync(
+                                            clusterId,
+                                            CancellationToken.None);
+                                    }
+                                    else
+                                    {
+                                        await trustStore.UpdateTrustedCaFingerprintsAsync(
+                                            clusterId,
+                                            message.Hello.TrustedCaFingerprints,
+                                            CancellationToken.None);
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                clusterLock.Release();
+                            }
+
+                            if (!linkedCts.IsCancellationRequested && sessions.IsCurrent(clusterId, session))
+                            {
+                                using var metaScope = scopeFactory.CreateScope();
                                 var store = metaScope.ServiceProvider.GetRequiredService<IAgentEnrollmentStore>();
                                 await store.UpdateMetadataAsync(
                                     clusterId,
@@ -167,6 +228,13 @@ public sealed class AgentControlGrpcService(
                             logger.LogInformation(
                                 "Remote agent hello for cluster {ClusterId}: host={Hostname}, version={Version}.",
                                 clusterId, message.Hello.Hostname, message.Hello.AgentVersion);
+
+                            // Push any pending trust bundle update or CA-rotation renewal asynchronously
+                            // so we do not block this stream's reader loop waiting for the agent's ack.
+                            if (pkiCoordinator is not null)
+                            {
+                                _ = SyncSessionOnConnectAsync(pkiCoordinator, session, linkedCts.Token);
+                            }
                             break;
 
                         default:
@@ -188,10 +256,41 @@ public sealed class AgentControlGrpcService(
         }
     }
 
-    private async Task<bool> ActivateCertificateAsync(string clusterId, string certSerial, CancellationToken ct)
+    private async Task SyncSessionOnConnectAsync(
+        AgentPkiCoordinator coordinator,
+        AgentSession session,
+        CancellationToken ct)
     {
-        using var scope = scopeFactory.CreateScope();
-        var enrollmentStore = scope.ServiceProvider.GetRequiredService<IAgentEnrollmentStore>();
-        return await enrollmentStore.ActivateCertificateAsync(clusterId, certSerial, ct);
+        try
+        {
+            await coordinator.SyncSessionAsync(session, ct);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException)
+        {
+            // Session ended before sync finished.
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Failed to synchronize CA trust bundle for newly connected cluster {ClusterId}.", session.ClusterId);
+        }
+    }
+
+    private async Task<bool> ActivateCertificateAsync(
+        string clusterId,
+        string certSerial,
+        string issuerCaFingerprint,
+        CancellationToken ct)
+    {
+        if (mutationGate is not null) await mutationGate.AgentPkiGate.WaitAsync(ct);
+        try
+        {
+            using var scope = scopeFactory.CreateScope();
+            var enrollmentStore = scope.ServiceProvider.GetRequiredService<IAgentEnrollmentStore>();
+            return await enrollmentStore.ActivateCertificateAsync(clusterId, certSerial, ct, issuerCaFingerprint);
+        }
+        finally
+        {
+            mutationGate?.AgentPkiGate.Release();
+        }
     }
 }

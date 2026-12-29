@@ -15,7 +15,7 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261228063401_AddBackupLocations";
+    public override string LastMigrationId => "20261229022113_AddAgentPkiTracking";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -502,6 +502,9 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.Property<long>("CertificateExpiresAt")
                     .HasColumnType("INTEGER");
 
+                b.Property<string>("CertificateIssuerFingerprint")
+                    .HasColumnType("TEXT");
+
                 b.Property<string>("CertificateSerial")
                     .IsRequired()
                     .HasColumnType("TEXT");
@@ -523,6 +526,9 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.Property<long?>("PendingCertificateExpiresAt")
                     .HasColumnType("INTEGER");
 
+                b.Property<string>("PendingCertificateIssuerFingerprint")
+                    .HasColumnType("TEXT");
+
                 b.Property<string>("PendingCertificateSerial")
                     .HasColumnType("TEXT");
 
@@ -530,6 +536,9 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                     .HasColumnType("INTEGER");
 
                 b.Property<string>("SwarmId")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("TrustedCaFingerprints")
                     .HasColumnType("TEXT");
 
                 b.HasKey("ClusterId");

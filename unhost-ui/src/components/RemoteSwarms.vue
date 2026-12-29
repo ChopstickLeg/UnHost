@@ -5,6 +5,7 @@ import { Plus } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import { listAgents, ping, removeRevoked, revoke, type Agent } from '@/lib/agents'
 import AgentEnrollment from './AgentEnrollment.vue'
+import AgentPkiPanel from './AgentPkiPanel.vue'
 import ClusterPanel from './LocalClusterPanel.vue'
 
 const agents = ref<Agent[]>([])
@@ -91,6 +92,7 @@ useIntervalFn(refresh, computed(() => waiting.value ? 4000 : 30000))
       </div>
     </div>
     <AgentEnrollment v-if="adding" @close="closeEnrollment" @waiting="waiting = $event" />
+    <AgentPkiPanel />
     <p v-if="listError" role="alert" class="text-sm text-red-300">{{ listError }}</p>
     <p v-else-if="!agents.length && !adding" class="text-sm text-muted-foreground">
       {{ refreshing ? 'Checking agents…' : 'Add a remote swarm to connect an existing manager or initialize a new swarm on a standalone Docker host.' }}

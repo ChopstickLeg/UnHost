@@ -994,6 +994,7 @@ public sealed class AgentGrpcTests
             var connectionString = builder.Services.AddUnhostDatabase(dataDir.Path);
             builder.Services.AddSingleton(ca);
             builder.Services.AddSingleton(sessions);
+            builder.Services.AddSingleton<AgentPkiCoordinator>();
             builder.Services.AddGrpc();
 
             builder.WebHost.ConfigureKestrel(kestrel =>
@@ -1003,11 +1004,7 @@ public sealed class AgentGrpcTests
                     listen.Protocols = HttpProtocols.Http2;
                     listen.UseHttps(https =>
                     {
-                        https.ServerCertificate = ca.ServerCertificate;
-                        https.OnAuthenticate = (_, sslOptions) =>
-                        {
-                            sslOptions.ServerCertificateContext = ca.ServerCertificateContext;
-                        };
+                        https.ServerCertificateSelector = (_, _) => ca.ServerCertificate;
                         https.ClientCertificateMode = ClientCertificateMode.AllowCertificate;
                         https.ClientCertificateValidation = (_, _, _) => true;
                     });

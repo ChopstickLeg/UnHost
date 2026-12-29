@@ -11,8 +11,11 @@ public class RemoteAgent
     public string ImageDigest { get; set; } = string.Empty;
     public string CertificateSerial { get; set; } = string.Empty;
     public long CertificateExpiresAt { get; set; }
+    public string? CertificateIssuerFingerprint { get; set; }
     public string? PendingCertificateSerial { get; set; }
     public long? PendingCertificateExpiresAt { get; set; }
+    public string? PendingCertificateIssuerFingerprint { get; set; }
+    public string? TrustedCaFingerprints { get; set; }
     public long EnrolledAt { get; set; }
     public long? RevokedAt { get; set; }
 }

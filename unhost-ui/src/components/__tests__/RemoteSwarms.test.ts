@@ -21,7 +21,7 @@ it('clears the enrollment secret and targets the newly enrolled agent for swarm 
     .mockResolvedValueOnce(Response.json({ swarmId: 'swarm' }))
     .mockResolvedValueOnce(Response.json({ ...standalone, state: 'manager', imported: true, swarmId: 'swarm' }))
   vi.stubGlobal('fetch', fetchMock)
-  const wrapper = mount(RemoteSwarms, { global: { stubs: { RouterLink: true } } })
+  const wrapper = mount(RemoteSwarms, { global: { stubs: { RouterLink: true, AgentPkiPanel: true } } })
   await flushPromises()
   const click = async (text: string) => {
     await wrapper.findAll('button').find(button => button.text() === text)!.trigger('click')

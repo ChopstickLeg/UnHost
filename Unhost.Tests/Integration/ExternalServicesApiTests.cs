@@ -801,7 +801,7 @@ public sealed class ExternalServicesApiTests
                     listen.Protocols = HttpProtocols.Http2;
                     listen.UseHttps(https =>
                     {
-                        https.ServerCertificate = ca.ServerCertificate;
+                        https.ServerCertificateSelector = (_, _) => ca.ServerCertificate;
                         https.ClientCertificateMode = ClientCertificateMode.AllowCertificate;
                         https.ClientCertificateValidation = (_, _, _) => true;
                     });

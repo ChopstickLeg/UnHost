@@ -13,16 +13,27 @@ public interface IAgentEnrollmentStore
         string certificateSerial,
         DateTimeOffset certificateExpiresAt,
         string? label = null,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        string? certificateIssuerFingerprint = null,
+        IEnumerable<string>? trustedCaFingerprints = null);
     Task<bool> RenewCertificateAsync(
         string clusterId,
         string currentSerial,
         string newSerial,
         DateTimeOffset newExpiresAt,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        string? newIssuerFingerprint = null);
     Task<bool> ActivateCertificateAsync(
         string clusterId,
         string certificateSerial,
+        CancellationToken cancellationToken = default,
+        string? certificateIssuerFingerprint = null);
+    Task UpdateTrustedCaFingerprintsAsync(
+        string clusterId,
+        IEnumerable<string> trustedCaFingerprints,
+        CancellationToken cancellationToken = default);
+    Task ClearTrustedCaFingerprintsAsync(
+        string clusterId,
         CancellationToken cancellationToken = default);
     Task UpdateMetadataAsync(
         string clusterId,

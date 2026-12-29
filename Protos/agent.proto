@@ -30,6 +30,9 @@ message EnrollResponse {
   string cluster_id = 1;
   bytes client_certificate_pem = 2;
   bytes ca_certificate_pem = 3;
+  // Concatenated PEM trust bundle containing all currently trusted root CAs
+  // (active CA first, plus staged next or transitioning previous CA when rotating).
+  bytes ca_bundle_pem = 4;
 }
 
 message ControlMessage {
@@ -45,6 +48,7 @@ message ControlMessage {
     HttpProxyRequest http_proxy = 9;
     ProbeIngressRouteRequest probe_ingress_route = 10;
     HelloAck hello_ack = 11;
+    UpdateTrustBundleRequest update_trust_bundle = 12;
   }
 }
 
@@ -64,6 +68,7 @@ message AgentMessage {
     bool logs_ended = 11;
     HttpProxyResponse http_proxy = 12;
     ProbeIngressRouteResponse probe_ingress_route = 13;
+    TrustBundleAck trust_bundle_ack = 14;
   }
 }
 
@@ -72,6 +77,17 @@ message HelloNotice {
   string agent_version = 2;
   string image_digest = 3;
   string hostname = 4;
+  repeated string trusted_ca_fingerprints = 5;
+}
+
+message UpdateTrustBundleRequest {
+  bytes ca_bundle_pem = 1;
+  bool renew_client_certificate = 2;
+}
+
+message TrustBundleAck {
+  repeated string trusted_ca_fingerprints = 1;
+  bool renewal_scheduled = 2;
 }
 
 message HelloAck {
