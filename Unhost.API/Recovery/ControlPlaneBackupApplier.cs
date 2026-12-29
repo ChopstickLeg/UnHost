@@ -150,6 +150,7 @@ public static partial class ControlPlaneBackupApplier
             ReplaceDirectoryFromSourceDurable(dataDirectory, stagedPki, livePki, "pki");
             RestrictDirectoryAndContents(livePki, restrictAllFiles: false);
             RestrictFileMode(Path.Combine(livePki, "ca.key"));
+            RestrictFileMode(Path.Combine(livePki, "ca-next.key"));
             RestrictFileMode(Path.Combine(livePki, "server.pem"));
             SyncDirectory(livePki);
 
@@ -301,6 +302,7 @@ public static partial class ControlPlaneBackupApplier
             ReplaceDirectoryFromSourceDurable(dataDirectory, backupPki, livePki, "rb-pki");
             RestrictDirectoryAndContents(livePki, restrictAllFiles: false);
             RestrictFileMode(Path.Combine(livePki, "ca.key"));
+            RestrictFileMode(Path.Combine(livePki, "ca-next.key"));
             RestrictFileMode(Path.Combine(livePki, "server.pem"));
             SyncDirectory(livePki);
         }

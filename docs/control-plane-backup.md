@@ -12,7 +12,7 @@ Every encrypted UnHost backup archive (`.uhbk`) captures a consistent snapshot o
    - Managed applications, deployment history, node-local volume tracking, and Git build sources (`SwarmApplications`, `ApplicationDeployments`, `SwarmVolumes`, `ApplicationGitSources`, `GitBuilds`)
    - Encrypted connection credentials (`RegistryCredentials`, `ApplicationGitSources.EncryptedToken`, and saved S3 `BackupLocations`)
 2. **Credential encryption keys (`DataProtection-Keys/*.xml`)** — the ASP.NET Core Data Protection keys required to decrypt saved registry credentials, Git personal access tokens, S3 backup location secrets, and session cookies.
-3. **Agent mTLS PKI (`agent-pki/`)** — `ca.crt`, `ca.key`, `server.pem`, and `server.sans`. Restoring the original CA allows enrolled remote `Unhost.Agent` instances to reconnect automatically without re-enrolling.
+3. **Agent mTLS PKI (`agent-pki/`)** — `ca.crt`, `ca.key`, `server.pem`, `server.sans`, and any in-progress CA rotation files (`ca-next.crt`, `ca-next.key`, `ca-prev.crt`). Restoring the original CA allows enrolled remote `Unhost.Agent` instances to reconnect automatically without re-enrolling, even if a backup was taken mid-rotation.
 4. **Integrity manifest (`manifest.json`)** — records format version, UTC creation timestamp, applied database migrations, and SHA-256 checksums for every archived file.
 
 The following workload state lives on your Swarm nodes rather than inside the control-plane backup:

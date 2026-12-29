@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Data.Sqlite;
+using Unhost.API.Agents;
 using Unhost.Application;
 using Unhost.Database;
 using Unhost.Git;
@@ -12,7 +13,10 @@ using Unhost.S3;
 
 namespace Unhost.API.Recovery;
 
-internal sealed class ControlPlaneBackupEngine(string dataDirectory, ApplicationMutationGate mutationGate) : IControlPlaneBackupArchive, IDisposable
+internal sealed class ControlPlaneBackupEngine(
+    string dataDirectory,
+    ApplicationMutationGate mutationGate,
+    AgentCertificateAuthority? agentCa = null) : IControlPlaneBackupArchive, IDisposable
 {
     private const int CurrentFormatVersion = 1;
     public const long MaxUncompressedBytes = BackupLocations.MaxBackupArchiveBytes; // 256 MiB
@@ -22,10 +26,13 @@ internal sealed class ControlPlaneBackupEngine(string dataDirectory, Application
 
     private static readonly HashSet<string> AllowedPkiFiles = new(StringComparer.Ordinal)
     {
-        "ca.crt",
-        "ca.key",
-        "server.pem",
-        "server.sans"
+        AgentCertificateAuthority.ActiveCaCertFileName,
+        AgentCertificateAuthority.ActiveCaKeyFileName,
+        AgentCertificateAuthority.NextCaCertFileName,
+        AgentCertificateAuthority.NextCaKeyFileName,
+        AgentCertificateAuthority.PreviousCaCertFileName,
+        AgentCertificateAuthority.ServerBundleFileName,
+        AgentCertificateAuthority.ServerSansFileName
     };
 
     private readonly string _dataDirectory = Path.GetFullPath(dataDirectory);
@@ -86,7 +93,38 @@ internal sealed class ControlPlaneBackupEngine(string dataDirectory, Application
         {
             var snapshotDbPath = Path.Combine(workDir, "unhost.db");
             using (ControlPlaneBackupApplier.OpenRestrictedWriteStream(snapshotDbPath)) { }
-            SnapshotSqliteDatabase(sourceDbPath, snapshotDbPath);
+
+            var pkiDir = Path.Combine(_dataDirectory, "agent-pki");
+            var stagedPkiDir = Path.Combine(workDir, "agent-pki");
+            ControlPlaneBackupApplier.CreateRestrictedDirectory(stagedPkiDir);
+
+            // Coordinate SQLite and agent-pki snapshots under AgentPkiGate so a backup never spans
+            // a live CA promotion/retirement or client certificate activation/renewal boundary.
+            mutationGate.AgentPkiGate.Wait(cancellationToken);
+            try
+            {
+                SnapshotSqliteDatabase(sourceDbPath, snapshotDbPath);
+                if (agentCa is not null)
+                {
+                    agentCa.CopyPkiSnapshotTo(stagedPkiDir);
+                }
+                else
+                {
+                    foreach (var pkiFileName in AllowedPkiFiles.OrderBy(x => x, StringComparer.Ordinal))
+                    {
+                        var src = Path.Combine(pkiDir, pkiFileName);
+                        if (File.Exists(src))
+                        {
+                            ControlPlaneBackupApplier.CopyFileDurable(src, Path.Combine(stagedPkiDir, pkiFileName));
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                mutationGate.AgentPkiGate.Release();
+            }
+
             ControlPlaneBackupApplier.RestrictFileMode(snapshotDbPath);
             var (migrationIds, requiresDataProtectionKeys) = ValidateSnapshotDatabase(snapshotDbPath, requireOperator: false);
 
@@ -124,9 +162,8 @@ internal sealed class ControlPlaneBackupEngine(string dataDirectory, Application
                 ValidateArchivedCredentialsDecryptable(snapshotDbPath, stagedKeysCopy);
             }
 
-            var pkiDir = Path.Combine(_dataDirectory, "agent-pki");
-            var caCertPath = Path.Combine(pkiDir, "ca.crt");
-            var caKeyPath = Path.Combine(pkiDir, "ca.key");
+            var caCertPath = Path.Combine(stagedPkiDir, AgentCertificateAuthority.ActiveCaCertFileName);
+            var caKeyPath = Path.Combine(stagedPkiDir, AgentCertificateAuthority.ActiveCaKeyFileName);
             if (!File.Exists(caCertPath) || !File.Exists(caKeyPath))
             {
                 throw new ApplicationProblem(500,
@@ -135,7 +172,7 @@ internal sealed class ControlPlaneBackupEngine(string dataDirectory, Application
 
             foreach (var pkiFileName in AllowedPkiFiles.OrderBy(x => x, StringComparer.Ordinal))
             {
-                var pkiFilePath = Path.Combine(pkiDir, pkiFileName);
+                var pkiFilePath = Path.Combine(stagedPkiDir, pkiFileName);
                 if (File.Exists(pkiFilePath))
                 {
                     filesToArchive[$"agent-pki/{pkiFileName}"] = pkiFilePath;
@@ -637,7 +674,44 @@ internal sealed class ControlPlaneBackupEngine(string dataDirectory, Application
             if (!caCert.HasPrivateKey)
                 throw new ApplicationProblem(422, "Backup agent CA private key could not be loaded.");
 
-            var serverPemPath = Path.Combine(pkiDir, "server.pem");
+            var nextCaCertPath = Path.Combine(pkiDir, AgentCertificateAuthority.NextCaCertFileName);
+            var nextCaKeyPath = Path.Combine(pkiDir, AgentCertificateAuthority.NextCaKeyFileName);
+            var hasNextCert = File.Exists(nextCaCertPath);
+            var hasNextKey = File.Exists(nextCaKeyPath);
+            if (hasNextCert ^ hasNextKey)
+            {
+                throw new ApplicationProblem(422,
+                    "Backup archive has an incomplete staged CA pair (agent-pki/ca-next.crt and agent-pki/ca-next.key must both be present).");
+            }
+
+            if (hasNextCert && hasNextKey)
+            {
+                try
+                {
+                    using var nextCaCert = X509Certificate2.CreateFromPemFile(nextCaCertPath, nextCaKeyPath);
+                    if (!nextCaCert.HasPrivateKey)
+                        throw new ApplicationProblem(422, "Backup staged agent CA private key could not be loaded.");
+                }
+                catch (Exception ex) when (ex is CryptographicException or ArgumentException or IOException)
+                {
+                    throw new ApplicationProblem(422, $"Backup staged agent CA certificate or private key is invalid: {ex.Message}");
+                }
+            }
+
+            var prevCaCertPath = Path.Combine(pkiDir, AgentCertificateAuthority.PreviousCaCertFileName);
+            if (File.Exists(prevCaCertPath))
+            {
+                try
+                {
+                    using var prevCaCert = X509CertificateLoader.LoadCertificateFromFile(prevCaCertPath);
+                }
+                catch (Exception ex) when (ex is CryptographicException or ArgumentException or IOException)
+                {
+                    throw new ApplicationProblem(422, $"Backup previous agent CA certificate is invalid: {ex.Message}");
+                }
+            }
+
+            var serverPemPath = Path.Combine(pkiDir, AgentCertificateAuthority.ServerBundleFileName);
             if (File.Exists(serverPemPath))
             {
                 try

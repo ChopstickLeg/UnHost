@@ -98,7 +98,9 @@ public sealed class AgentEnrollmentStore(UnhostDbContext context) : IAgentEnroll
         string certificateSerial,
         DateTimeOffset certificateExpiresAt,
         string? label = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? certificateIssuerFingerprint = null,
+        IEnumerable<string>? trustedCaFingerprints = null)
     {
         context.RemoteAgents.Add(new RemoteAgent
         {
@@ -109,6 +111,8 @@ public sealed class AgentEnrollmentStore(UnhostDbContext context) : IAgentEnroll
             ImageDigest = string.Empty,
             CertificateSerial = certificateSerial,
             CertificateExpiresAt = certificateExpiresAt.ToUnixTimeMilliseconds(),
+            CertificateIssuerFingerprint = NormalizeFingerprint(certificateIssuerFingerprint),
+            TrustedCaFingerprints = FormatFingerprintList(trustedCaFingerprints),
             EnrolledAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
         });
 
@@ -120,13 +124,15 @@ public sealed class AgentEnrollmentStore(UnhostDbContext context) : IAgentEnroll
         string currentSerial,
         string newSerial,
         DateTimeOffset newExpiresAt,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? newIssuerFingerprint = null)
     {
         var newExpiresMs = newExpiresAt.ToUnixTimeMilliseconds();
+        var normalizedIssuer = NormalizeFingerprint(newIssuerFingerprint);
         // Keep the active CertificateSerial valid until the agent authenticates with the renewed
         // certificate, so a dropped Renew response or crash before saving never locks the agent out.
         var updated = await context.Database.ExecuteSqlAsync(
-            $"UPDATE RemoteAgents SET PendingCertificateSerial = {newSerial}, PendingCertificateExpiresAt = {newExpiresMs} WHERE ClusterId = {clusterId} AND RevokedAt IS NULL AND (CertificateSerial = {currentSerial} OR PendingCertificateSerial = {currentSerial})",
+            $"UPDATE RemoteAgents SET PendingCertificateSerial = {newSerial}, PendingCertificateExpiresAt = {newExpiresMs}, PendingCertificateIssuerFingerprint = {normalizedIssuer} WHERE ClusterId = {clusterId} AND RevokedAt IS NULL AND (CertificateSerial = {currentSerial} OR PendingCertificateSerial = {currentSerial})",
             cancellationToken);
         return updated == 1;
     }
@@ -134,8 +140,10 @@ public sealed class AgentEnrollmentStore(UnhostDbContext context) : IAgentEnroll
     public async Task<bool> ActivateCertificateAsync(
         string clusterId,
         string certificateSerial,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? certificateIssuerFingerprint = null)
     {
+        var normalizedIssuer = NormalizeFingerprint(certificateIssuerFingerprint);
         var connection = context.Database.GetDbConnection();
         var openedHere = connection.State != ConnectionState.Open;
         if (openedHere)
@@ -155,8 +163,15 @@ public sealed class AgentEnrollmentStore(UnhostDbContext context) : IAgentEnroll
             // Atomically promote the pending renewed certificate if it matches, then verify
             // that certificateSerial is the currently active serial for a non-revoked agent.
             await context.Database.ExecuteSqlAsync(
-                $"UPDATE RemoteAgents SET CertificateSerial = PendingCertificateSerial, CertificateExpiresAt = COALESCE(PendingCertificateExpiresAt, CertificateExpiresAt), PendingCertificateSerial = NULL, PendingCertificateExpiresAt = NULL WHERE ClusterId = {clusterId} AND RevokedAt IS NULL AND PendingCertificateSerial = {certificateSerial}",
+                $"UPDATE RemoteAgents SET CertificateSerial = PendingCertificateSerial, CertificateExpiresAt = COALESCE(PendingCertificateExpiresAt, CertificateExpiresAt), CertificateIssuerFingerprint = COALESCE(PendingCertificateIssuerFingerprint, {normalizedIssuer}, CertificateIssuerFingerprint), PendingCertificateSerial = NULL, PendingCertificateExpiresAt = NULL, PendingCertificateIssuerFingerprint = NULL WHERE ClusterId = {clusterId} AND RevokedAt IS NULL AND PendingCertificateSerial = {certificateSerial}",
                 cancellationToken);
+
+            if (normalizedIssuer is not null)
+            {
+                await context.Database.ExecuteSqlAsync(
+                    $"UPDATE RemoteAgents SET CertificateIssuerFingerprint = {normalizedIssuer} WHERE ClusterId = {clusterId} AND RevokedAt IS NULL AND CertificateSerial = {certificateSerial} AND (CertificateIssuerFingerprint IS NULL OR CertificateIssuerFingerprint <> {normalizedIssuer})",
+                    cancellationToken);
+            }
 
             var database = context;
             var id = clusterId;
@@ -177,6 +192,31 @@ public sealed class AgentEnrollmentStore(UnhostDbContext context) : IAgentEnroll
                 await context.Database.CloseConnectionAsync();
             }
         }
+    }
+
+    public async Task UpdateTrustedCaFingerprintsAsync(
+        string clusterId,
+        IEnumerable<string> trustedCaFingerprints,
+        CancellationToken cancellationToken = default)
+    {
+        var formatted = FormatFingerprintList(trustedCaFingerprints);
+        if (formatted is null)
+        {
+            return;
+        }
+
+        await context.Database.ExecuteSqlAsync(
+            $"UPDATE RemoteAgents SET TrustedCaFingerprints = {formatted} WHERE ClusterId = {clusterId} AND RevokedAt IS NULL",
+            cancellationToken);
+    }
+
+    public async Task ClearTrustedCaFingerprintsAsync(
+        string clusterId,
+        CancellationToken cancellationToken = default)
+    {
+        await context.Database.ExecuteSqlAsync(
+            $"UPDATE RemoteAgents SET TrustedCaFingerprints = NULL WHERE ClusterId = {clusterId} AND RevokedAt IS NULL",
+            cancellationToken);
     }
 
     public async Task UpdateMetadataAsync(
@@ -408,6 +448,41 @@ public sealed class AgentEnrollmentStore(UnhostDbContext context) : IAgentEnroll
             .AsNoTracking()
             .OrderBy(agent => agent.EnrolledAt)
             .ToListAsync(cancellation);
+    }
+
+    private static string? NormalizeFingerprint(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        var normalized = value.Replace(":", string.Empty, StringComparison.Ordinal).Trim().ToLowerInvariant();
+        if (normalized.Length != 64 || !normalized.All(Uri.IsHexDigit))
+        {
+            return null;
+        }
+
+        return normalized;
+    }
+
+    private static string? FormatFingerprintList(IEnumerable<string>? values)
+    {
+        if (values is null)
+        {
+            return null;
+        }
+
+        var normalized = values
+            .Select(NormalizeFingerprint)
+            .Where(static fp => fp is not null)
+            .Select(static fp => fp!)
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(static fp => fp, StringComparer.Ordinal)
+            .Take(8)
+            .ToArray();
+
+        return normalized.Length == 0 ? null : string.Join(",", normalized);
     }
 
     private static string? Truncate(string? value)

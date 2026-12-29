@@ -99,13 +99,15 @@ public sealed class AgentRunner(AgentOptions options, AgentCommandHandler? comma
             AgentVersion = options.AgentVersion
         }, cancellationToken: ct);
 
+        var caBundlePem = response.CaBundlePem.IsEmpty ? null : response.CaBundlePem.ToStringUtf8();
         return AgentIdentity.Save(
             options.DataDirectory,
             response.ClusterId,
             response.CaCertificatePem.ToStringUtf8(),
             response.ClientCertificatePem.ToStringUtf8(),
             privateKeyPem,
-            options.CaFingerprintSha256);
+            expectedCaFingerprintSha256: options.CaFingerprintSha256,
+            caBundlePem: caBundlePem);
     }
 
     public async Task<AgentCredentials> RenewCertificateAsync(AgentCredentials current, CancellationToken ct)
@@ -127,14 +129,19 @@ public sealed class AgentRunner(AgentOptions options, AgentCommandHandler? comma
             CsrDer = ByteString.CopyFrom(csrDer)
         }, cancellationToken: ct);
 
-        var expectedFingerprint = AgentIdentity.ComputeSha256Fingerprint(current.CaCertificate);
+        // Renew() is authenticated over mTLS against the agent's current trust store, and still
+        // enforces the overlap invariant so a rotated bundle must share at least one CA with the
+        // currently trusted bundle ([old] -> [old, new] -> [new, old] -> [new]).
+        var caBundlePem = response.CaBundlePem.IsEmpty ? null : response.CaBundlePem.ToStringUtf8();
         return AgentIdentity.Save(
             options.DataDirectory,
             response.ClusterId,
             response.CaCertificatePem.ToStringUtf8(),
             response.ClientCertificatePem.ToStringUtf8(),
             privateKeyPem,
-            expectedFingerprint);
+            expectedCaFingerprintSha256: null,
+            caBundlePem: caBundlePem,
+            requiredOverlapFingerprints: current.TrustedCaFingerprints);
     }
 
     public async Task RunAsync(Action? onConnected = null, CancellationToken ct = default)
@@ -148,18 +155,25 @@ public sealed class AgentRunner(AgentOptions options, AgentCommandHandler? comma
         var logStreams = new ServiceLogStreams(dispatcher.Docker, NullLogger<ServiceLogStreams>.Instance);
 
         var backoff = TimeSpan.FromSeconds(1);
+        var renewalBackoff = TimeSpan.FromSeconds(5);
+        var nextForcedRenewalAllowedAt = DateTimeOffset.MinValue;
+        var forceRenewal = false;
 
         try
         {
             while (!ct.IsCancellationRequested)
             {
-                if (AgentIdentity.NeedsRenewal(credentials.ClientCertificate))
+                if ((forceRenewal && DateTimeOffset.UtcNow >= nextForcedRenewalAllowedAt) ||
+                    (!forceRenewal && AgentIdentity.NeedsRenewal(credentials.ClientCertificate) && DateTimeOffset.UtcNow >= nextForcedRenewalAllowedAt))
                 {
                     try
                     {
                         var renewed = await RenewCertificateAsync(credentials, ct);
                         credentials.Dispose();
                         credentials = renewed;
+                        forceRenewal = false;
+                        renewalBackoff = TimeSpan.FromSeconds(5);
+                        nextForcedRenewalAllowedAt = DateTimeOffset.MinValue;
                         Console.WriteLine($"Renewed agent client certificate for cluster '{credentials.ClusterId}'.");
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -168,37 +182,44 @@ public sealed class AgentRunner(AgentOptions options, AgentCommandHandler? comma
                     }
                     catch (Exception ex)
                     {
-                        Console.Error.WriteLine($"Certificate renewal failed ({ex.GetType().Name}: {ex.Message}). Continuing with current certificate.");
+                        nextForcedRenewalAllowedAt = DateTimeOffset.UtcNow.Add(renewalBackoff);
+                        Console.Error.WriteLine(
+                            $"Certificate renewal failed ({ex.GetType().Name}: {ex.Message}). Continuing with current certificate; next renewal retry after {renewalBackoff.TotalSeconds:0}s.");
+                        renewalBackoff = TimeSpan.FromSeconds(Math.Min(renewalBackoff.TotalSeconds * 2, 300));
+                        forceRenewal = false;
                     }
                 }
 
-                using var handler = CreateMtlsHandler(credentials);
-                using var channel = GrpcChannel.ForAddress(controlPlaneUri, new GrpcChannelOptions
-                {
-                    HttpHandler = handler,
-                    MaxReceiveMessageSize = MaxGrpcMessageBytes,
-                    MaxSendMessageSize = MaxGrpcMessageBytes
-                });
-
-                var client = new AgentControl.AgentControlClient(channel);
+                // Keep the credentials referenced by SocketsHttpHandler alive until both handler and channel are disposed.
+                var connectionCredentials = credentials;
+                AgentCredentials? updatedCredentials = null;
                 var renewTriggered = false;
 
                 try
                 {
+                    using var handler = CreateMtlsHandler(connectionCredentials);
+                    using var channel = GrpcChannel.ForAddress(controlPlaneUri, new GrpcChannelOptions
+                    {
+                        HttpHandler = handler,
+                        MaxReceiveMessageSize = MaxGrpcMessageBytes,
+                        MaxSendMessageSize = MaxGrpcMessageBytes
+                    });
+
+                    var client = new AgentControl.AgentControlClient(channel);
                     using var connection = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     using var call = client.Connect(cancellationToken: connection.Token);
                     using var writeLock = new SemaphoreSlim(1, 1);
 
-                    await WriteAsync(call.RequestStream, writeLock, new AgentMessage
+                    var hello = new HelloNotice
                     {
-                        Hello = new HelloNotice
-                        {
-                            ClusterId = credentials.ClusterId,
-                            AgentVersion = options.AgentVersion,
-                            ImageDigest = options.ImageDigest ?? string.Empty,
-                            Hostname = Environment.MachineName
-                        }
-                    }, connection.Token);
+                        ClusterId = connectionCredentials.ClusterId,
+                        AgentVersion = options.AgentVersion,
+                        ImageDigest = options.ImageDigest ?? string.Empty,
+                        Hostname = Environment.MachineName
+                    };
+                    hello.TrustedCaFingerprints.AddRange(connectionCredentials.TrustedCaFingerprints);
+
+                    await WriteAsync(call.RequestStream, writeLock, new AgentMessage { Hello = hello }, connection.Token);
 
                     var inFlight = new ConcurrentDictionary<Task, byte>();
                     var logs = new AgentLogStreams(
@@ -207,16 +228,32 @@ public sealed class AgentRunner(AgentOptions options, AgentCommandHandler? comma
                         message => WriteAsync(call.RequestStream, writeLock, message, connection.Token),
                         connection.Token);
 
+                    var deferredRenewal = false;
                     var renewalWatcher = Task.Run(async () =>
                     {
-                        using var timer = new PeriodicTimer(RenewalCheckInterval);
+                        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
+                        var nextRegularCheck = DateTimeOffset.UtcNow.Add(RenewalCheckInterval);
                         while (await timer.WaitForNextTickAsync(connection.Token))
                         {
-                            if (AgentIdentity.NeedsRenewal(credentials.ClientCertificate))
+                            var now = DateTimeOffset.UtcNow;
+                            if (Volatile.Read(ref deferredRenewal) && now >= nextForcedRenewalAllowedAt)
                             {
+                                forceRenewal = true;
                                 renewTriggered = true;
                                 await connection.CancelAsync();
                                 break;
+                            }
+
+                            if (now >= nextRegularCheck)
+                            {
+                                nextRegularCheck = now.Add(RenewalCheckInterval);
+                                if (AgentIdentity.NeedsRenewal(connectionCredentials.ClientCertificate) &&
+                                    now >= nextForcedRenewalAllowedAt)
+                                {
+                                    renewTriggered = true;
+                                    await connection.CancelAsync();
+                                    break;
+                                }
                             }
                         }
                     }, CancellationToken.None);
@@ -229,6 +266,66 @@ public sealed class AgentRunner(AgentOptions options, AgentCommandHandler? comma
                             {
                                 backoff = TimeSpan.FromSeconds(1);
                                 onConnected?.Invoke();
+                                continue;
+                            }
+
+                            if (command.PayloadCase == ControlMessage.PayloadOneofCase.UpdateTrustBundle)
+                            {
+                                var update = command.UpdateTrustBundle;
+                                var currentForUpdate = updatedCredentials ?? connectionCredentials;
+                                try
+                                {
+                                    var nextCreds = AgentIdentity.UpdateTrustBundle(
+                                        options.DataDirectory,
+                                        currentForUpdate,
+                                        update.CaBundlePem.ToStringUtf8());
+
+                                    updatedCredentials?.Dispose();
+                                    updatedCredentials = nextCreds;
+
+                                    var shouldRenewNow = update.RenewClientCertificate &&
+                                                         DateTimeOffset.UtcNow >= nextForcedRenewalAllowedAt;
+                                    if (update.RenewClientCertificate && !shouldRenewNow)
+                                    {
+                                        // Keep the healthy stream open during renewal backoff and retry once the backoff window elapses.
+                                        Volatile.Write(ref deferredRenewal, true);
+                                    }
+
+                                    var ack = new TrustBundleAck
+                                    {
+                                        RenewalScheduled = update.RenewClientCertificate
+                                    };
+                                    ack.TrustedCaFingerprints.AddRange(nextCreds.TrustedCaFingerprints);
+
+                                    await WriteAsync(call.RequestStream, writeLock, new AgentMessage
+                                    {
+                                        RequestId = command.RequestId,
+                                        TrustBundleAck = ack
+                                    }, connection.Token);
+
+                                    if (shouldRenewNow)
+                                    {
+                                        forceRenewal = true;
+                                        renewTriggered = true;
+                                        try { await call.RequestStream.CompleteAsync(); }
+                                        catch { /* Best-effort graceful close so TrustBundleAck flushes before disconnect. */ }
+                                        await connection.CancelAsync();
+                                        break;
+                                    }
+                                }
+                                catch (Exception ex) when (ex is not OperationCanceledException)
+                                {
+                                    await WriteAsync(call.RequestStream, writeLock, new AgentMessage
+                                    {
+                                        RequestId = command.RequestId,
+                                        Error = new ErrorResponse
+                                        {
+                                            Code = "trust_bundle_update_failed",
+                                            Message = ex.Message,
+                                            StatusCode = 400
+                                        }
+                                    }, connection.Token);
+                                }
                                 continue;
                             }
 
@@ -297,6 +394,15 @@ public sealed class AgentRunner(AgentOptions options, AgentCommandHandler? comma
                     catch (OperationCanceledException) { break; }
                     backoff = TimeSpan.FromSeconds(Math.Min(backoff.TotalSeconds * 2, 30));
                 }
+                finally
+                {
+                    if (updatedCredentials is not null)
+                    {
+                        // Dispose the previous credentials now that channel + handler have exited scope.
+                        credentials.Dispose();
+                        credentials = updatedCredentials;
+                    }
+                }
             }
         }
         finally
@@ -316,7 +422,7 @@ public sealed class AgentRunner(AgentOptions options, AgentCommandHandler? comma
             {
                 ClientCertificates = new X509CertificateCollection { credentials.ClientCertificate },
                 RemoteCertificateValidationCallback = (_, cert, _, sslErrors) =>
-                    AgentIdentity.ValidateServerAgainstCa(cert, credentials.CaCertificate, sslErrors)
+                    AgentIdentity.ValidateServerAgainstCas(cert, credentials.TrustedCaCertificates, sslErrors)
             }
         };
 

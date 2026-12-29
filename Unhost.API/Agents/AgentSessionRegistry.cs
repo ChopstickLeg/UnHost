@@ -15,9 +15,9 @@ public sealed class AgentSessionRegistry
     public SemaphoreSlim GetClusterLock(string clusterId) =>
         _clusterLocks.GetOrAdd(clusterId, static _ => new SemaphoreSlim(1, 1));
 
-    public AgentSession Register(string clusterId, IServerStreamWriter<ControlMessage> streamWriter)
+    public AgentSession Register(string clusterId, IServerStreamWriter<ControlMessage> streamWriter, string? clientCertIssuerFingerprint = null)
     {
-        var session = new AgentSession(clusterId, streamWriter);
+        var session = new AgentSession(clusterId, streamWriter, clientCertIssuerFingerprint);
         while (true)
         {
             if (_sessions.TryAdd(clusterId, session))
@@ -36,6 +36,9 @@ public sealed class AgentSessionRegistry
 
     public bool TryGet(string clusterId, out AgentSession? session) =>
         _sessions.TryGetValue(clusterId, out session);
+
+    public bool IsCurrent(string clusterId, AgentSession session) =>
+        _sessions.TryGetValue(clusterId, out var current) && ReferenceEquals(current, session);
 
     public void Unregister(string clusterId, AgentSession session)
     {
@@ -66,10 +69,11 @@ public sealed class AgentSession : IDisposable
     private long _lastSeenUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     private int _disposed;
 
-    public AgentSession(string clusterId, IServerStreamWriter<ControlMessage> streamWriter)
+    public AgentSession(string clusterId, IServerStreamWriter<ControlMessage> streamWriter, string? clientCertIssuerFingerprint = null)
     {
         ClusterId = clusterId;
         _streamWriter = streamWriter;
+        ClientCertIssuerFingerprint = clientCertIssuerFingerprint ?? string.Empty;
         Docker = new DockerService(new AgentHttpMessageHandler(this, "docker"));
         Caddy = new CaddyService(new Uri("http://localhost"), new AgentHttpMessageHandler(this, "caddy"));
     }
@@ -83,13 +87,40 @@ public sealed class AgentSession : IDisposable
     public string Hostname { get; private set; } = string.Empty;
     public string AgentVersion { get; private set; } = string.Empty;
     public string ImageDigest { get; private set; } = string.Empty;
+    public string ClientCertIssuerFingerprint { get; }
+    public IReadOnlyList<string> TrustedCaFingerprints => Volatile.Read(ref _trustedCaFingerprints);
+    public bool HelloReceived => Volatile.Read(ref _helloReceived) != 0;
+    public bool SupportsTrustBundleSync => Volatile.Read(ref _supportsTrustBundleSync) != 0;
+    private string[] _trustedCaFingerprints = [];
+    private int _helloReceived;
+    private int _supportsTrustBundleSync;
 
     public void ApplyHello(HelloNotice hello)
     {
         Hostname = hello.Hostname;
         AgentVersion = hello.AgentVersion;
         ImageDigest = hello.ImageDigest;
+        Volatile.Write(ref _helloReceived, 1);
+        if (hello.TrustedCaFingerprints.Count > 0)
+        {
+            UpdateTrustedCaFingerprints(hello.TrustedCaFingerprints);
+        }
         Touch();
+    }
+
+    public void UpdateTrustedCaFingerprints(IEnumerable<string> fingerprints)
+    {
+        var normalized = fingerprints
+            .Where(static f => !string.IsNullOrWhiteSpace(f))
+            .Select(static f => f.Replace(":", string.Empty, StringComparison.Ordinal).Trim().ToLowerInvariant())
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(static f => f, StringComparer.Ordinal)
+            .ToArray();
+        if (normalized.Length > 0)
+        {
+            Volatile.Write(ref _supportsTrustBundleSync, 1);
+            Volatile.Write(ref _trustedCaFingerprints, normalized);
+        }
     }
 
     public void Touch() => Volatile.Write(ref _lastSeenUnixMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());

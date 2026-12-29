@@ -18,6 +18,11 @@ internal static partial class Agents
 
         group.MapPost("/tokens", CreateToken);
         group.MapGet("/", ListAgents);
+        group.MapGet("/pki", GetAgentPkiStatus);
+        group.MapPost("/pki/server-certificate/renew", RenewServerCertificate);
+        group.MapPost("/pki/ca/stage", StageNextCa);
+        group.MapPost("/pki/ca/promote", PromoteNextCa);
+        group.MapPost("/pki/ca/retire", RetirePreviousCa);
         group.MapPost("/{clusterId}/ping", PingAgent);
         group.MapPost("/{clusterId}/revoke", RevokeAgent);
         group.MapDelete("/{clusterId}", DeleteRevokedAgent);
@@ -62,8 +67,119 @@ internal static partial class Agents
             issued.ClusterId,
             issued.ExpiresAt,
             ca.CaFingerprintSha256,
-            Convert.ToBase64String(ca.CaCertificate.RawData)));
+            Convert.ToBase64String(ca.ExportActiveCaRawData())));
     }
+
+    private static async Task<IResult> GetAgentPkiStatus(
+        HttpContext httpContext,
+        AgentPkiCoordinator coordinator,
+        CancellationToken cancellationToken)
+    {
+        httpContext.Response.Headers.CacheControl = "no-store";
+        var overview = await coordinator.GetOverviewAsync(cancellationToken);
+        return TypedResults.Ok(MapPkiStatus(overview));
+    }
+
+    private static async Task<IResult> RenewServerCertificate(
+        HttpContext httpContext,
+        AgentPkiCoordinator coordinator,
+        CancellationToken cancellationToken)
+    {
+        httpContext.Response.Headers.CacheControl = "no-store";
+        var overview = await coordinator.RenewServerCertificateAsync(force: true, cancellationToken);
+        return TypedResults.Ok(MapPkiStatus(overview));
+    }
+
+    private static async Task<IResult> StageNextCa(
+        HttpContext httpContext,
+        AgentPkiCoordinator coordinator,
+        CancellationToken cancellationToken)
+    {
+        httpContext.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var overview = await coordinator.StageNextCaAsync(cancellationToken);
+            return TypedResults.Ok(MapPkiStatus(overview));
+        }
+        catch (InvalidOperationException ex)
+        {
+            return TypedResults.Problem(
+                title: "Cannot stage next CA",
+                detail: ex.Message,
+                statusCode: StatusCodes.Status409Conflict);
+        }
+    }
+
+    private static async Task<IResult> PromoteNextCa(
+        RotateAgentCaActionRequest? request,
+        HttpContext httpContext,
+        AgentPkiCoordinator coordinator,
+        CancellationToken cancellationToken)
+    {
+        httpContext.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var overview = await coordinator.PromoteNextCaAsync(request?.Force == true, cancellationToken);
+            return TypedResults.Ok(MapPkiStatus(overview));
+        }
+        catch (InvalidOperationException ex)
+        {
+            return TypedResults.Problem(
+                title: "Cannot promote staged CA",
+                detail: ex.Message,
+                statusCode: StatusCodes.Status409Conflict);
+        }
+    }
+
+    private static async Task<IResult> RetirePreviousCa(
+        RotateAgentCaActionRequest? request,
+        HttpContext httpContext,
+        AgentPkiCoordinator coordinator,
+        CancellationToken cancellationToken)
+    {
+        httpContext.Response.Headers.CacheControl = "no-store";
+        try
+        {
+            var overview = await coordinator.RetirePreviousCaAsync(request?.Force == true, cancellationToken);
+            return TypedResults.Ok(MapPkiStatus(overview));
+        }
+        catch (InvalidOperationException ex)
+        {
+            return TypedResults.Problem(
+                title: "Cannot retire previous CA",
+                detail: ex.Message,
+                statusCode: StatusCodes.Status409Conflict);
+        }
+    }
+
+    private static AgentPkiStatusResponse MapPkiStatus(AgentPkiOverview overview) =>
+        new(
+            RotationPhase: overview.Snapshot.RotationPhase switch
+            {
+                AgentCaRotationPhase.Staged => "staged",
+                AgentCaRotationPhase.Transitioning => "transitioning",
+                _ => "steady"
+            },
+            ActiveCaFingerprintSha256: overview.Snapshot.ActiveCaFingerprintSha256,
+            ActiveCaExpiresAt: overview.Snapshot.ActiveCaExpiresAt,
+            NextCaFingerprintSha256: overview.Snapshot.NextCaFingerprintSha256,
+            NextCaExpiresAt: overview.Snapshot.NextCaExpiresAt,
+            PreviousCaFingerprintSha256: overview.Snapshot.PreviousCaFingerprintSha256,
+            PreviousCaExpiresAt: overview.Snapshot.PreviousCaExpiresAt,
+            ServerCertificateSerial: overview.Snapshot.ServerCertificateSerial,
+            ServerCertificateExpiresAt: overview.Snapshot.ServerCertificateExpiresAt,
+            ServerCertificateSans: overview.Snapshot.ServerCertificateSans.ToArray(),
+            ReadyToPromote: overview.ReadyToPromote,
+            ReadyToRetire: overview.ReadyToRetire,
+            Agents: overview.Agents.Select(a => new AgentPkiAgentConvergenceResponse(
+                ClusterId: a.ClusterId,
+                Label: a.Label,
+                Hostname: a.Hostname,
+                Connected: a.Connected,
+                SupportsTrustBundleSync: a.SupportsTrustBundleSync,
+                HasStagedCa: a.HasStagedCa,
+                UsingActiveCa: a.UsingActiveCa,
+                CertificateExpiresAt: a.CertificateExpiresAt)).ToArray());
 
     private static async Task<IResult> ListAgents(
         IAgentEnrollmentStore enrollmentStore,
@@ -647,3 +763,30 @@ public sealed record RemoteSwarmSetupResponse(
     string SwarmId,
     bool IngressReady,
     string? IngressError);
+
+public sealed record RotateAgentCaActionRequest(bool Force = false);
+
+public sealed record AgentPkiAgentConvergenceResponse(
+    string ClusterId,
+    string? Label,
+    string Hostname,
+    bool Connected,
+    bool SupportsTrustBundleSync,
+    bool HasStagedCa,
+    bool UsingActiveCa,
+    DateTimeOffset CertificateExpiresAt);
+
+public sealed record AgentPkiStatusResponse(
+    string RotationPhase,
+    string ActiveCaFingerprintSha256,
+    DateTimeOffset ActiveCaExpiresAt,
+    string? NextCaFingerprintSha256,
+    DateTimeOffset? NextCaExpiresAt,
+    string? PreviousCaFingerprintSha256,
+    DateTimeOffset? PreviousCaExpiresAt,
+    string ServerCertificateSerial,
+    DateTimeOffset ServerCertificateExpiresAt,
+    string[] ServerCertificateSans,
+    bool ReadyToPromote,
+    bool ReadyToRetire,
+    AgentPkiAgentConvergenceResponse[] Agents);
