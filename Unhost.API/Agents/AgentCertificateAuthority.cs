@@ -24,6 +24,7 @@ public sealed class AgentPkiOptions
 }
 
 public sealed record AgentPkiSnapshot(
+    long TrustBundleGeneration,
     AgentCaRotationPhase RotationPhase,
     string ActiveCaFingerprintSha256,
     DateTimeOffset ActiveCaExpiresAt,
@@ -64,6 +65,7 @@ public sealed class AgentCertificateAuthority : IDisposable
     private X509Certificate2? _previousCaCertificate;
     private X509Certificate2 _serverCertificate;
     private SslStreamCertificateContext _serverCertificateContext;
+    private long _trustBundleGeneration = 1;
 
     public AgentCertificateAuthority(
         string dataDirectory,
@@ -201,6 +203,17 @@ public sealed class AgentCertificateAuthority : IDisposable
         }
     }
 
+    public long TrustBundleGeneration
+    {
+        get
+        {
+            lock (_pkiLock)
+            {
+                return _trustBundleGeneration;
+            }
+        }
+    }
+
     public AgentPkiSnapshot GetSnapshot()
     {
         lock (_pkiLock)
@@ -209,6 +222,7 @@ public sealed class AgentCertificateAuthority : IDisposable
             sans.AddRange(_extraSans.OrderBy(static h => h, StringComparer.Ordinal));
 
             return new AgentPkiSnapshot(
+                TrustBundleGeneration: _trustBundleGeneration,
                 RotationPhase: GetRotationPhaseLocked(),
                 ActiveCaFingerprintSha256: ComputeSha256Fingerprint(_activeCaCertificate),
                 ActiveCaExpiresAt: _activeCaCertificate.NotAfter.ToUniversalTime(),
@@ -296,6 +310,7 @@ public sealed class AgentCertificateAuthority : IDisposable
             WriteAtomicFile(nextCertPath, cert.ExportCertificatePem(), isSecret: false);
 
             _nextCaCertificate = LoadPemWithKey(nextCertPath, nextKeyPath);
+            _trustBundleGeneration++;
             return true;
         }
     }
@@ -364,6 +379,7 @@ public sealed class AgentCertificateAuthority : IDisposable
             _previousCaCertificate = previousPublicOnly;
             _serverCertificate = preparedServer.Certificate;
             _serverCertificateContext = preparedServer.Context;
+            _trustBundleGeneration++;
             return true;
         }
     }
@@ -389,6 +405,7 @@ public sealed class AgentCertificateAuthority : IDisposable
 
             RetireCertificateLocked(_previousCaCertificate);
             _previousCaCertificate = null;
+            _trustBundleGeneration++;
             return true;
         }
     }

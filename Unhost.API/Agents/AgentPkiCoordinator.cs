@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Google.Protobuf;
 using Unhost.Agent.V1;
 using Unhost.Application;
@@ -32,6 +33,7 @@ public sealed class AgentPkiCoordinator(
 {
     private static readonly TimeSpan PushTimeout = TimeSpan.FromSeconds(10);
     private readonly SemaphoreSlim _fallbackGate = new(1, 1);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _sessionPushLocks = new(StringComparer.Ordinal);
     private SemaphoreSlim RotationGate => mutationGate?.AgentPkiGate ?? _fallbackGate;
 
     public async Task<AgentPkiOverview> GetOverviewAsync(CancellationToken cancellationToken)
@@ -225,25 +227,20 @@ public sealed class AgentPkiCoordinator(
 
     public async Task SyncSessionAsync(AgentSession session, CancellationToken cancellationToken)
     {
-        var snapshot = ca.GetSnapshot();
-        var needsRenewal = NeedsClientCertRenewal(session, snapshot);
-        var bundleMatches = SessionBundleMatches(session, snapshot);
-
-        if (bundleMatches && !needsRenewal)
-        {
-            return;
-        }
-
         // Do not block for 10s sending UpdateTrustBundle to a legacy agent that reported no CA fingerprints in Hello.
         if (session.HelloReceived && !session.SupportsTrustBundleSync)
         {
-            logger.LogWarning(
-                "Connected agent {ClusterId} did not report trusted CA fingerprints in Hello; upgrade the agent before rotating the root CA.",
-                session.ClusterId);
+            var snapshot = ca.GetSnapshot();
+            if (!SessionBundleMatches(session, snapshot) || NeedsClientCertRenewal(session, snapshot))
+            {
+                logger.LogWarning(
+                    "Connected agent {ClusterId} did not report trusted CA fingerprints in Hello; upgrade the agent before rotating the root CA.",
+                    session.ClusterId);
+            }
             return;
         }
 
-        await PushTrustBundleToSessionAsync(session, snapshot.TrustBundlePem, needsRenewal, cancellationToken);
+        await PushTrustBundleToSessionAsync(session, requestRenewalWhenNeeded: true, cancellationToken);
     }
 
     public async Task RunMaintenanceTickAsync(CancellationToken cancellationToken)
@@ -316,14 +313,13 @@ public sealed class AgentPkiCoordinator(
         bool requestRenewalWhenNeeded,
         CancellationToken cancellationToken)
     {
-        var snapshot = ca.GetSnapshot();
         var connectedSessions = sessions.ListConnected();
         if (connectedSessions.Count == 0)
         {
             return;
         }
 
-        var tasks = new List<Task>();
+        var tasks = new List<Task>(connectedSessions.Count);
         foreach (var session in connectedSessions)
         {
             // Skip legacy agents that sent Hello without trust-bundle capability.
@@ -332,13 +328,7 @@ public sealed class AgentPkiCoordinator(
                 continue;
             }
 
-            var needsRenewal = requestRenewalWhenNeeded && NeedsClientCertRenewal(session, snapshot);
-            if (SessionBundleMatches(session, snapshot) && !needsRenewal)
-            {
-                continue;
-            }
-
-            tasks.Add(PushTrustBundleToSessionAsync(session, snapshot.TrustBundlePem, needsRenewal, cancellationToken));
+            tasks.Add(PushTrustBundleToSessionAsync(session, requestRenewalWhenNeeded, cancellationToken));
         }
 
         if (tasks.Count > 0)
@@ -349,60 +339,97 @@ public sealed class AgentPkiCoordinator(
 
     private async Task PushTrustBundleToSessionAsync(
         AgentSession session,
-        string trustBundlePem,
-        bool renewClientCertificate,
+        bool requestRenewalWhenNeeded,
         CancellationToken cancellationToken)
     {
+        var pushLock = _sessionPushLocks.GetOrAdd(session.ClusterId, static _ => new SemaphoreSlim(1, 1));
+        await pushLock.WaitAsync(cancellationToken);
         try
         {
-            var reply = await session.SendCommandAsync(new ControlMessage
+            // Re-read the latest PKI snapshot inside the per-cluster push lock so concurrent
+            // reconnect syncs, maintenance prunes, and CA phase transitions never send a stale
+            // bundle out of order or overwrite newly staged trust on the agent.
+            for (var attempt = 0; attempt < 3; attempt++)
             {
-                UpdateTrustBundle = new UpdateTrustBundleRequest
+                if (session.DisconnectedToken.IsCancellationRequested || !sessions.IsCurrent(session.ClusterId, session))
                 {
-                    CaBundlePem = ByteString.CopyFromUtf8(trustBundlePem),
-                    RenewClientCertificate = renewClientCertificate
+                    return;
                 }
-            }, PushTimeout, cancellationToken);
 
-            if (reply.PayloadCase == AgentMessage.PayloadOneofCase.TrustBundleAck)
-            {
-                var ack = reply.TrustBundleAck;
-                if (ack.TrustedCaFingerprints.Count > 0)
+                if (session.HelloReceived && !session.SupportsTrustBundleSync)
                 {
-                    var clusterLock = sessions.GetClusterLock(session.ClusterId);
-                    await clusterLock.WaitAsync(CancellationToken.None);
-                    try
+                    return;
+                }
+
+                var snapshot = ca.GetSnapshot();
+                var needsRenewal = requestRenewalWhenNeeded && NeedsClientCertRenewal(session, snapshot);
+                if (SessionBundleMatches(session, snapshot) && !needsRenewal)
+                {
+                    return;
+                }
+
+                var reply = await session.SendCommandAsync(new ControlMessage
+                {
+                    UpdateTrustBundle = new UpdateTrustBundleRequest
                     {
-                        if (sessions.IsCurrent(session.ClusterId, session))
+                        CaBundlePem = ByteString.CopyFromUtf8(snapshot.TrustBundlePem),
+                        RenewClientCertificate = needsRenewal
+                    }
+                }, PushTimeout, cancellationToken);
+
+                if (reply.PayloadCase == AgentMessage.PayloadOneofCase.TrustBundleAck)
+                {
+                    var ack = reply.TrustBundleAck;
+                    if (ack.TrustedCaFingerprints.Count > 0)
+                    {
+                        var clusterLock = sessions.GetClusterLock(session.ClusterId);
+                        await clusterLock.WaitAsync(CancellationToken.None);
+                        try
                         {
-                            session.UpdateTrustedCaFingerprints(ack.TrustedCaFingerprints);
-                            using var scope = scopeFactory.CreateScope();
-                            var store = scope.ServiceProvider.GetRequiredService<IAgentEnrollmentStore>();
-                            await store.UpdateTrustedCaFingerprintsAsync(
-                                session.ClusterId,
-                                ack.TrustedCaFingerprints,
-                                CancellationToken.None);
+                            if (sessions.IsCurrent(session.ClusterId, session))
+                            {
+                                session.UpdateTrustedCaFingerprints(ack.TrustedCaFingerprints);
+                                using var scope = scopeFactory.CreateScope();
+                                var store = scope.ServiceProvider.GetRequiredService<IAgentEnrollmentStore>();
+                                await store.UpdateTrustedCaFingerprintsAsync(
+                                    session.ClusterId,
+                                    ack.TrustedCaFingerprints,
+                                    CancellationToken.None);
+                            }
+                        }
+                        finally
+                        {
+                            clusterLock.Release();
                         }
                     }
-                    finally
+
+                    logger.LogInformation(
+                        "Synchronized CA trust bundle with agent {ClusterId} (generation={Generation}, fingerprints={Count}, renewalScheduled={RenewalScheduled}).",
+                        session.ClusterId,
+                        snapshot.TrustBundleGeneration,
+                        ack.TrustedCaFingerprints.Count,
+                        ack.RenewalScheduled);
+
+                    // If a CA phase change advanced the trust bundle generation while this RPC was in flight,
+                    // immediately converge the agent to the newer generation before releasing pushLock.
+                    if (ca.TrustBundleGeneration == snapshot.TrustBundleGeneration || ack.RenewalScheduled)
                     {
-                        clusterLock.Release();
+                        return;
                     }
                 }
-
-                logger.LogInformation(
-                    "Synchronized CA trust bundle with agent {ClusterId} (fingerprints={Count}, renewalScheduled={RenewalScheduled}).",
-                    session.ClusterId,
-                    ack.TrustedCaFingerprints.Count,
-                    ack.RenewalScheduled);
-            }
-            else if (reply.PayloadCase == AgentMessage.PayloadOneofCase.Error)
-            {
-                logger.LogWarning(
-                    "Agent {ClusterId} rejected trust bundle update ({Code}): {Message}",
-                    session.ClusterId,
-                    reply.Error.Code,
-                    reply.Error.Message);
+                else if (reply.PayloadCase == AgentMessage.PayloadOneofCase.Error)
+                {
+                    logger.LogWarning(
+                        "Agent {ClusterId} rejected trust bundle update ({Code}): {Message}",
+                        session.ClusterId,
+                        reply.Error.Code,
+                        reply.Error.Message);
+                    return;
+                }
+                else
+                {
+                    return;
+                }
             }
         }
         catch (Exception ex) when (ex is IOException or TimeoutException or OperationCanceledException or ObjectDisposedException)
@@ -412,6 +439,10 @@ public sealed class AgentPkiCoordinator(
                 session.ClusterId,
                 ex.GetType().Name,
                 ex.Message);
+        }
+        finally
+        {
+            pushLock.Release();
         }
     }
 
