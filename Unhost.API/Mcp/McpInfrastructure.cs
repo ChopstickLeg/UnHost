@@ -269,31 +269,146 @@ public sealed class McpClusterResolver(
             StringComparison.OrdinalIgnoreCase);
 
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-        var lines = new List<McpLogLine>();
-        var totalBytes = 0;
-        var truncated = false;
-
-        await foreach (var entry in DockerLogReader.ReadAsync(stream, multiplexed, cancellationToken))
-        {
-            var entryBytes = Encoding.UTF8.GetByteCount(entry.Text);
-            if (lines.Count >= clampedTail || totalBytes + entryBytes > maxBytes)
-            {
-                truncated = true;
-                break;
-            }
-
-            totalBytes += entryBytes;
-            lines.Add(new McpLogLine(entry.Stream, entry.Text));
-        }
+        var (lines, truncated) = await CollectLogLinesAsync(
+            DockerLogReader.ReadAsync(stream, multiplexed, cancellationToken),
+            clampedTail,
+            maxBytes,
+            cancellationToken);
 
         return new McpApplicationLogsResponse(
             inspected.Name,
             cluster.ClusterId,
             cluster.SwarmId,
             clampedTail,
-            lines.Count,
+            lines.Length,
             truncated,
-            lines.ToArray());
+            lines);
+    }
+
+    public static async Task<(McpLogLine[] Lines, bool Truncated)> CollectLogLinesAsync(
+        IAsyncEnumerable<DockerLogEntry> entries,
+        int maxLines,
+        int maxBytes,
+        CancellationToken cancellationToken = default)
+    {
+        var lines = new List<McpLogLine>();
+        var pendingByStream = new Dictionary<string, (StringBuilder Buffer, int Bytes)>(StringComparer.Ordinal);
+        var pendingOrder = new List<string>();
+        var emittedBytes = 0;
+        var pendingBytes = 0;
+        var truncated = false;
+
+        await foreach (var entry in entries.WithCancellation(cancellationToken))
+        {
+            if (string.IsNullOrEmpty(entry.Text))
+                continue;
+
+            if (string.Equals(entry.Stream, "error", StringComparison.Ordinal))
+            {
+                var errorBytes = Encoding.UTF8.GetByteCount(entry.Text);
+                if (lines.Count >= maxLines || emittedBytes + pendingBytes + errorBytes > maxBytes)
+                {
+                    truncated = true;
+                    break;
+                }
+
+                emittedBytes += errorBytes;
+                lines.Add(new McpLogLine(entry.Stream, entry.Text));
+                continue;
+            }
+
+            if (!pendingByStream.TryGetValue(entry.Stream, out var state))
+            {
+                state = (new StringBuilder(), 0);
+                pendingByStream[entry.Stream] = state;
+                pendingOrder.Add(entry.Stream);
+            }
+
+            var text = entry.Text;
+            var offset = 0;
+            while (offset < text.Length)
+            {
+                var newlineIndex = text.IndexOf('\n', offset);
+                var hasNewline = newlineIndex >= 0;
+                var segmentEnd = hasNewline ? newlineIndex : text.Length;
+                var segmentLength = segmentEnd - offset;
+
+                if (segmentLength > 0)
+                {
+                    var segmentSpan = text.AsSpan(offset, segmentLength);
+                    var segmentBytes = Encoding.UTF8.GetByteCount(segmentSpan);
+                    if (emittedBytes + pendingBytes + segmentBytes > maxBytes)
+                    {
+                        truncated = true;
+                        break;
+                    }
+
+                    state.Buffer.Append(segmentSpan);
+                    state.Bytes += segmentBytes;
+                    pendingBytes += segmentBytes;
+                    pendingByStream[entry.Stream] = state;
+                }
+
+                if (hasNewline)
+                {
+                    if (lines.Count >= maxLines)
+                    {
+                        truncated = true;
+                        break;
+                    }
+
+                    if (state.Buffer.Length > 0 && state.Buffer[^1] == '\r')
+                    {
+                        state.Buffer.Length -= 1;
+                        state.Bytes -= 1;
+                        pendingBytes -= 1;
+                    }
+
+                    var lineText = state.Buffer.ToString();
+                    var lineBytes = state.Bytes;
+                    state.Buffer.Clear();
+                    state.Bytes = 0;
+                    pendingByStream[entry.Stream] = state;
+                    pendingBytes -= lineBytes;
+                    emittedBytes += lineBytes;
+                    lines.Add(new McpLogLine(entry.Stream, lineText));
+
+                    offset = newlineIndex + 1;
+                }
+                else
+                {
+                    offset = text.Length;
+                }
+            }
+
+            if (truncated)
+                break;
+        }
+
+        if (!truncated)
+        {
+            foreach (var streamName in pendingOrder)
+            {
+                var state = pendingByStream[streamName];
+                if (state.Buffer.Length == 0)
+                    continue;
+
+                if (lines.Count >= maxLines)
+                {
+                    truncated = true;
+                    break;
+                }
+
+                if (state.Buffer[^1] == '\r')
+                {
+                    state.Buffer.Length -= 1;
+                }
+
+                lines.Add(new McpLogLine(streamName, state.Buffer.ToString()));
+            }
+        }
+
+        return (lines.ToArray(), truncated);
     }
 }
 

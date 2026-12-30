@@ -342,6 +342,55 @@ public sealed class McpApiTests
     }
 
     [Fact]
+    public async Task CollectLogLines_AssemblesMultiChunkLinesSplitsRawStreamLinesAndEnforcesByteCap()
+    {
+        // 1. A single 6 KiB line split across two 4 KiB chunks with maxLines=1 is assembled intact.
+        var part1 = new string('a', 4096);
+        var part2 = new string('b', 2048) + "\n";
+        var (singleLines, singleTruncated) = await McpClusterResolver.CollectLogLinesAsync(
+            ToAsyncEnumerable(
+                new Unhost.Docker.DockerLogEntry("stdout", part1),
+                new Unhost.Docker.DockerLogEntry("stdout", part2)),
+            maxLines: 1,
+            maxBytes: 32 * 1024);
+        Assert.False(singleTruncated);
+        var assembled = Assert.Single(singleLines);
+        Assert.Equal("stdout", assembled.Stream);
+        Assert.Equal(4096 + 2048, assembled.Text.Length);
+
+        // 2. A raw-stream chunk with multiple lines counts logical lines accurately and enforces maxLines.
+        var (multiLines, multiTruncated) = await McpClusterResolver.CollectLogLinesAsync(
+            ToAsyncEnumerable(new Unhost.Docker.DockerLogEntry("combined", "first\r\nsecond\nthird\n")),
+            maxLines: 2,
+            maxBytes: 32 * 1024);
+        Assert.True(multiTruncated);
+        Assert.Equal(2, multiLines.Length);
+        Assert.Equal("first", multiLines[0].Text);
+        Assert.Equal("second", multiLines[1].Text);
+
+        // 3. A line exceeding the byte cap truncates cleanly without overflowing.
+        var (cappedLines, capTruncated) = await McpClusterResolver.CollectLogLinesAsync(
+            ToAsyncEnumerable(
+                new Unhost.Docker.DockerLogEntry("stdout", "ok\n"),
+                new Unhost.Docker.DockerLogEntry("stdout", new string('x', 200) + "\n")),
+            maxLines: 10,
+            maxBytes: 100);
+        Assert.True(capTruncated);
+        var kept = Assert.Single(cappedLines);
+        Assert.Equal("ok", kept.Text);
+    }
+
+    private static async IAsyncEnumerable<Unhost.Docker.DockerLogEntry> ToAsyncEnumerable(
+        params Unhost.Docker.DockerLogEntry[] items)
+    {
+        foreach (var item in items)
+        {
+            yield return item;
+        }
+        await Task.CompletedTask;
+    }
+
+    [Fact]
     public async Task McpTools_SecretsNeverLeakInResponsesOrAuditLogs()
     {
         const string initialSecret = "super-secret-db-password-never-leak";
