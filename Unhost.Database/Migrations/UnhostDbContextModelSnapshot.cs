@@ -15,7 +15,7 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261229063536_AddSwarmApplicationLookupIndexes";
+    public override string LastMigrationId => "20261230230000_AddOperatorUserApiKeys";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -455,6 +455,53 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.ToTable("AspNetUsers");
             });
 
+        modelBuilder.Entity("Unhost.Application.Models.Database.OperatorUserApiKey", b =>
+            {
+                b.Property<string>("Id")
+                    .HasColumnType("TEXT");
+
+                b.Property<long>("CreatedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<long?>("ExpiresAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("KeyHash")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("KeyPrefix")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<long?>("LastUsedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("Name")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<long?>("RevokedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("Scope")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("UserId")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.HasKey("Id");
+
+                b.HasIndex("KeyHash")
+                    .IsUnique();
+
+                b.HasIndex("UserId");
+
+                b.ToTable("OperatorUserApiKeys");
+            });
+
         modelBuilder.Entity("Unhost.Application.Models.Database.RegistryCredential", b =>
             {
                 b.Property<string>("Id")
@@ -688,6 +735,15 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.HasOne("Unhost.Application.Models.Database.SwarmApplication", null)
                     .WithOne()
                     .HasForeignKey("Unhost.Application.Models.Database.ApplicationGitSource", "SwarmId", "ApplicationName")
+                    .OnDelete(DeleteBehavior.Cascade)
+                    .IsRequired();
+            });
+
+        modelBuilder.Entity("Unhost.Application.Models.Database.OperatorUserApiKey", b =>
+            {
+                b.HasOne("Unhost.Application.Models.Database.OperatorUser", null)
+                    .WithMany()
+                    .HasForeignKey("UserId")
                     .OnDelete(DeleteBehavior.Cascade)
                     .IsRequired();
             });

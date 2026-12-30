@@ -92,4 +92,8 @@ namespace Unhost.API.Endpoints;
 [JsonSerializable(typeof(BackupSnapshotResponse[]))]
 [JsonSerializable(typeof(ExportBackupResponse))]
 [JsonSerializable(typeof(RestoreBackupResponse))]
+[JsonSerializable(typeof(CreateOperatorApiKeyRequest))]
+[JsonSerializable(typeof(OperatorApiKeyResponse))]
+[JsonSerializable(typeof(OperatorApiKeyResponse[]))]
+[JsonSerializable(typeof(CreateOperatorApiKeyResponse))]
 internal partial class AppJsonSerializerContext : JsonSerializerContext;

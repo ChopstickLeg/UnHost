@@ -265,6 +265,14 @@ UnHost supports saving multiple S3-compatible backup locations (AWS S3, Cloudfla
 
 See [docs/control-plane-backup.md](docs/control-plane-backup.md) for the complete backup, key custody, and replacement-host recovery runbook.
 
+## Remote MCP server and API keys
+
+UnHost serves its public operator surface over Streamable HTTP MCP at `/mcp` using independently revocable bearer API keys (`read` or `write` scope).
+
+- **API key management:** Sign in to the UI and open **API keys** (`/api-keys`), or call the cookie-authenticated endpoints `GET /api/api-keys`, `POST /api/api-keys`, `POST /api/api-keys/{id}/revoke`, and `DELETE /api/api-keys/{id}`. Raw tokens (`unhost_...`) are shown once at creation time and stored only as SHA-256 hashes.
+- **Scoped access & auditing:** Read-only keys only see and invoke read tools; write tools require `write` scope and emit structured audit logs (`Unhost.API.Mcp.Audit`) recording API key identity, operator identity, client name, non-secret targets, and outcome while updating `LastUsedAt`.
+- **Full tool catalog & endpoint mapping:** See [docs/mcp.md](docs/mcp.md) for Codex setup, the complete tool catalog across local and remote clusters, and the test-checked HTTP-to-MCP mapping.
+
 ## Add a database migration
 
 From the repository root, restore the pinned EF Core CLI and scaffold a migration after changing the Unhost.Database model:
