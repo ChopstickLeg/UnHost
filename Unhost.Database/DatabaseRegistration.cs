@@ -32,6 +32,7 @@ public static class DatabaseRegistration
         services.AddScoped<IApplicationDeploymentStore, ApplicationDeploymentStore>();
         services.AddScoped<ISwarmVolumeStore, SwarmVolumeStore>();
         services.AddScoped<IBackupLocationStore, BackupLocationStore>();
+        services.AddScoped<IOperatorApiKeyStore, OperatorApiKeyStore>();
         return connectionString;
     }
 

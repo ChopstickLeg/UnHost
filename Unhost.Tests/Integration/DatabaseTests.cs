@@ -44,10 +44,14 @@ public sealed class DatabaseTests : IDisposable
         connection.Open();
         using var command = connection.CreateCommand();
         command.CommandText = "SELECT COUNT(*) FROM __EFMigrationsHistory";
-        Assert.Equal(12L, command.ExecuteScalar());
+        Assert.Equal(13L, command.ExecuteScalar());
         command.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'SwarmVolumes'";
         Assert.Equal(1L, command.ExecuteScalar());
         command.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'BackupLocations'";
+        Assert.Equal(1L, command.ExecuteScalar());
+        command.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'OperatorUserApiKeys'";
+        Assert.Equal(1L, command.ExecuteScalar());
+        command.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'IX_OperatorUserApiKeys_KeyHash'";
         Assert.Equal(1L, command.ExecuteScalar());
         command.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'IX_SwarmApplications_SwarmId_IntentId'";
         Assert.Equal(1L, command.ExecuteScalar());
@@ -292,6 +296,63 @@ public sealed class DatabaseTests : IDisposable
             competeBarrier.SetResult();
             var competeResults = await Task.WhenAll(competeTasks);
             Assert.Single(competeResults, won => won);
+        }
+    }
+
+    [Fact]
+    public async Task OperatorApiKeyStore_PersistsRevokesTouchesAndCascadesOnUserDelete()
+    {
+        SqliteMigrations.Apply(ConnectionString);
+        await using (var context = NewContext())
+        {
+            context.Operators.Add(new OperatorUser
+            {
+                Id = "op-1",
+                UserName = "op@example.com",
+                Email = "op@example.com"
+            });
+            await context.SaveChangesAsync();
+        }
+
+        string keyId;
+        string rawToken;
+        await using (var context = NewContext())
+        {
+            var keys = new Unhost.Application.OperatorApiKeys(new OperatorApiKeyStore(context));
+            var created = await keys.CreateAsync("op-1", new("CI Reader", "read", 30));
+            keyId = created.Key.Id;
+            rawToken = created.Token;
+            Assert.StartsWith("unhost_", rawToken, StringComparison.Ordinal);
+            Assert.Equal("active", created.Key.Status);
+            Assert.Equal("read", created.Key.Scope);
+            Assert.NotNull(created.Key.ExpiresAt);
+
+            var validated = await keys.ValidateTokenAsync(rawToken);
+            Assert.NotNull(validated);
+            Assert.Equal(keyId, validated.KeyId);
+            Assert.Equal("op@example.com", validated.UserEmail);
+
+            // Active key cannot be deleted until revoked.
+            await Assert.ThrowsAsync<Unhost.Application.ApplicationProblem>(() => keys.DeleteAsync("op-1", keyId));
+
+            await keys.TouchLastUsedAsync(keyId, force: true);
+            var listed = await keys.ListAsync("op-1");
+            Assert.Single(listed);
+            Assert.NotNull(listed[0].LastUsedAt);
+
+            // Monotonic guard: an older timestamp must not move LastUsedAt backward.
+            var recordedMs = listed[0].LastUsedAt!.Value.ToUnixTimeMilliseconds();
+            await new OperatorApiKeyStore(context).TouchLastUsedAsync(keyId, recordedMs - 10_000, minIntervalMs: 0);
+            var afterOlderTouch = await keys.ListAsync("op-1");
+            Assert.Equal(recordedMs, afterOlderTouch[0].LastUsedAt!.Value.ToUnixTimeMilliseconds());
+
+            var revoked = await keys.RevokeAsync("op-1", keyId);
+            Assert.Equal("revoked", revoked.Status);
+            Assert.NotNull(revoked.RevokedAt);
+            Assert.Null(await keys.ValidateTokenAsync(rawToken));
+
+            await keys.DeleteAsync("op-1", keyId);
+            Assert.Empty(await keys.ListAsync("op-1"));
         }
     }
 

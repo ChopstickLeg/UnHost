@@ -1,14 +1,17 @@
 using System.Net;
 using Microsoft.AspNetCore.Antiforgery;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Unhost.API;
 using Unhost.API.Agents;
+using Unhost.API.Auth;
+using Unhost.API.Endpoints;
+using Unhost.API.Mcp;
 using Unhost.API.Recovery;
 using Unhost.Application;
-using Unhost.API.Endpoints;
 using Unhost.Application.Models.Database;
 using Unhost.Caddy;
 using Unhost.Database;
@@ -109,7 +112,11 @@ builder.Services.AddIdentityCore<OperatorUser>(options =>
     .AddSignInManager();
 
 builder.Services.AddAuthentication(IdentityConstants.ApplicationScheme)
+    .AddScheme<AuthenticationSchemeOptions, ApiKeyAuthenticationHandler>(
+        ApiKeyAuthenticationHandler.SchemeName,
+        configureOptions: null)
     .AddIdentityCookies();
+
 
 builder.Services.ConfigureApplicationCookie(options =>
 {
@@ -118,8 +125,39 @@ builder.Services.ConfigureApplicationCookie(options =>
     options.Cookie.SameSite = SameSiteMode.Lax;
 });
 
-builder.Services.AddAuthorization();
+builder.Services.AddAuthorization(options =>
+{
+    options.AddPolicy(McpPolicies.Read, policy => policy
+        .AddAuthenticationSchemes(ApiKeyAuthenticationHandler.SchemeName)
+        .RequireAuthenticatedUser());
+    options.AddPolicy(McpPolicies.Write, policy => policy
+        .AddAuthenticationSchemes(ApiKeyAuthenticationHandler.SchemeName)
+        .RequireAuthenticatedUser()
+        .RequireClaim(ApiKeyAuthenticationHandler.ScopeClaimType, OperatorApiKeys.WriteScope));
+});
 builder.Services.AddProblemDetails();
+builder.Services.AddHttpContextAccessor();
+
+builder.Services.AddMcpServer(options =>
+    {
+        options.ServerInfo = new() { Name = "UnHost", Version = "1.0.0" };
+    })
+    .WithHttpTransport(options =>
+    {
+        options.Stateless = true;
+    })
+    .AddAuthorizationFilters()
+    .WithRequestFilters(filters =>
+    {
+        filters.AddCallToolFilter(McpAuditFilter.Filter);
+    })
+    .WithTools<ClusterMcpTools>(McpToolExecution.SerializerOptions)
+    .WithTools<ApplicationMcpTools>(McpToolExecution.SerializerOptions)
+    .WithTools<VolumeMcpTools>(McpToolExecution.SerializerOptions)
+    .WithTools<IngressMcpTools>(McpToolExecution.SerializerOptions)
+    .WithTools<GitBuildMcpTools>(McpToolExecution.SerializerOptions)
+    .WithTools<RegistryMcpTools>(McpToolExecution.SerializerOptions)
+    .WithTools<BackupMcpTools>(McpToolExecution.SerializerOptions);
 
 builder.Services.AddValidation();
 
@@ -188,6 +226,9 @@ builder.Services.AddSingleton<IRegistryValidator>(_ => new RegistryValidator(new
 {
     Timeout = TimeSpan.FromSeconds(15)
 }));
+builder.Services.AddScoped<OperatorApiKeys>();
+builder.Services.AddScoped<AgentOperations>();
+builder.Services.AddScoped<McpClusterResolver>();
 builder.Services.AddScoped<RegistryCredentials>();
 builder.Services.AddScoped<BackupLocations>();
 builder.Services.AddScoped<GitBuilds>();
@@ -269,6 +310,7 @@ var apiEndpoints = app.MapGroup("/api")
     .DisableCookieRedirect();
 
 apiEndpoints.MapIdentityEndpoints();
+apiEndpoints.MapApiKeyEndpoints();
 apiEndpoints.MapStatusEndpoints();
 apiEndpoints.MapDockerEndpoints();
 apiEndpoints.MapCaddyEndpoints();
@@ -281,6 +323,9 @@ if (configuredAgentGrpcPort is not null)
 {
     app.MapGrpcService<AgentControlGrpcService>();
 }
+
+app.MapMcp("/mcp")
+    .RequireAuthorization(McpPolicies.Read);
 
 app.MapFallback("/api/{**path}", () => Results.NotFound());
 app.MapFallbackToFile("index.html");

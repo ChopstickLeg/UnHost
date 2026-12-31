@@ -20,6 +20,7 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
     public DbSet<ApplicationDeployment> ApplicationDeployments => Set<ApplicationDeployment>();
     public DbSet<SwarmVolume> SwarmVolumes => Set<SwarmVolume>();
     public DbSet<BackupLocation> BackupLocations => Set<BackupLocation>();
+    public DbSet<OperatorUserApiKey> OperatorUserApiKeys => Set<OperatorUserApiKey>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -139,6 +140,16 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
             location.Property(x => x.Id).ValueGeneratedNever();
             location.Property(x => x.ForcePathStyle).HasDefaultValue(false);
             location.HasIndex(x => x.Name).IsUnique();
+        });
+
+        modelBuilder.Entity<OperatorUserApiKey>(apiKey =>
+        {
+            apiKey.ToTable("OperatorUserApiKeys");
+            apiKey.HasKey(x => x.Id);
+            apiKey.Property(x => x.Id).ValueGeneratedNever();
+            apiKey.HasOne<OperatorUser>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
+            apiKey.HasIndex(x => x.KeyHash).IsUnique();
+            apiKey.HasIndex(x => x.UserId);
         });
     }
 }

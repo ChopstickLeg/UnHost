@@ -7,7 +7,6 @@ using Unhost.Agent.V1;
 using Unhost.API.Agents;
 using Unhost.Application;
 using Unhost.Application.Models.DTO.Request;
-using Unhost.Caddy;
 using Unhost.Docker;
 using Unhost.Git;
 using DeployRequest = Unhost.Application.Models.DTO.Request.CreateServiceRequest;
@@ -383,7 +382,7 @@ internal static partial class Agents
                 target.Gate,
                 caddy,
                 docker,
-                remoteProbe: (swarm, hostname, ct) => ProbeRemoteIngressAsync(session, swarm, hostname, ct));
+                remoteProbe: (swarm, hostname, ct) => AgentOperations.ProbeRemoteIngressAsync(session, swarm, hostname, ct));
 
             return await action(apps, routes, target.SwarmId, target.Cancellation);
         }
@@ -433,44 +432,6 @@ internal static partial class Agents
             var status = error is OperationCanceledException ? 504 : 502;
             return Results.Problem(error.Message, statusCode: status);
         }
-    }
-
-    private static async Task<IngressProbeResult> ProbeRemoteIngressAsync(
-        AgentSession session,
-        string swarmId,
-        string hostname,
-        CancellationToken cancellationToken)
-    {
-        var reply = await session.SendCommandAsync(
-            new ControlMessage
-            {
-                ProbeIngressRoute = new ProbeIngressRouteRequest
-                {
-                    SwarmId = swarmId,
-                    Hostname = hostname
-                }
-            },
-            TimeSpan.FromSeconds(15),
-            cancellationToken);
-
-        if (reply.PayloadCase == AgentMessage.PayloadOneofCase.Error)
-        {
-            var status = reply.Error.StatusCode is >= 400 and <= 599 ? reply.Error.StatusCode : 502;
-            throw new ApplicationProblem(status, reply.Error.Message);
-        }
-
-        if (reply.PayloadCase != AgentMessage.PayloadOneofCase.ProbeIngressRoute)
-        {
-            throw new ApplicationProblem(502, $"Agent returned unexpected ingress probe payload '{reply.PayloadCase}'.");
-        }
-
-        var probe = reply.ProbeIngressRoute;
-        return new IngressProbeResult(
-            probe.DnsAddresses.ToArray(),
-            string.IsNullOrWhiteSpace(probe.DnsError) ? null : probe.DnsError,
-            string.IsNullOrWhiteSpace(probe.PortError) ? null : probe.PortError,
-            string.IsNullOrWhiteSpace(probe.CertificateError) ? null : probe.CertificateError,
-            probe.HttpStatus > 0 ? probe.HttpStatus : null);
     }
 
     private static async Task<IResult> Logs([AsParameters] Target target, string id, int? tail, HttpContext context)
