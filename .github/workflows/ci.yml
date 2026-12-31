@@ -11,20 +11,23 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   DOTNET_CLI_TELEMETRY_OPTOUT: '1'
   DOTNET_NOLOGO: '1'
+  UNHOST_DOCKERHUB_IMAGE: docker.io/chopstickleg/unhost
+  UNHOST_AGENT_DOCKERHUB_IMAGE: docker.io/chopstickleg/unhost-agent
 
 jobs:
   installer:
-    name: Installer (${{ matrix.host }})
+    name: Installer (${{ matrix.script }}, ${{ matrix.host }})
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
+        script: [api, agent]
         host: [clean, stopped, manager, worker]
     steps:
       - uses: actions/checkout@v7
@@ -32,8 +35,9 @@ jobs:
           persist-credentials: false
       - name: Exercise the installer on a disposable host
         env:
+          INSTALLER_SCRIPT: ${{ matrix.script }}
           HOST_STATE: ${{ matrix.host }}
-        run: bash .github/test-installer.sh "$HOST_STATE"
+        run: bash .github/test-installer.sh "$INSTALLER_SCRIPT" "$HOST_STATE"
 
   backend:
     name: C# unit and integration tests
@@ -89,13 +93,24 @@ jobs:
           if-no-files-found: error
 
   native-container:
-    name: Linux Native AOT smoke, browser tests, and publish
+    name: Linux Native AOT smoke and browser tests (${{ matrix.arch }})
     needs: [backend, frontend]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
-    permissions:
-      contents: read
-      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            platform: linux/amd64
+            rid: linux-x64
+            run_e2e: true
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            rid: linux-arm64
+            run_e2e: false
     env:
       UNHOST_SMOKE_IMAGE: unhost-ci:${{ github.sha }}
       UNHOST_SMOKE_AGENT_IMAGE_TAG: unhost-agent-ci:${{ github.sha }}
@@ -114,23 +129,23 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64
+          platforms: ${{ matrix.platform }}
           load: true
           tags: ${{ env.UNHOST_SMOKE_IMAGE }}
           labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          cache-from: type=gha,scope=api
-          cache-to: type=gha,mode=max,scope=api
+          cache-from: type=gha,scope=api-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=api-${{ matrix.arch }}
       - name: Publish Linux Native AOT agent container locally
         uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile.agent
-          platforms: linux/amd64
+          platforms: ${{ matrix.platform }}
           load: true
           tags: ${{ env.UNHOST_SMOKE_AGENT_IMAGE_TAG }}
           labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          cache-from: type=gha,scope=agent
-          cache-to: type=gha,mode=max,scope=agent
+          cache-from: type=gha,scope=agent-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=agent-${{ matrix.arch }}
       - name: Smoke-test the published container (local Swarm)
         run: >-
           dotnet test UnHost.slnx --configuration Release
@@ -146,50 +161,36 @@ jobs:
           --filter "Category=Smoke"
           --logger "trx;LogFileName=smoke-remote.trx" --results-directory TestResults
       - name: Install browser test dependencies
+        if: matrix.run_e2e
         run: npm ci --prefix unhost-ui
       - name: Install Chromium
+        if: matrix.run_e2e
         working-directory: unhost-ui
         run: npm exec -- playwright install --with-deps chromium
       - name: Test the published container through Chromium
+        if: matrix.run_e2e
         working-directory: unhost-ui
         run: npm run test:e2e
       - name: Export the tested Linux executable and UI
         run: |
           container_id=$(docker create "$UNHOST_SMOKE_IMAGE")
           trap 'docker rm "$container_id"' EXIT
-          mkdir -p artifacts/linux-x64
-          docker cp "$container_id:/app/." artifacts/linux-x64/
-          tar -czf artifacts/unhost-linux-x64.tar.gz -C artifacts/linux-x64 .
+          mkdir -p "artifacts/${{ matrix.rid }}"
+          docker cp "$container_id:/app/." "artifacts/${{ matrix.rid }}/"
+          tar -czf "artifacts/unhost-${{ matrix.rid }}.tar.gz" -C "artifacts/${{ matrix.rid }}" .
       - uses: actions/upload-artifact@v7
         with:
-          name: unhost-linux-x64
-          path: artifacts/unhost-linux-x64.tar.gz
+          name: unhost-${{ matrix.rid }}
+          path: artifacts/unhost-${{ matrix.rid }}.tar.gz
           if-no-files-found: error
-      - name: Sign in to GHCR
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Push the exact smoke-tested image
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        env:
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          image="ghcr.io/${REPOSITORY,,}"
-          docker tag "$UNHOST_SMOKE_IMAGE" "$image:sha-$GITHUB_SHA"
-          docker tag "$UNHOST_SMOKE_IMAGE" "$image:latest"
-          docker push "$image:sha-$GITHUB_SHA"
-          docker push "$image:latest"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: native-smoke-test-results
+          name: native-smoke-test-results-${{ matrix.arch }}
           path: TestResults/*.trx
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
-        if: always()
+        if: always() && matrix.run_e2e
         with:
           name: browser-test-results
           path: |
@@ -197,3 +198,115 @@ jobs:
             TestResults/browser-artifacts/
             TestResults/playwright-report/
           if-no-files-found: error
+
+  publish-arch:
+    name: Push Docker Hub images (${{ matrix.arch }})
+    needs: [installer, native-container]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            platform: linux/amd64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify Docker Hub credentials are configured
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [[ -z "$DOCKERHUB_USERNAME" || -z "$DOCKERHUB_TOKEN" ]]; then
+            echo 'DOCKERHUB_USERNAME and DOCKERHUB_TOKEN repository secrets must be set to publish images to Docker Hub.' >&2
+            exit 1
+          fi
+      - uses: docker/setup-buildx-action@v4
+      - name: Sign in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Push API image by digest
+        id: build_api
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=api-${{ matrix.arch }}
+          outputs: type=image,name=${{ env.UNHOST_DOCKERHUB_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - name: Push Agent image by digest
+        id: build_agent
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.agent
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=agent-${{ matrix.arch }}
+          outputs: type=image,name=${{ env.UNHOST_AGENT_DOCKERHUB_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - name: Export pushed image digests
+        run: |
+          mkdir -p digests
+          printf '%s\n' '${{ steps.build_api.outputs.digest }}' > "digests/api-${{ matrix.arch }}"
+          printf '%s\n' '${{ steps.build_agent.outputs.digest }}' > "digests/agent-${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dockerhub-digests-${{ matrix.arch }}
+          path: digests/
+          retention-days: 1
+          if-no-files-found: error
+
+  publish-manifest:
+    name: Publish multi-arch manifests to Docker Hub
+    needs: [publish-arch]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download pushed image digests
+        uses: actions/download-artifact@v7
+        with:
+          pattern: dockerhub-digests-*
+          merge-multiple: true
+          path: digests
+      - uses: docker/setup-buildx-action@v4
+      - name: Sign in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Create and push multi-arch manifests
+        run: |
+          api_amd64=$(<digests/api-amd64)
+          api_arm64=$(<digests/api-arm64)
+          agent_amd64=$(<digests/agent-amd64)
+          agent_arm64=$(<digests/agent-arm64)
+          for digest in "$api_amd64" "$api_arm64" "$agent_amd64" "$agent_arm64"; do
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid digest: $digest" >&2; exit 1; }
+          done
+
+          docker buildx imagetools create \
+            -t "${UNHOST_DOCKERHUB_IMAGE}:sha-${GITHUB_SHA}" \
+            -t "${UNHOST_DOCKERHUB_IMAGE}:latest" \
+            "${UNHOST_DOCKERHUB_IMAGE}@${api_amd64}" \
+            "${UNHOST_DOCKERHUB_IMAGE}@${api_arm64}"
+
+          docker buildx imagetools create \
+            -t "${UNHOST_AGENT_DOCKERHUB_IMAGE}:sha-${GITHUB_SHA}" \
+            -t "${UNHOST_AGENT_DOCKERHUB_IMAGE}:latest" \
+            "${UNHOST_AGENT_DOCKERHUB_IMAGE}@${agent_amd64}" \
+            "${UNHOST_AGENT_DOCKERHUB_IMAGE}@${agent_arm64}"
+
+          docker buildx imagetools inspect "${UNHOST_DOCKERHUB_IMAGE}:sha-${GITHUB_SHA}"
+          docker buildx imagetools inspect "${UNHOST_AGENT_DOCKERHUB_IMAGE}:sha-${GITHUB_SHA}"

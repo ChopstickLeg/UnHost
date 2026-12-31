@@ -5,7 +5,22 @@ set -euo pipefail
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]] ||
     { echo 'Run this test on a disposable GitHub-hosted VM.' >&2; exit 1; }
 
-host_state=${1:?Pass clean, stopped, manager, or worker.}
+if [[ $# == 1 ]]; then
+    installer_script=api
+    host_state=$1
+elif [[ $# == 2 ]]; then
+    installer_script=$1
+    host_state=$2
+else
+    echo 'Usage: test-installer.sh [api|agent] <clean|stopped|manager|worker>' >&2
+    exit 1
+fi
+
+case $installer_script in
+    api|agent) ;;
+    *) echo "Unknown installer script: $installer_script" >&2; exit 1 ;;
+esac
+
 test_dir=$(mktemp -d)
 registry_pid=
 cleanup() {
@@ -31,19 +46,38 @@ if [[ $host_state == worker ]]; then
     token=$(docker exec installer-swarm-manager docker swarm join-token -q worker)
     docker swarm join --token "$token" "$manager_ip:2377"
     [[ $(docker info -f '{{.Swarm.LocalNodeState}} {{.Swarm.ControlAvailable}}') == 'active false' ]]
-    if sudo bash install.sh >"$test_dir/output" 2>&1; then
-        echo 'Installer unexpectedly accepted a Swarm worker.' >&2
-        exit 1
+
+    if [[ $installer_script == api ]]; then
+        # shellcheck disable=SC2024
+        if sudo bash install.sh >"$test_dir/output" 2>&1; then
+            echo 'Installer unexpectedly accepted a Swarm worker.' >&2
+            exit 1
+        fi
+        output=$(cat "$test_dir/output")
+        printf '%s\n' "$output"
+        [[ $output == *'This host is a Swarm worker.'* ]]
+        sudo test ! -e /opt/unhost
+    else
+        # shellcheck disable=SC2024
+        if sudo env \
+            UNHOST_CONTROL_PLANE_URL=https://127.0.0.1:8443 \
+            UNHOST_CA_FINGERPRINT=test-fingerprint \
+            UNHOST_JOIN_TOKEN=test-token \
+            UNHOST_CLUSTER_ID=worker-test-1234 \
+            bash install-agent.sh >"$test_dir/output" 2>&1; then
+            echo 'Agent installer unexpectedly accepted a Swarm worker.' >&2
+            exit 1
+        fi
+        output=$(cat "$test_dir/output")
+        printf '%s\n' "$output"
+        [[ $output == *'This host is a Swarm worker.'* ]]
+        sudo test ! -e /opt/unhost-agent
     fi
-    output=$(cat "$test_dir/output")
-    printf '%s\n' "$output"
-    [[ $output == *'This host is a Swarm worker.'* ]]
-    sudo test ! -e /opt/unhost
     exit 0
 fi
 
 # Run the fixture registry directly on the VM so it survives stopping or
-# removing Docker. The fixture serves the status response the installer expects.
+# removing Docker.
 registry_container=$(docker create registry:2)
 docker cp "$registry_container:/bin/registry" "$test_dir/registry"
 docker rm "$registry_container" >/dev/null
@@ -59,18 +93,44 @@ EOF
 registry_pid=$!
 curl -fsS --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:5000/v2/ >/dev/null
 
-image=127.0.0.1:5000/unhost-fixture:ci
-docker build -t "$image" - <<'EOF'
+cluster_id=12345678-abcd-ef01-2345-6789abcdef01
+broken_agent_image=127.0.0.1:5000/unhost-agent-broken:BrokenTag
+
+if [[ $installer_script == api ]]; then
+    image=127.0.0.1:5000/unhost-fixture:CI
+    docker build -t "$image" - <<'EOF'
 FROM busybox:1.37
 RUN mkdir -p /www/api && printf '%s\n' '{"setupComplete":false}' > /www/api/status
 USER 1654
 CMD ["httpd", "-f", "-p", "8080", "-h", "/www"]
 EOF
-docker push "$image"
+    docker push "$image"
+else
+    image=127.0.0.1:5000/unhost-agent-fixture:CI
+    # Sleep 4s before persisting credentials to verify install-agent.sh waits for delayed enrollment.
+    docker build -t "$image" - <<EOF
+FROM busybox:1.37
+RUN mkdir -p /data && chown 1654 /data
+USER 1654
+CMD ["sh", "-c", "if [ ! -s /data/agent.pem ]; then sleep 4; printf '%s\n' '$cluster_id' > /data/cluster-id.txt && printf '%s\n' ca > /data/ca.crt && printf '%s\n' key > /data/agent.pem; fi; sleep 300"]
+EOF
+    docker push "$image"
+
+    docker build -t "$broken_agent_image" - <<'EOF'
+FROM busybox:1.37
+USER 1654
+CMD ["sh", "-c", "echo simulated-crash >&2; exit 1"]
+EOF
+    docker push "$broken_agent_image"
+fi
 
 case $host_state in
     clean)
-        expected='Installing Docker Engine and Compose.'
+        if [[ $installer_script == api ]]; then
+            expected='Installing Docker Engine and Compose.'
+        else
+            expected='Installing Docker Engine.'
+        fi
         sudo systemctl stop docker.service docker.socket
         packages=()
         for package in docker-ce docker-ce-cli docker-ce-rootless-extras docker-buildx-plugin \
@@ -111,28 +171,103 @@ case $host_state in
         ;;
 esac
 
-sudo env UNHOST_IMAGE="$image" bash install.sh | tee "$test_dir/output"
-output=$(cat "$test_dir/output")
-[[ $output == *"$expected"* ]]
-[[ $output == *'UnHost is running at http://127.0.0.1:8080'* ]]
-[[ $(curl -fsS http://127.0.0.1:8080/api/status) == '{"setupComplete":false}' ]]
-sudo docker compose version
-pinned_image=$(sudo cat /opt/unhost/image.txt)
-[[ $pinned_image =~ ^127\.0\.0\.1:5000/unhost-fixture@sha256:[a-f0-9]{64}$ ]]
+if [[ $installer_script == api ]]; then
+    # Exercise piped stdin invocation (matching curl -fsSL ... | sudo bash).
+    # shellcheck disable=SC2002
+    cat install.sh | sudo env UNHOST_IMAGE="$image" bash | tee "$test_dir/output"
+    output=$(cat "$test_dir/output")
+    [[ $output == *"$expected"* ]]
+    [[ $output == *'UnHost is running at http://127.0.0.1:8080'* ]]
+    [[ $output == *'Remote agent gRPC endpoint is listening on 0.0.0.0:8443.'* ]]
+    [[ $(curl -fsS http://127.0.0.1:8080/api/status) == '{"setupComplete":false}' ]]
+    sudo docker compose version
+    pinned_image=$(sudo cat /opt/unhost/image.txt)
+    [[ $pinned_image =~ ^127\.0\.0\.1:5000/unhost-fixture@sha256:[a-f0-9]{64}$ ]]
+    sudo grep -q '"0.0.0.0:8443:8443"' /opt/unhost/compose.yaml
 
-if [[ $host_state == clean ]]; then
-    sudo test -s /etc/apt/sources.list.d/unhost-docker.sources
-    sudo test -s /etc/apt/keyrings/unhost-docker.asc
-fi
+    if [[ $host_state == clean ]]; then
+        sudo test -s /etc/apt/sources.list.d/unhost-docker.sources
+        sudo test -s /etc/apt/keyrings/unhost-docker.asc
+    fi
 
-if [[ $host_state == stopped ]]; then
-    bootstrap_checksum=$(sudo sha256sum /opt/unhost/bootstrap.txt)
-    # Remove the newline to also exercise a manually edited, otherwise valid pin.
-    printf '%s' "$pinned_image" | sudo tee /opt/unhost/image.txt >/dev/null
-    kill "$registry_pid"
-    wait "$registry_pid" || true
-    registry_pid=
-    sudo bash install.sh
-    [[ $(sudo cat /opt/unhost/image.txt) == "$pinned_image" ]]
-    [[ $(sudo sha256sum /opt/unhost/bootstrap.txt) == "$bootstrap_checksum" ]]
+    if [[ $host_state == stopped ]]; then
+        bootstrap_checksum=$(sudo sha256sum /opt/unhost/bootstrap.txt)
+        # Remove the newline to also exercise a manually edited, otherwise valid pin.
+        printf '%s' "$pinned_image" | sudo tee /opt/unhost/image.txt >/dev/null
+        kill "$registry_pid"
+        wait "$registry_pid" || true
+        registry_pid=
+        sudo env UNHOST_GRPC_BIND=none bash install.sh
+        [[ $(sudo cat /opt/unhost/image.txt) == "$pinned_image" ]]
+        [[ $(sudo sha256sum /opt/unhost/bootstrap.txt) == "$bootstrap_checksum" ]]
+        if sudo grep -q ':8443' /opt/unhost/compose.yaml; then
+            echo 'Unexpected 8443 port mapping when UNHOST_GRPC_BIND=none.' >&2
+            exit 1
+        fi
+        # Image-only rerun must preserve UNHOST_GRPC_BIND=none rather than republishing 0.0.0.0:8443.
+        sudo env UNHOST_IMAGE="$pinned_image" bash install.sh
+        if sudo grep -q ':8443' /opt/unhost/compose.yaml; then
+            echo 'Image-only rerun unexpectedly republished port 8443.' >&2
+            exit 1
+        fi
+    fi
+else
+    container_name=unhost-agent-12345678
+    data_volume="unhost-agent-$cluster_id"
+
+    # Exercise piped stdin invocation (matching curl -fsSL ... | sudo env ... bash).
+    # shellcheck disable=SC2002
+    cat install-agent.sh | sudo env \
+        UNHOST_AGENT_IMAGE="$image" \
+        UNHOST_CONTROL_PLANE_URL=https://10.0.0.10:8443 \
+        UNHOST_CA_FINGERPRINT=0123456789abcdef \
+        UNHOST_CA_CERTIFICATE=dGVzdC1jYQ== \
+        UNHOST_JOIN_TOKEN=test-join-token \
+        UNHOST_CLUSTER_ID="$cluster_id" \
+        bash | tee "$test_dir/output"
+    output=$(cat "$test_dir/output")
+    [[ $output == *"$expected"* ]]
+    [[ $output == *"UnHost agent container $container_name is running"* ]]
+
+    pinned_image=$(sudo cat "/opt/unhost-agent/$cluster_id/image.txt")
+    [[ $pinned_image =~ ^127\.0\.0\.1:5000/unhost-agent-fixture@sha256:[a-f0-9]{64}$ ]]
+    [[ $(sudo cat "/opt/unhost-agent/$cluster_id/control-plane-url.txt") == 'https://10.0.0.10:8443' ]]
+    [[ $(sudo docker volume inspect --format '{{index .Labels "unhost.ingress.admin"}}' unhost-caddy-admin) == true ]]
+    sudo docker volume inspect "$data_volume" >/dev/null
+    [[ $(sudo docker container inspect --format '{{.State.Running}}' "$container_name") == true ]]
+    container_env=$(sudo docker container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$container_name")
+    [[ $container_env == *'UNHOST_CONTROL_PLANE_URL=https://10.0.0.10:8443'* ]]
+    [[ $container_env == *'UNHOST_JOIN_TOKEN=test-join-token'* ]]
+    [[ $container_env == *'UNHOST_CA_FINGERPRINT=0123456789abcdef'* ]]
+    [[ $container_env == *'UNHOST_CA_CERTIFICATE=dGVzdC1jYQ=='* ]]
+    [[ $container_env == *"UNHOST_AGENT_IMAGE_DIGEST=${pinned_image#*@}"* ]]
+
+    if [[ $host_state == clean ]]; then
+        sudo test -s /etc/apt/sources.list.d/unhost-docker.sources
+        sudo test -s /etc/apt/keyrings/unhost-docker.asc
+    fi
+
+    if [[ $host_state == stopped ]]; then
+        # Failed upgrade must roll back and restore the working container.
+        # shellcheck disable=SC2024
+        if sudo env UNHOST_CLUSTER_ID="$cluster_id" UNHOST_AGENT_IMAGE="$broken_agent_image" bash install-agent.sh >"$test_dir/rollback" 2>&1; then
+            echo 'Agent installer unexpectedly succeeded with a crashing image.' >&2
+            exit 1
+        fi
+        [[ $(sudo docker container inspect --format '{{.State.Running}}' "$container_name") == true ]]
+        [[ $(sudo docker container inspect --format '{{.Config.Image}}' "$container_name") == "$pinned_image" ]]
+
+        # Exercise idempotent re-run / upgrade after enrollment without saved URL file or registry.
+        sudo rm -f "/opt/unhost-agent/$cluster_id/control-plane-url.txt"
+        printf '%s' "$pinned_image" | sudo tee "/opt/unhost-agent/$cluster_id/image.txt" >/dev/null
+        kill "$registry_pid"
+        wait "$registry_pid" || true
+        registry_pid=
+        sudo env UNHOST_CLUSTER_ID="$cluster_id" bash install-agent.sh
+        [[ $(sudo cat "/opt/unhost-agent/$cluster_id/image.txt") == "$pinned_image" ]]
+        [[ $(sudo cat "/opt/unhost-agent/$cluster_id/control-plane-url.txt") == 'https://10.0.0.10:8443' ]]
+        upgraded_env=$(sudo docker container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$container_name")
+        [[ $upgraded_env == *'UNHOST_CONTROL_PLANE_URL=https://10.0.0.10:8443'* ]]
+        [[ $upgraded_env != *'UNHOST_JOIN_TOKEN='* ]]
+    fi
 fi
