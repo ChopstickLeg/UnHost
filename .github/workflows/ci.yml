@@ -202,11 +202,17 @@ jobs:
   native-container-gate:
     name: Linux Native AOT smoke, browser tests, and publish
     needs: [native-container]
+    if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Confirm multi-arch Native AOT checks passed
-        run: echo "Linux Native AOT smoke and browser tests passed on amd64 and arm64."
+        run: |
+          if [[ '${{ needs.native-container.result }}' != 'success' ]]; then
+            echo "Multi-arch Native AOT checks did not succeed (result: ${{ needs.native-container.result }})." >&2
+            exit 1
+          fi
+          echo "Linux Native AOT smoke and browser tests passed on amd64 and arm64."
 
   publish-arch:
     name: Push Docker Hub images (${{ matrix.arch }})
