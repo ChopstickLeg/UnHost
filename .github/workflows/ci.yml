@@ -199,6 +199,15 @@ jobs:
             TestResults/playwright-report/
           if-no-files-found: error
 
+  native-container-gate:
+    name: Linux Native AOT smoke, browser tests, and publish
+    needs: [native-container]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Confirm multi-arch Native AOT checks passed
+        run: echo "Linux Native AOT smoke and browser tests passed on amd64 and arm64."
+
   publish-arch:
     name: Push Docker Hub images (${{ matrix.arch }})
     needs: [installer, native-container]

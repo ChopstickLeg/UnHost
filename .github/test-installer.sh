@@ -210,6 +210,13 @@ if [[ $installer_script == api ]]; then
             echo 'Image-only rerun unexpectedly republished port 8443.' >&2
             exit 1
         fi
+        # Legacy compose.yaml with a private gRPC mapping (and no grpc-bind.txt/grpc-port.txt) must preserve its bind and host port.
+        sudo rm -f /opt/unhost/grpc-bind.txt /opt/unhost/grpc-port.txt
+        sudo sed -i 's|"127.0.0.1:8080:8080"|"127.0.0.1:8080:8080"\n      - "127.0.0.1:9443:8443"|' /opt/unhost/compose.yaml
+        sudo env UNHOST_IMAGE="$pinned_image" bash install.sh
+        sudo grep -q '"127.0.0.1:9443:8443"' /opt/unhost/compose.yaml
+        [[ $(sudo cat /opt/unhost/grpc-bind.txt) == '127.0.0.1' ]]
+        [[ $(sudo cat /opt/unhost/grpc-port.txt) == '9443' ]]
     fi
 else
     container_name=unhost-agent-12345678

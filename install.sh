@@ -223,22 +223,77 @@ EOF
     flock -n 9 || die 'Another UnHost installer is running.'
     cd "$install_dir"
 
+    parse_legacy_grpc_from_compose() {
+        local file=$1
+        local -a matches=()
+        local line stripped cleaned in_ports=false ports_indent=0 indent=0
+        while IFS= read -r line || [[ -n $line ]]; do
+            stripped=${line%%#*}
+            [[ $stripped =~ ^[[:space:]]*$ ]] && continue
+            if [[ $stripped =~ ^([[:space:]]*) ]]; then
+                indent=${#BASH_REMATCH[1]}
+            fi
+            if $in_ports && (( indent <= ports_indent )); then
+                in_ports=false
+            fi
+            if ! $in_ports; then
+                if [[ $stripped =~ ^([[:space:]]*)ports:[[:space:]]*$ ]]; then
+                    in_ports=true
+                    ports_indent=${#BASH_REMATCH[1]}
+                fi
+                continue
+            fi
+            cleaned=$(printf '%s' "$stripped" | sed -E "s/^[[:space:]]*-[[:space:]]*//; s/^[[:space:]]+//; s/[[:space:]]+$//; s/^[\"']//; s/[\"']$//")
+            if [[ $cleaned =~ ^(.*):([0-9]{1,5}):8443(/tcp)?$ ]]; then
+                matches+=("${BASH_REMATCH[1]}|${BASH_REMATCH[2]}")
+            elif [[ $cleaned =~ ^([0-9]{1,5}):8443(/tcp)?$ ]]; then
+                matches+=("0.0.0.0|${BASH_REMATCH[1]}")
+            elif [[ $cleaned =~ (^|:)8443(/tcp)?$ ]] ||
+                [[ $stripped =~ ^[[:space:]]*(-[[:space:]]*)?target:[[:space:]]*[\"\']?8443[\"\']?[[:space:]]*$ ]]; then
+                printf 'UNPARSEABLE\n'
+                return 0
+            fi
+        done < "$file"
+        if (( ${#matches[@]} == 0 )); then
+            printf 'NONE\n'
+        elif (( ${#matches[@]} == 1 )); then
+            printf '%s\n' "${matches[0]}"
+        else
+            printf 'UNPARSEABLE\n'
+        fi
+    }
+
     local grpc_bind=${UNHOST_GRPC_BIND:-}
+    local grpc_port=${UNHOST_GRPC_PORT:-}
+    local legacy_grpc=''
+    if [[ ! -s grpc-bind.txt && -s compose.yaml ]] && [[ -z $grpc_bind || -z $grpc_port ]]; then
+        legacy_grpc=$(parse_legacy_grpc_from_compose compose.yaml)
+        if [[ $legacy_grpc == UNPARSEABLE ]]; then
+            if [[ $grpc_bind != none && ( -z $grpc_bind || -z $grpc_port ) ]]; then
+                die 'Existing compose.yaml has a custom port 8443 mapping that could not be migrated automatically. Set UNHOST_GRPC_BIND and UNHOST_GRPC_PORT explicitly.'
+            fi
+        fi
+    fi
+
     if [[ -z $grpc_bind ]]; then
         if [[ -s grpc-bind.txt ]]; then
             IFS= read -r grpc_bind < grpc-bind.txt || [[ -n $grpc_bind ]]
-        elif [[ -s compose.yaml ]] && ! grep -qE ':8443(/tcp)?["'\'']?([[:space:]]|$)' compose.yaml; then
+        elif [[ $legacy_grpc == NONE ]]; then
             grpc_bind=none
             printf '%s\n' 'Existing installation does not publish port 8443; keeping UNHOST_GRPC_BIND=none. Pass UNHOST_GRPC_BIND=0.0.0.0 to enable remote agents.'
+        elif [[ -n $legacy_grpc && $legacy_grpc != UNPARSEABLE ]]; then
+            grpc_bind=${legacy_grpc%|*}
+            printf 'Preserving existing gRPC bind address (%s) from compose.yaml.\n' "$grpc_bind"
         else
             grpc_bind=0.0.0.0
         fi
     fi
 
-    local grpc_port=${UNHOST_GRPC_PORT:-}
     if [[ -z $grpc_port ]]; then
         if [[ -s grpc-port.txt ]]; then
             IFS= read -r grpc_port < grpc-port.txt || [[ -n $grpc_port ]]
+        elif [[ -n $legacy_grpc && $legacy_grpc != NONE && $legacy_grpc != UNPARSEABLE ]]; then
+            grpc_port=${legacy_grpc#*|}
         else
             grpc_port=8443
         fi
