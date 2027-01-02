@@ -39,7 +39,7 @@ npm.cmd run test:e2e --prefix unhost-ui
 
 Playwright starts a fresh container and volume for each test and drives headless Chromium through the actual UI. It checks bootstrap and password errors, account creation, rejected sign-in, anonymous access, login, reload, session restoration after container recreation, and logout. The browser manages cookies normally and all API requests reach the Native AOT executable. No responses or application modules are mocked. Each test cleans up its container and volume. Reports go to `TestResults/browser.xml` and `TestResults/playwright-report`; failed tests retain screenshots, traces, and container logs in the report artifacts. Browser tests are included in the TypeScript type check.
 
-[CI](.github/workflows/ci.yml) runs on pull requests, pushes to `main`, and manual dispatch. C# and TypeScript checks must pass before it builds the Linux x64 Native AOT image and runs the HTTP smoke tests and Playwright browser tests against it. Successful runs upload the test reports and a `unhost-linux-x64` artifact containing the executable and UI. Pushes to `main` also publish the exact tested image to `ghcr.io/chopstickleg/unhost:latest` and `ghcr.io/chopstickleg/unhost:sha-<full-commit-sha>`, using the workflow's `GITHUB_TOKEN`. Pull requests do not publish images. The repository must allow GitHub Actions and grant its token package write access for publication.
+[CI](.github/workflows/ci.yml) runs on pull requests, pushes to `main`, and manual dispatch. C# and TypeScript checks must pass before it builds the Linux x64 and arm64 Native AOT API and Agent images and runs the HTTP smoke tests (local Swarm and remote gRPC agent) on both architectures plus Playwright browser tests on x64. Successful runs upload the test reports and `unhost-linux-x64` / `unhost-linux-arm64` artifacts containing the executable and UI. Pushes to `main` publish multi-arch (`linux/amd64` and `linux/arm64`) manifests to Docker Hub at `chopstickleg/unhost` and `chopstickleg/unhost-agent` tagged with `:latest` and `:sha-<full-commit-sha>`, using the `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` repository secrets. Pull requests do not publish images.
 
 ## Debug locally in Visual Studio
 
@@ -105,19 +105,27 @@ Re-run `docker compose up --build` after code changes. This setup runs the publi
 
 ## Install on a Linux server
 
-Run this command from a checkout on the host that will run UnHost.
+Run this single command on the Linux host that will run UnHost (no repository checkout or Docker Hub login required):
 
 ```bash
-sudo bash install.sh
+curl -fsSL https://raw.githubusercontent.com/ChopstickLeg/UnHost/main/install.sh | sudo bash
 ```
 
 The installer can install Docker Engine and the Compose plugin on Ubuntu and Debian releases supported by Docker's package repository. On other Linux distributions, install Docker Engine, the Compose plugin, and curl first. The installer checks the local Engine, stops on a Swarm worker, and starts UnHost on a standalone Engine or a manager. Swarm initialization and import are separate operator actions.
 
-UnHost uses a named data volume and keeps its installer configuration under `/opt/unhost`. The installer pins the image digest on first install and reuses it on subsequent runs. Use `sudo UNHOST_IMAGE=ghcr.io/chopstickleg/unhost:sha-<commit> bash install.sh` to select a specific published build. The installer mounts the local Docker socket, which grants UnHost administrative access to the Engine.
+UnHost pulls the public multi-arch (`linux/amd64` and `linux/arm64`) image `chopstickleg/unhost:latest` from Docker Hub by default, uses a named data volume, and keeps its installer configuration under `/opt/unhost`. The installer pins the image digest on first install and reuses that pinned digest on subsequent runs without contacting the registry. Pass `UNHOST_IMAGE` explicitly to upgrade to `:latest` or to a specific commit tag or digest:
 
-The setup page listens on loopback. To open it from another machine, run `ssh -L 8080:127.0.0.1:8080 user@server` and browse to `http://localhost:8080`. Read the bootstrap secret on the server with `sudo cat /opt/unhost/bootstrap.txt`. Set `UNHOST_PORT` when running the installer to use a different port.
+```bash
+curl -fsSL https://raw.githubusercontent.com/ChopstickLeg/UnHost/main/install.sh | sudo env UNHOST_IMAGE=chopstickleg/unhost:latest bash
+```
 
-CI exercises the installer on separate Ubuntu VMs with Docker removed, Docker stopped, an active Swarm manager, and an active worker. The installer tests use a local fixture image. The Native AOT smoke and browser jobs exercise the UnHost application image.
+The installer mounts the local Docker socket, which grants UnHost administrative access to the Engine.
+
+The setup page listens on loopback (`127.0.0.1:8080` by default). To open it from another machine, run `ssh -L 8080:127.0.0.1:8080 user@server` and browse to `http://localhost:8080`. Read the bootstrap secret on the server with `sudo cat /opt/unhost/bootstrap.txt`. Set `UNHOST_PORT` to use a different dashboard port.
+
+The remote Swarm agent gRPC endpoint is published on `0.0.0.0:8443` by default on fresh installs so remote Swarm managers can enroll out of the box (mTLS + single-use join token). Set `UNHOST_GRPC_BIND` (for example a private-network IP or `none` to disable publishing) and `UNHOST_GRPC_PORT` to customize it; both settings are saved under `/opt/unhost` and preserved across image-only upgrades.
+
+CI exercises both `install.sh` and `install-agent.sh` on separate Ubuntu VMs with Docker removed, Docker stopped, an active Swarm manager, and an active worker. The installer tests use local fixture images. The Native AOT smoke and browser jobs exercise the UnHost API and Agent images.
 
 ## First-run setup
 
@@ -127,12 +135,18 @@ Before setup, generate a random bootstrap secret and save it outside the checkou
 
 ## Deploy to a remote swarm
 
-1. Publish the API's agent gRPC port on an address reachable by the remote manager. The API image listens on TCP 8443 by default. The development Compose file publishes only the dashboard port. Add a mapping for 8443 on your private network and allow connections from the manager.
-2. Open **Remote swarms → Add remote swarm**. Enter the reachable HTTPS address (for example `https://10.0.0.10:8443` or `https://unhost.internal:8443`) and follow the generated instructions on the remote Linux host. UnHost automatically adds that host or IP to the control plane's gRPC TLS certificate without a restart. For headless or pre-configured deployments, you can also seed extra certificate SANs with `UnHost__AgentGrpcHostnames` (comma-separated DNS names or IPs, for example `UnHost__AgentGrpcHostnames=10.0.0.10,unhost.internal`). The agent needs Docker socket access. Keep the single-use token private.
+1. Ensure TCP `8443` on the control plane is reachable from the remote Swarm manager. `install.sh` publishes `0.0.0.0:8443` by default (customizable via `UNHOST_GRPC_BIND` and `UNHOST_GRPC_PORT`); allow inbound TCP `8443` on your host firewall or private network. The local development `compose.yaml` publishes only the dashboard port.
+2. Open **Remote swarms → Add remote swarm**. Enter the reachable HTTPS address (for example `https://10.0.0.10:8443` or `https://unhost.internal:8443`) and copy-paste the generated single-command `curl -fsSL https://raw.githubusercontent.com/ChopstickLeg/UnHost/main/install-agent.sh | sudo env ... bash` invocation onto the remote Linux host. `install-agent.sh` installs Docker Engine if missing (Ubuntu/Debian), creates the `unhost-caddy-admin` and agent `/data` volumes, pulls and pins the public `chopstickleg/unhost-agent:latest` Docker Hub image, and starts the agent container with no repository checkout or registry login required. UnHost automatically adds the control-plane host or IP to its gRPC TLS certificate without a restart. For headless or pre-configured deployments, you can also seed extra certificate SANs with `UnHost__AgentGrpcHostnames` (comma-separated DNS names or IPs, for example `UnHost__AgentGrpcHostnames=10.0.0.10,unhost.internal`). The agent needs Docker socket access. Keep the single-use token private.
 3. Select the connected manager. Choose **Initialize Swarm** for a standalone engine or **Set up ingress** if an existing swarm needs it.
 4. Open **Applications** on that manager to deploy a web app or worker. Open **Public routes** to publish a managed web app. Point DNS at the remote ingress manager. The workspace URL includes both the agent and swarm IDs. Open an application to stream its logs. Set **Tail** to 0 and select **Reconnect** to see only new output.
 
-Build the API and agent from the same revision. When upgrading the agent, recreate it with its existing `/data` volume, Docker socket and Caddy admin volume. The agent's `/data` volume stores only its mTLS identity; application ownership records, deployment history, and the control-plane CA live in the control plane's `/data` volume and should be backed up there. Run one managing agent per swarm.
+Keep the API and agent on matching revisions. Rerunning `install-agent.sh` without `UNHOST_AGENT_IMAGE` keeps the pinned digest in `/opt/unhost-agent/<cluster-id>/image.txt`. To upgrade an enrolled agent to `:latest` or a specific build while preserving its `/data` volume and mTLS identity, pass `UNHOST_AGENT_IMAGE` explicitly:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ChopstickLeg/UnHost/main/install-agent.sh | sudo env UNHOST_CLUSTER_ID=<cluster-id> UNHOST_AGENT_IMAGE=chopstickleg/unhost-agent:latest bash
+```
+
+The agent's `/data` volume stores only its mTLS identity; application ownership records, deployment history, and the control-plane CA live in the control plane's `/data` volume and should be backed up there. Run one managing agent per swarm.
 
 To test remote ingress, run `docker build -f Dockerfile.agent -t unhost-agent:local .` and set `$env:UNHOST_SMOKE_AGENT_IMAGE = 'unhost-agent:local'` alongside `UNHOST_SMOKE_IMAGE` before running the smoke tests. Leave the agent variable unset to test local ingress.
 

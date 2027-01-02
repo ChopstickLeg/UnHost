@@ -7,6 +7,8 @@ import { Label } from '@/components/ui/label'
 import { enroll, type Enrollment } from '@/lib/agents'
 import { copyText } from '@/lib/clipboard'
 
+const AGENT_INSTALL_SCRIPT_URL = 'https://raw.githubusercontent.com/ChopstickLeg/UnHost/main/install-agent.sh'
+
 const emit = defineEmits<{ close: [], waiting: [id: string] }>()
 const label = ref('')
 const endpoint = ref(`https://${location.hostname}:8443`)
@@ -25,17 +27,14 @@ function quote(value: string) {
 const command = computed(() => {
   const token = issued.value
   if (!token || expired.value) return ''
-  return 'docker volume create --label unhost.ingress.admin=true unhost-caddy-admin &&\n' + [
-    `docker run -d --name ${quote('unhost-agent-' + token.clusterId.slice(0, 8))} --restart unless-stopped`,
-    '--group-add "$(stat -c %g /var/run/docker.sock)"',
-    '-v /var/run/docker.sock:/var/run/docker.sock',
-    '-v unhost-caddy-admin:/run/unhost-caddy',
-    `-v ${quote('unhost-agent-' + token.clusterId + ':/data')}`,
-    `-e UNHOST_CONTROL_PLANE_URL=${quote(endpoint.value)}`,
-    `-e UNHOST_CA_FINGERPRINT=${quote(token.caFingerprintSha256)}`,
-    `-e UNHOST_CA_CERTIFICATE=${quote(token.caCertificateBase64)}`,
-    `-e UNHOST_JOIN_TOKEN=${quote(token.token)}`,
-    'unhost-agent:local',
+  return [
+    `curl -fsSL ${AGENT_INSTALL_SCRIPT_URL} | sudo env`,
+    `UNHOST_CONTROL_PLANE_URL=${quote(endpoint.value)}`,
+    `UNHOST_CA_FINGERPRINT=${quote(token.caFingerprintSha256)}`,
+    `UNHOST_CA_CERTIFICATE=${quote(token.caCertificateBase64)}`,
+    `UNHOST_JOIN_TOKEN=${quote(token.token)}`,
+    `UNHOST_CLUSTER_ID=${quote(token.clusterId)}`,
+    'bash',
   ].join(' \\' + '\n  ')
 })
 
@@ -76,7 +75,7 @@ async function copy() {
 <template>
   <form class="space-y-4 rounded-xl border bg-card p-5 text-sm" @submit.prevent="generate">
     <h3 class="text-lg font-semibold">Connect a remote host</h3>
-    <p class="text-muted-foreground">Use a Linux host with Docker. For an existing swarm, run the agent on a manager.</p>
+    <p class="text-muted-foreground">Run on a remote Linux host (Docker is installed automatically on Ubuntu and Debian). For an existing swarm, run on a manager.</p>
     <div v-if="!issued || expired" class="grid max-w-3xl gap-4 sm:grid-cols-2">
       <div class="space-y-2">
         <Label for="agent-label">Name (optional)</Label>
@@ -90,9 +89,7 @@ async function copy() {
     </div>
     <p v-if="expired" role="status">The token expired. Generate a new command to try again.</p>
     <template v-else-if="issued">
-      <p>On the remote host, build the agent from the UnHost repository root.</p>
-      <pre class="overflow-x-auto rounded bg-muted p-3 text-xs">docker build -f Dockerfile.agent -t unhost-agent:local .</pre>
-      <p>Run this command on the same host. Keep the single-use token private. It expires {{ new Date(issued.expiresAt).toLocaleString() }}.</p>
+      <p>Run this command on the remote host to install and enroll the agent. Keep the single-use token private. It expires {{ new Date(issued.expiresAt).toLocaleString() }}.</p>
       <pre class="overflow-x-auto rounded bg-muted p-3 text-xs"><code>{{ command }}</code></pre>
       <p role="status" class="text-muted-foreground">Waiting for the agent to enroll…</p>
     </template>

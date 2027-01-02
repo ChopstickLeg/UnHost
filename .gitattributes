@@ -3,6 +3,7 @@
 ###############################################################################
 * text=auto
 install.sh text eol=lf
+install-agent.sh text eol=lf
 .github/test-installer.sh text eol=lf
 
 ###############################################################################

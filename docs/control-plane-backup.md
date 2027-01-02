@@ -62,10 +62,10 @@ Running Swarm services and Caddy HTTPS routes remain online throughout this proc
 1. Install UnHost on the replacement Linux host:
 
    ```bash
-   sudo bash install.sh
+   curl -fsSL https://raw.githubusercontent.com/ChopstickLeg/UnHost/main/install.sh | sudo bash
    ```
 
-2. If this control plane manages **remote agents**, ensure port `8443` is published in `/opt/unhost/compose.yaml` and—if the replacement host has a new DNS hostname or IP address—add it to `UnHost__AgentGrpcHostnames` so UnHost signs its gRPC server certificate with the new SAN under the restored CA:
+2. `install.sh` publishes port `8443` by default. If this control plane manages **remote agents** and the replacement host has a new DNS hostname or IP address, add it to `UnHost__AgentGrpcHostnames` in `/opt/unhost/compose.yaml` so UnHost signs its gRPC server certificate with the new SAN under the restored CA:
 
    ```yaml
    environment:
