@@ -28,6 +28,8 @@ export interface ApplicationGitSource {
   gitHubRepositoryFullName?: string | null
   autoDeployEnabled?: boolean
   autoDeployBranch?: string | null
+  useInternalRegistry?: boolean
+  effectiveTargetRepository?: string | null
 }
 
 export interface GitBuildSummary {
@@ -94,7 +96,7 @@ export interface CreateGitApplicationInput {
   gitRef: string
   dockerfilePath?: string
   buildContext?: string
-  targetRepository: string
+  targetRepository?: string | null
   registryCredentialId?: string | null
   gitUsername?: string | null
   gitToken?: string | null
@@ -108,6 +110,8 @@ export interface CreateGitApplicationInput {
   gitHubRepositoryFullName?: string | null
   autoDeployEnabled?: boolean
   autoDeployBranch?: string | null
+  useInternalRegistry?: boolean
+  effectiveTargetRepository?: string | null
 }
 
 export interface UpsertApplicationGitSourceInput {
@@ -115,7 +119,7 @@ export interface UpsertApplicationGitSourceInput {
   defaultRef: string
   dockerfilePath?: string
   buildContext?: string
-  targetRepository: string
+  targetRepository?: string | null
   registryCredentialId?: string | null
   gitUsername?: string | null
   gitToken?: string | null
@@ -126,6 +130,8 @@ export interface UpsertApplicationGitSourceInput {
   gitHubRepositoryFullName?: string | null
   autoDeployEnabled?: boolean
   autoDeployBranch?: string | null
+  useInternalRegistry?: boolean
+  effectiveTargetRepository?: string | null
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -244,7 +250,7 @@ export async function deployGitApplication(
     gitRef: input.gitRef,
     dockerfilePath: input.dockerfilePath || 'Dockerfile',
     buildContext: input.buildContext || '.',
-    targetRepository: input.targetRepository,
+    targetRepository: input.targetRepository?.trim() || null,
   }
   if (input.registryCredentialId) body.registryCredentialId = input.registryCredentialId
   if (input.gitUsername) body.gitUsername = input.gitUsername
@@ -296,7 +302,7 @@ export async function upsertApplicationGitSource(
     defaultRef: input.defaultRef,
     dockerfilePath: input.dockerfilePath || 'Dockerfile',
     buildContext: input.buildContext || '.',
-    targetRepository: input.targetRepository,
+    targetRepository: input.targetRepository?.trim() || null,
     registryCredentialId: input.registryCredentialId || null,
     clearGitCredentials: Boolean(input.clearGitCredentials),
   }

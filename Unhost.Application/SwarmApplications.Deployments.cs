@@ -163,8 +163,12 @@ public sealed partial class SwarmApplications
             }
             else
             {
-                resolvedAuth = default;
-                headerToSend = DockerRegistryAuthConfig.EmptyHeader;
+                resolvedAuth = registries is not null
+                    ? await registries.ResolveAuthForImageAsync(null, null, snapshot.Image, cancellation)
+                    : default;
+                headerToSend = !string.IsNullOrWhiteSpace(resolvedAuth.EncodedHeader)
+                    ? resolvedAuth.EncodedHeader
+                    : DockerRegistryAuthConfig.EmptyHeader;
                 effectiveAuthFrom = null;
             }
 
@@ -301,7 +305,8 @@ public sealed partial class SwarmApplications
                 application.PendingRegistryCredentialId is not null ||
                 application.PendingUpdateVersion is not null ||
                 application.PendingExpectsRollout ||
-                application.PendingExpiresAt is not null)
+                application.PendingExpiresAt is not null ||
+                application.PreservedPreviousSpec is not null)
             {
                 var nextPrevious = willRollout && !string.Equals(oldCredentialId, nextCredentialId, StringComparison.Ordinal)
                     ? oldCredentialId
@@ -312,6 +317,7 @@ public sealed partial class SwarmApplications
                 application.PendingUpdateVersion = null;
                 application.PendingExpectsRollout = false;
                 application.PendingExpiresAt = null;
+                application.PreservedPreviousSpec = null;
                 await store.SaveAsync(CancellationToken.None);
                 if (nextPrevious is not null)
                     gate.MarkApplicationsDirty();
@@ -892,8 +898,12 @@ public sealed partial class SwarmApplications
             }
             else
             {
-                resolvedAuth = default;
-                headerToSend = DockerRegistryAuthConfig.EmptyHeader;
+                resolvedAuth = registries is not null
+                    ? await registries.ResolveAuthForImageAsync(null, null, workingSnapshot.Image, cancellation)
+                    : default;
+                headerToSend = !string.IsNullOrWhiteSpace(resolvedAuth.EncodedHeader)
+                    ? resolvedAuth.EncodedHeader
+                    : DockerRegistryAuthConfig.EmptyHeader;
             }
 
             var restoredLabels = StampLabels(
@@ -1044,7 +1054,8 @@ public sealed partial class SwarmApplications
                 application.PendingRegistryCredentialId is not null ||
                 application.PendingUpdateVersion is not null ||
                 application.PendingExpectsRollout ||
-                application.PendingExpiresAt is not null)
+                application.PendingExpiresAt is not null ||
+                application.PreservedPreviousSpec is not null)
             {
                 var nextPrevious = willRollout && !string.Equals(oldCredentialId, nextCredentialId, StringComparison.Ordinal)
                     ? oldCredentialId
@@ -1055,6 +1066,7 @@ public sealed partial class SwarmApplications
                 application.PendingUpdateVersion = null;
                 application.PendingExpectsRollout = false;
                 application.PendingExpiresAt = null;
+                application.PreservedPreviousSpec = null;
                 await store.SaveAsync(CancellationToken.None);
                 if (nextPrevious is not null)
                     gate.MarkApplicationsDirty();

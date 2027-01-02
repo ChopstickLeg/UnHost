@@ -12,6 +12,7 @@ using Unhost.Docker;
 using Unhost.Docker.Models;
 using Unhost.Git;
 using Unhost.GitHub;
+using Unhost.Registry;
 
 namespace Unhost.Application;
 
@@ -88,6 +89,7 @@ public sealed class GitBuildExecutionPlan
     public required string DockerfilePath { get; init; }
     public required string BuildContext { get; init; }
     public required string TargetRepository { get; init; }
+    public bool UseInternalRegistry { get; init; }
     public string? GitUsername { get; init; }
     public string? GitToken { get; set; }
     public string? GitHubAppId { get; init; }
@@ -566,81 +568,162 @@ public sealed class GitBuildCoordinator : IDisposable
             await AppendRedactedLogAsync("build", $"Preparing build context '{plan.BuildContext}' with Dockerfile '{plan.DockerfilePath}'...");
             await PersistSnapshotBestEffortAsync(run);
 
-            using (var buildCts = CancellationTokenSource.CreateLinkedTokenSource(run.Token))
-            {
-                buildCts.CancelAfter(_timeouts.EffectiveBuildTimeout);
-                await BuildContextArchiver.CreateTarArchiveAsync(
-                    repoDir,
-                    plan.BuildContext,
-                    plan.DockerfilePath,
-                    tarPath,
-                    buildCts.Token);
-
-                await AppendRedactedLogAsync("build", $"Building image {ephemeralBuildTag} on configured builder ({_builder.Mode})...");
-                var labels = new Dictionary<string, string>(StringComparer.Ordinal)
-                {
-                    ["unhost.build.id"] = plan.BuildId,
-                    ["unhost.git.commit"] = resolvedCommit,
-                    ["unhost.application"] = plan.ApplicationName
-                };
-
-                await using var tarStream = new FileStream(
-                    tarPath, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 64 * 1024, useAsync: true);
-                await _builder.BuildImageAsync(
-                    tarStream,
-                    plan.DockerfilePath,
-                    ephemeralBuildTag,
-                    labels,
-                    plan.RegistryAuth.BuildRegistryConfigHeader,
-                    line => AppendRedactedLogAsync("build", line),
-                    buildCts.Token);
-            }
-
-            // Stage 3: Push
-            currentStage = "push";
-            run.TransitionStage("running", "push");
-            await AppendRedactedLogAsync("push", $"Pushing {ephemeralBuildTag} to registry...");
-            await PersistSnapshotBestEffortAsync(run);
-
+            var isInternalPush = plan.UseInternalRegistry || plan.RegistryAuth.IsManagedInternalRegistry;
+            IDisposable? internalPushLease = null;
+            IDisposable? inFlightDigestLease = null;
             string pushedDigest;
-            using (var pushCts = CancellationTokenSource.CreateLinkedTokenSource(run.Token))
-            {
-                pushCts.CancelAfter(_timeouts.EffectivePushTimeout);
-                pushedDigest = await _builder.PushImageAsync(
-                    plan.TargetRepository,
-                    tagSuffix,
-                    plan.RegistryAuth.PushAuthHeader,
-                    line => AppendRedactedLogAsync("push", line),
-                    pushCts.Token);
-            }
-
-            var pinnedImage = $"{plan.TargetRepository}@{pushedDigest}";
-            run.SetImageArtifact(pushedDigest, pinnedImage);
-            await AppendRedactedLogAsync("push", $"Pushed image digest {pinnedImage}.");
-            await PersistSnapshotBestEffortAsync(run);
-
-            // Best-effort removal of ephemeral build tag on builder so Swarm nodes rely only on the registry.
-            await _builder.RemoveImageTagAsync(ephemeralBuildTag, CancellationToken.None);
-            ephemeralBuildTag = null;
-
-            // Deployment commitment boundary: once we cross into Swarm deployment, user cancellation is rejected
-            // so a build can never report "canceled" while Swarm deploys the service or skips Git source persistence.
-            if (!run.TryEnterDeployCommitment())
-            {
-                throw new OperationCanceledException();
-            }
-
-            // Stage 4: Deploy through existing image workflow
-            currentStage = "deploy";
-            run.TransitionStage("running", "deploy");
-            await AppendRedactedLogAsync("deploy", $"Deploying {pinnedImage} to Swarm '{plan.SwarmId}'...");
-            await PersistSnapshotBestEffortAsync(run);
-
+            string pinnedImage;
             string deployedServiceId;
-            using (var deployCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token))
+            try
             {
-                deployCts.CancelAfter(_timeouts.EffectiveDeployTimeout);
-                deployedServiceId = await DeployPinnedImageAsync(plan, pinnedImage, resolvedCommit, deployCts.Token);
+                var buildRegistryConfigHeader = plan.RegistryAuth.BuildRegistryConfigHeader;
+                var pushAuthHeader = plan.RegistryAuth.PushAuthHeader;
+                InternalRegistryCoordinator? internalCoordinator = null;
+
+                using (var buildCts = CancellationTokenSource.CreateLinkedTokenSource(run.Token))
+                {
+                    buildCts.CancelAfter(_timeouts.EffectiveBuildTimeout);
+                    await BuildContextArchiver.CreateTarArchiveAsync(
+                        repoDir,
+                        plan.BuildContext,
+                        plan.DockerfilePath,
+                        tarPath,
+                        buildCts.Token);
+
+                    if (isInternalPush)
+                    {
+                        using var registryScope = _scopeFactory.CreateScope();
+                        var internalRegistry = registryScope.ServiceProvider.GetService<InternalRegistryService>();
+                        internalCoordinator = registryScope.ServiceProvider.GetService<InternalRegistryCoordinator>();
+
+                        // Acquire push lease BEFORE BuildImageAsync so credential rotation or GC cannot
+                        // invalidate internal base-image pulls during build, push, or deployment submission.
+                        if (internalCoordinator is not null)
+                        {
+                            internalPushLease = await internalCoordinator.AcquirePushLeaseAsync(buildCts.Token);
+                        }
+
+                        if (internalRegistry is not null)
+                        {
+                            await AppendRedactedLogAsync("build", "Ensuring UnHost internal container registry is running...");
+                            var ready = await internalRegistry.EnsureReadyAsync(buildCts.Token);
+                            redactor.AddBasicCredentials(ready.Username, ready.Password);
+
+                            if (!InternalRegistryNaming.MatchesInternalRegistry(
+                                plan.TargetRepository, ready.LocalPort, ready.PublicHostname))
+                            {
+                                throw new ApplicationProblem(
+                                    409,
+                                    $"The UnHost internal container registry endpoint changed to '{ready.EffectiveHost}' while this build was running. Retry the build to push to the current endpoint.");
+                            }
+
+                            // Refresh BOTH build-stage (base image pull) and push-stage auth headers under
+                            // the lease so a rotation while queued or cloning never breaks either stage.
+                            var imageHost = RegistryAddress.ImageRegistryHost(plan.TargetRepository);
+                            var dockerServer = RegistryAddress.ToDockerServerAddress(imageHost);
+                            var refreshedConfig = new DockerRegistryAuthConfig(
+                                ready.Username,
+                                ready.Password,
+                                dockerServer);
+                            var refreshedPushHeader = refreshedConfig.EncodeHeader();
+                            var refreshedBuildConfigHeader = DockerRegistryAuthConfig.EncodeRegistryConfigHeader(
+                                new Dictionary<string, DockerRegistryAuthConfig>(StringComparer.Ordinal)
+                                {
+                                    [dockerServer] = refreshedConfig
+                                });
+                            redactor.AddEncodedHeader(refreshedPushHeader);
+                            redactor.AddEncodedHeader(refreshedBuildConfigHeader);
+                            pushAuthHeader = refreshedPushHeader;
+                            buildRegistryConfigHeader = refreshedBuildConfigHeader;
+                        }
+                    }
+
+                    await AppendRedactedLogAsync("build", $"Building image {ephemeralBuildTag} on configured builder ({_builder.Mode})...");
+                    var labels = new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["unhost.build.id"] = plan.BuildId,
+                        ["unhost.git.commit"] = resolvedCommit,
+                        ["unhost.application"] = plan.ApplicationName
+                    };
+
+                    await using var tarStream = new FileStream(
+                        tarPath, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 64 * 1024, useAsync: true);
+                    await _builder.BuildImageAsync(
+                        tarStream,
+                        plan.DockerfilePath,
+                        ephemeralBuildTag,
+                        labels,
+                        buildRegistryConfigHeader,
+                        line => AppendRedactedLogAsync("build", line),
+                        buildCts.Token);
+                }
+
+                // Stage 3: Push
+                currentStage = "push";
+                run.TransitionStage("running", "push");
+
+                using (var pushCts = CancellationTokenSource.CreateLinkedTokenSource(run.Token))
+                {
+                    pushCts.CancelAfter(_timeouts.EffectivePushTimeout);
+
+                    await AppendRedactedLogAsync("push", $"Pushing {ephemeralBuildTag} to registry...");
+                    await PersistSnapshotBestEffortAsync(run);
+
+                    pushedDigest = await _builder.PushImageAsync(
+                        plan.TargetRepository,
+                        tagSuffix,
+                        pushAuthHeader,
+                        line => AppendRedactedLogAsync("push", line),
+                        pushCts.Token);
+
+                    pinnedImage = $"{plan.TargetRepository}@{pushedDigest}";
+                    run.SetImageArtifact(pushedDigest, pinnedImage);
+                    await AppendRedactedLogAsync("push", $"Pushed image digest {pinnedImage}.");
+
+                    // Register the pushed digest in-memory and durably persist it while holding the
+                    // internal push lease through deployment submission so neither GC nor endpoint
+                    // changes can race between push and Swarm service deployment.
+                    if (internalCoordinator is not null &&
+                        InternalRegistryNaming.TryExtractManagedRepositoryPath(plan.TargetRepository, out var managedRepo))
+                    {
+                        inFlightDigestLease = internalCoordinator.RegisterInFlightDigest(managedRepo, pushedDigest);
+                    }
+
+                    if (!await TryPersistSnapshotWithRetryAsync(run))
+                    {
+                        throw new ApplicationProblem(
+                            503,
+                            "The pushed image digest could not be durably recorded in the database. Retry the build once storage is healthy.");
+                    }
+                }
+
+                // Best-effort removal of ephemeral build tag on builder so Swarm nodes rely only on the registry.
+                await _builder.RemoveImageTagAsync(ephemeralBuildTag, CancellationToken.None);
+                ephemeralBuildTag = null;
+
+                // Deployment commitment boundary: once we cross into Swarm deployment, user cancellation is rejected
+                // so a build can never report "canceled" while Swarm deploys the service or skips Git source persistence.
+                if (!run.TryEnterDeployCommitment())
+                {
+                    throw new OperationCanceledException();
+                }
+
+                // Stage 4: Deploy through existing image workflow
+                currentStage = "deploy";
+                run.TransitionStage("running", "deploy");
+                await AppendRedactedLogAsync("deploy", $"Deploying {pinnedImage} to Swarm '{plan.SwarmId}'...");
+                await PersistSnapshotBestEffortAsync(run);
+
+                using (var deployCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token))
+                {
+                    deployCts.CancelAfter(_timeouts.EffectiveDeployTimeout);
+                    deployedServiceId = await DeployPinnedImageAsync(plan, pinnedImage, resolvedCommit, deployCts.Token);
+                }
+            }
+            finally
+            {
+                inFlightDigestLease?.Dispose();
+                internalPushLease?.Dispose();
             }
 
             await AppendRedactedLogAsync("deploy", $"Deployment submitted for service '{deployedServiceId}'.");
@@ -783,6 +866,7 @@ public sealed class GitBuildCoordinator : IDisposable
                 ? gitProtector.Protect(plan.GitToken, plan.SwarmId, plan.ApplicationName, plan.Repository.Origin)
                 : null;
 
+            var persistedTargetRepo = plan.UseInternalRegistry ? string.Empty : plan.TargetRepository;
             var existingSource = await gitStore.FindSourceAsync(plan.SwarmId, plan.ApplicationName, CancellationToken.None);
             if (existingSource is null)
             {
@@ -794,7 +878,8 @@ public sealed class GitBuildCoordinator : IDisposable
                     DefaultRef = plan.GitRef,
                     DockerfilePath = plan.DockerfilePath,
                     BuildContext = plan.BuildContext,
-                    TargetRepository = plan.TargetRepository,
+                    TargetRepository = persistedTargetRepo,
+                    UseInternalRegistry = plan.UseInternalRegistry,
                     RegistryCredentialId = plan.RegistryAuth.CredentialId,
                     GitUsername = plan.GitUsername,
                     EncryptedGitSecret = encryptedGitSecret,
@@ -814,7 +899,8 @@ public sealed class GitBuildCoordinator : IDisposable
                 existingSource.DefaultRef = plan.GitRef;
                 existingSource.DockerfilePath = plan.DockerfilePath;
                 existingSource.BuildContext = plan.BuildContext;
-                existingSource.TargetRepository = plan.TargetRepository;
+                existingSource.TargetRepository = persistedTargetRepo;
+                existingSource.UseInternalRegistry = plan.UseInternalRegistry;
                 existingSource.RegistryCredentialId = plan.RegistryAuth.CredentialId;
                 existingSource.GitUsername = plan.GitUsername;
                 existingSource.EncryptedGitSecret = encryptedGitSecret;
@@ -988,13 +1074,13 @@ public sealed class GitBuildCoordinator : IDisposable
         }
     }
 
-    private async Task PersistTerminalSnapshotWithRetryAsync(ActiveBuildRun run)
+    private async Task<bool> TryPersistSnapshotWithRetryAsync(ActiveBuildRun run)
     {
         var snapshot = run.Snapshot();
         for (var attempt = 0; attempt <= TerminalPersistRetryDelaysMs.Length; attempt++)
         {
             if (await TryPersistSnapshotAsync(snapshot))
-                return;
+                return true;
 
             if (attempt < TerminalPersistRetryDelaysMs.Length)
             {
@@ -1005,7 +1091,15 @@ public sealed class GitBuildCoordinator : IDisposable
                 catch { }
             }
         }
+        return false;
+    }
 
+    private async Task PersistTerminalSnapshotWithRetryAsync(ActiveBuildRun run)
+    {
+        if (await TryPersistSnapshotWithRetryAsync(run))
+            return;
+
+        var snapshot = run.Snapshot();
         // Retain the terminal snapshot in a bounded in-memory fallback cache so reads still observe
         // the true terminal state if SQLite remains temporarily unwritable.
         _logger.LogError("Could not persist terminal state for Git build {BuildId} after retries; retaining in-memory fallback.", snapshot.Id);
@@ -1050,6 +1144,10 @@ public sealed class GitBuildCoordinator : IDisposable
             entity.StartedAt = snapshot.StartedAt;
             entity.FinishedAt = snapshot.FinishedAt;
             await store.SaveAsync(CancellationToken.None);
+            lock (_terminalFallbackLock)
+            {
+                _unpersistedTerminals.Remove(snapshot.Id);
+            }
             return true;
         }
         catch (Exception error)

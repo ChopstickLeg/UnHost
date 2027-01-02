@@ -540,7 +540,15 @@ public static class McpAuditFilter
         "rollback",
         "force",
         "forgetOnly",
-        "keepCurrentSecrets"
+        "keepCurrentSecrets",
+        "enabled",
+        "localPort",
+        "publicHostname",
+        "clearPublicHostname",
+        "manageCaddyRoute",
+        "retentionKeepCount",
+        "autoGcEnabled",
+        "gcIntervalHours"
     ];
 
     public static McpRequestHandler<CallToolRequestParams, CallToolResult> Filter(
@@ -852,6 +860,10 @@ public static class McpAuditFilter
 [JsonSerializable(typeof(RegistryCredentialResponse))]
 [JsonSerializable(typeof(RegistryCredentialResponse[]))]
 [JsonSerializable(typeof(RegistryValidationResponse))]
+[JsonSerializable(typeof(InternalRegistryStatusResponse))]
+[JsonSerializable(typeof(InternalRegistryAgentAccessResponse))]
+[JsonSerializable(typeof(InternalRegistryAgentAccessResponse[]))]
+[JsonSerializable(typeof(InternalRegistryGcResponse))]
 [JsonSerializable(typeof(S3ConnectionTestResponse))]
 [JsonSerializable(typeof(BackupLocationResponse))]
 [JsonSerializable(typeof(BackupLocationResponse[]))]

@@ -13,6 +13,10 @@ service AgentControl {
 
   // Held open over mTLS; the control plane sends commands and the agent replies.
   rpc Connect(stream AgentMessage) returns (stream ControlMessage);
+
+  // Streams read-only OCI Distribution v2 responses (GET/HEAD) from the control plane's
+  // internal container registry to an enrolled remote agent over mTLS.
+  rpc ProxyRegistry(RegistryProxyRequest) returns (stream RegistryProxyChunk);
 }
 
 message EnrollRequest {
@@ -78,6 +82,8 @@ message HelloNotice {
   string image_digest = 3;
   string hostname = 4;
   repeated string trusted_ca_fingerprints = 5;
+  bool registry_proxy_enabled = 6;
+  int32 registry_proxy_port = 7;
 }
 
 message UpdateTrustBundleRequest {
@@ -208,4 +214,19 @@ message ProbeIngressRouteResponse {
   string port_error = 3;
   string certificate_error = 4;
   int32 http_status = 5;
+}
+
+// --- Read-only OCI Registry Pull Tunnel (remote agent -> control plane) ---
+
+message RegistryProxyRequest {
+  string method = 1;
+  string path_and_query = 2;
+  map<string, string> headers = 3;
+}
+
+message RegistryProxyChunk {
+  int32 status_code = 1;
+  map<string, string> headers = 2;
+  int64 content_length = 3;
+  bytes data = 4;
 }

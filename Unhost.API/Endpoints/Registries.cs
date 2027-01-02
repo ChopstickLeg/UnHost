@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Mvc;
 using Unhost.Application;
 using Unhost.Application.Models.DTO.Request;
+using Unhost.Docker;
 using Unhost.Registry;
 
 namespace Unhost.API.Endpoints;
@@ -25,14 +26,49 @@ public static class Registries
                 {
                     return Results.Problem(error.Message, statusCode: error.StatusCode);
                 }
+                catch (DockerOperationException error)
+                {
+                    return Results.Problem(error.Message, statusCode: error.StatusCode);
+                }
             });
 
         registries.MapGet("", List);
         registries.MapPost("", Create);
+        registries.MapGet("/internal", GetInternalStatus);
+        registries.MapPut("/internal", UpdateInternalSettings);
+        registries.MapPost("/internal/provision", ProvisionInternalRegistry);
+        registries.MapPost("/internal/gc", RunInternalGarbageCollection);
+        registries.MapPost("/internal/rotate-credentials", RotateInternalCredentials);
         registries.MapPut("/{id}", Update);
         registries.MapPost("/{id}/validate", Validate);
         registries.MapDelete("/{id}", Remove);
     }
+
+    private static async Task<IResult> GetInternalStatus(
+        [FromServices] InternalRegistryService internalRegistry,
+        CancellationToken cancellation) =>
+        TypedResults.Ok(await internalRegistry.GetStatusAsync(includeDiskUsage: true, cancellation));
+
+    private static async Task<IResult> UpdateInternalSettings(
+        [FromBody] UpdateInternalRegistryRequest request,
+        [FromServices] InternalRegistryService internalRegistry,
+        CancellationToken cancellation) =>
+        TypedResults.Ok(await internalRegistry.UpdateSettingsAsync(request, cancellation));
+
+    private static async Task<IResult> ProvisionInternalRegistry(
+        [FromServices] InternalRegistryService internalRegistry,
+        CancellationToken cancellation) =>
+        TypedResults.Ok(await internalRegistry.ProvisionOrRepairAsync(cancellation));
+
+    private static async Task<IResult> RunInternalGarbageCollection(
+        [FromServices] InternalRegistryService internalRegistry,
+        CancellationToken cancellation) =>
+        TypedResults.Ok(await internalRegistry.RunGarbageCollectionAsync(isScheduled: false, cancellation));
+
+    private static async Task<IResult> RotateInternalCredentials(
+        [FromServices] InternalRegistryService internalRegistry,
+        CancellationToken cancellation) =>
+        TypedResults.Ok(await internalRegistry.RotateCredentialsAsync(cancellation));
 
     private static async Task<IResult> List(
         [FromServices] RegistryCredentials credentials,

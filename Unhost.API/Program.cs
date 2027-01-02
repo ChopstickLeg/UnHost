@@ -178,6 +178,7 @@ builder.Services.AddSingleton(_ => string.IsNullOrWhiteSpace(caddyAdminAddress)
 builder.Services.AddSingleton<SwarmInitialization>();
 builder.Services.AddSingleton<ServiceLogStreams>();
 builder.Services.AddSingleton<IRegistrySecretProtector, DataProtectionRegistrySecretProtector>();
+builder.Services.AddSingleton<IInternalRegistrySecretProtector, DataProtectionInternalRegistrySecretProtector>();
 builder.Services.AddSingleton<IGitSecretProtector, DataProtectionGitSecretProtector>();
 builder.Services.AddSingleton<IGitHubSecretProtector, DataProtectionGitHubSecretProtector>();
 builder.Services.AddSingleton<IBackupSecretProtector, DataProtectionBackupSecretProtector>();
@@ -253,6 +254,38 @@ builder.Services.AddSingleton<IGitHubClient>(_ =>
 builder.Services.AddScoped<OperatorApiKeys>();
 builder.Services.AddScoped<AgentOperations>();
 builder.Services.AddScoped<McpClusterResolver>();
+builder.Services.AddSingleton(_ =>
+{
+    var defaultPort = int.TryParse(builder.Configuration["UnHost:InternalRegistry:LocalPort"], out var parsedPort) &&
+                      parsedPort is >= 1024 and <= 65535
+        ? parsedPort
+        : InternalRegistryNaming.DefaultLocalPort;
+    var image = string.IsNullOrWhiteSpace(builder.Configuration["UnHost:InternalRegistry:Image"])
+        ? InternalRegistryManager.DefaultImage
+        : builder.Configuration["UnHost:InternalRegistry:Image"]!.Trim();
+    var gcCheckSeconds = int.TryParse(builder.Configuration["UnHost:InternalRegistry:GcCheckIntervalSeconds"], out var parsedGcSec)
+        ? parsedGcSec
+        : 900;
+    return new InternalRegistryOptions
+    {
+        DefaultLocalPort = defaultPort,
+        Image = image,
+        GcCheckInterval = gcCheckSeconds <= 0 ? TimeSpan.Zero : TimeSpan.FromSeconds(gcCheckSeconds)
+    };
+});
+builder.Services.AddSingleton<InternalRegistryCoordinator>();
+builder.Services.AddSingleton<IInternalRegistryClient, InternalRegistryClient>();
+builder.Services.AddSingleton<IInternalRegistryProvisioner>(sp =>
+{
+    Uri? explicitEndpoint = null;
+    var rawEndpoint = builder.Configuration["UnHost:InternalRegistry:InternalEndpoint"];
+    if (!string.IsNullOrWhiteSpace(rawEndpoint) && Uri.TryCreate(rawEndpoint.Trim(), UriKind.Absolute, out var parsed))
+        explicitEndpoint = parsed;
+    return new DockerInternalRegistryProvisioner(
+        new InternalRegistryManager(sp.GetRequiredService<DockerService>(), explicitEndpoint));
+});
+builder.Services.AddScoped<IInternalRegistryAgentAccessProvider, AgentInternalRegistryAccessProvider>();
+builder.Services.AddScoped<InternalRegistryService>();
 builder.Services.AddScoped<RegistryCredentials>();
 builder.Services.AddScoped<BackupLocations>();
 builder.Services.AddScoped<GitHubApps>();
@@ -285,6 +318,7 @@ builder.Services.AddSingleton<ApplicationMutationGate>();
 builder.Services.AddHostedService<SwarmApplicationReconciler>();
 builder.Services.AddHostedService<DeploymentRolloutMonitor>();
 builder.Services.AddHostedService<AgentPkiRotationService>();
+builder.Services.AddHostedService<InternalRegistryGcHostedService>();
 
 // Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
 builder.Services.AddOpenApi();

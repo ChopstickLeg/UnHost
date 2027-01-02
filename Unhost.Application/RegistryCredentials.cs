@@ -11,13 +11,15 @@ public sealed class RegistryCredentials(
     IRegistryCredentialStore store,
     IRegistrySecretProtector protector,
     IRegistryValidator validator,
-    ApplicationMutationGate gate)
+    ApplicationMutationGate gate,
+    InternalRegistryService? internalRegistry = null)
 {
     public readonly record struct ResolvedRegistryAuth(
         string? EncodedHeader,
         string? CredentialId,
         string? CredentialName,
-        string? ServerAddress)
+        string? ServerAddress,
+        bool IsManagedInternalRegistry = false)
     {
         public override string ToString() => nameof(ResolvedRegistryAuth);
     }
@@ -29,7 +31,8 @@ public sealed class RegistryCredentials(
         string? Username,
         string? Secret,
         string? PushAuthHeader,
-        string? BuildRegistryConfigHeader)
+        string? BuildRegistryConfigHeader,
+        bool IsManagedInternalRegistry = false)
     {
         public override string ToString() => nameof(ResolvedBuildRegistryAuth);
     }
@@ -202,8 +205,16 @@ public sealed class RegistryCredentials(
         }
     }
 
-    public async Task<bool> ExistsAsync(string id, CancellationToken cancellationToken) =>
-        await store.FindByIdAsync(id, cancellationToken) is not null;
+    public Task<bool> ExistsAsync(string id, CancellationToken cancellationToken) =>
+        store.FindByIdAsync(id, cancellationToken).ContinueWith(static t => t.Result is not null, cancellationToken);
+
+    public Task<string?> TryGetEffectiveInternalRepositoryAsync(
+        string swarmId,
+        string applicationName,
+        CancellationToken cancellationToken) =>
+        internalRegistry is not null
+            ? internalRegistry.TryGetEffectiveTargetRepositoryAsync(swarmId, applicationName, cancellationToken)
+            : Task.FromResult<string?>(null);
 
     public async Task<ResolvedRegistryAuth> ResolveAuthForImageAsync(
         string? credentialId,
@@ -237,6 +248,12 @@ public sealed class RegistryCredentials(
         if (!string.IsNullOrWhiteSpace(rawRegistryAuth))
             return new ResolvedRegistryAuth(rawRegistryAuth, null, null, null);
 
+        if (internalRegistry is not null &&
+            await internalRegistry.TryResolvePullAuthAsync(imageReference, cancellationToken) is { } internalAuth)
+        {
+            return internalAuth;
+        }
+
         return default;
     }
 
@@ -246,7 +263,14 @@ public sealed class RegistryCredentials(
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(credentialId))
+        {
+            if (internalRegistry is not null &&
+                await internalRegistry.TryResolveBuildAuthAsync(targetRepository, cancellationToken) is { } internalBuildAuth)
+            {
+                return internalBuildAuth;
+            }
             return default;
+        }
 
         var credential = await store.FindByIdAsync(credentialId.Trim(), cancellationToken)
             ?? throw new ApplicationProblem(422,

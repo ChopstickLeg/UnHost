@@ -828,12 +828,16 @@ async function deploy() {
   const count = replicaCount(replicas.value)
   if (deploySourceMode.value === 'git') {
     if (gitSourceProvider.value === 'github') {
-      if (count === null || !name.value.trim() || !deployGitHubAppId.value || !deploySelectedGitHubRepo.value || !gitTargetRepository.value.trim()) {
-        deployError.value = 'Enter an application name, select a GitHub App and repository, enter a target image repository, and enter a non-negative whole number of replicas.'
+      if (count === null || !name.value.trim() || !deployGitHubAppId.value || !deploySelectedGitHubRepo.value) {
+        deployError.value = 'Enter an application name, select a GitHub App and repository, and enter a non-negative whole number of replicas.'
         return
       }
-    } else if (count === null || !name.value.trim() || !gitRepoUrl.value.trim() || !gitTargetRepository.value.trim()) {
-      deployError.value = 'Enter an application name, an HTTPS Git repository URL, a target image repository, and a non-negative whole number of replicas.'
+    } else if (count === null || !name.value.trim() || !gitRepoUrl.value.trim()) {
+      deployError.value = 'Enter an application name, an HTTPS Git repository URL, and a non-negative whole number of replicas.'
+      return
+    }
+    if (!gitTargetRepository.value.trim() && registryCredentialId.value) {
+      deployError.value = 'Enter a custom target image repository when selecting an external registry credential, or leave both empty to use the UnHost internal registry.'
       return
     }
   } else if (count === null || !name.value.trim() || !image.value.trim()) {
@@ -925,8 +929,8 @@ async function deploy() {
         gitRef: effectiveRef,
         dockerfilePath: gitDockerfilePath.value.trim() || 'Dockerfile',
         buildContext: gitBuildContext.value.trim() || '.',
-        targetRepository: gitTargetRepository.value.trim(),
-        registryCredentialId: registryCredentialId.value || null,
+        targetRepository: gitTargetRepository.value.trim() || null,
+        registryCredentialId: gitTargetRepository.value.trim() ? (registryCredentialId.value || null) : null,
         gitUsername: ghRepo ? null : (gitUsername.value.trim() || null),
         gitToken: ghRepo ? null : (gitToken.value || null),
         ...(ghRepo
@@ -1450,14 +1454,43 @@ function statusColor(status: string | null) {
                 @input="markDeployDockerfileManuallyEdited()"
               />
             </div>
-            <div class="space-y-2">
-              <Label for="application-git-target">Target image repository</Label>
-              <Input id="application-git-target" v-model="gitTargetRepository" class="font-mono text-xs" placeholder="ghcr.io/org/my-app" required :disabled="busy" />
-              <p class="text-[11px] text-muted-foreground">
-                Registry path where UnHost pushes the built image so Swarm can deploy its digest.
-              </p>
-            </div>
           </div>
+          <details class="rounded-md border border-border bg-background/40 p-3">
+            <summary class="cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground">
+              Container registry override (optional — defaults to UnHost internal registry)
+            </summary>
+            <div class="mt-3 grid gap-4 sm:grid-cols-2">
+              <div class="space-y-2">
+                <Label for="application-git-target">Target image repository (optional)</Label>
+                <Input id="application-git-target" v-model="gitTargetRepository" class="font-mono text-xs" placeholder="Leave blank for UnHost internal registry (e.g. ghcr.io/org/my-app)" :disabled="busy" />
+                <p class="text-[11px] text-muted-foreground">
+                  Leave empty to push to the UnHost-managed internal registry automatically. Enter a custom path to push to GHCR, Docker Hub, or a private registry.
+                </p>
+              </div>
+              <div class="space-y-2">
+                <div class="flex items-center justify-between gap-2">
+                  <Label for="application-registry">Container registry credential (optional)</Label>
+                  <RouterLink :to="{ name: 'registries' }" class="text-xs text-muted-foreground underline hover:text-foreground">
+                    Manage registries
+                  </RouterLink>
+                </div>
+                <Select
+                  id="application-registry"
+                  v-model="registryCredentialId"
+                  :options="registryOptions"
+                  placeholder="Automatic (UnHost internal) / Public"
+                  :disabled="busy"
+                />
+                <p class="text-[11px] text-muted-foreground">
+                  Only needed when pushing to a private external target image repository.
+                </p>
+              </div>
+            </div>
+            <p v-if="registriesError" role="alert" class="mt-2 flex items-center gap-2 text-xs text-red-300">
+              <span>Could not load saved registries: {{ registriesError }}</span>
+              <button type="button" class="underline hover:text-foreground" @click="refreshRegistries">Retry</button>
+            </p>
+          </details>
           <div v-if="gitSourceProvider === 'github'" class="space-y-2 rounded-md border border-border bg-background/40 p-3">
             <label class="flex items-center gap-2 text-xs font-medium">
               <input v-model="deployAutoDeployEnabled" type="checkbox" :disabled="busy" />
@@ -1496,14 +1529,12 @@ function statusColor(status: string | null) {
             </div>
           </div>
           <p class="text-xs text-muted-foreground">
-            Builds on the configured builder, pushes to the target image repository, and deploys the pinned digest. Git and registry credentials are encrypted at rest and never logged.
+            Builds on the configured builder, pushes to the UnHost internal registry (or your custom target repository), and deploys the immutable digest across your Swarm.
           </p>
         </div>
-        <div class="grid gap-2 sm:max-w-md">
+        <div v-if="deploySourceMode !== 'git'" class="grid gap-2 sm:max-w-md">
           <div class="flex items-center justify-between gap-2">
-            <Label for="application-registry">
-              {{ deploySourceMode === 'git' ? 'Container registry credential (for built image)' : 'Registry credential' }}
-            </Label>
+            <Label for="application-registry">Registry credential</Label>
             <RouterLink :to="{ name: 'registries' }" class="text-xs text-muted-foreground underline hover:text-foreground">
               Manage registries
             </RouterLink>
@@ -1515,9 +1546,6 @@ function statusColor(status: string | null) {
             placeholder="Public (no credential)"
             :disabled="busy"
           />
-          <p v-if="deploySourceMode === 'git'" class="text-[11px] text-muted-foreground">
-            Used to push and pull the built image in your target image repository (separate from GitHub source access).
-          </p>
           <p v-if="registriesError" role="alert" class="flex items-center gap-2 text-xs text-red-300">
             <span>Could not load saved registries: {{ registriesError }}</span>
             <button type="button" class="underline hover:text-foreground" @click="refreshRegistries">Retry</button>

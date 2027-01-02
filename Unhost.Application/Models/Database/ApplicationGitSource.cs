@@ -9,6 +9,7 @@ public class ApplicationGitSource
     public required string DockerfilePath { get; set; }
     public required string BuildContext { get; set; }
     public required string TargetRepository { get; set; }
+    public bool UseInternalRegistry { get; set; }
     public string? RegistryCredentialId { get; set; }
     public string? GitUsername { get; set; }
     public string? EncryptedGitSecret { get; set; }

@@ -12,7 +12,9 @@ var options = new AgentOptions(
     CaddyAdminSocketPath: Environment.GetEnvironmentVariable("UNHOST_CADDY_ADMIN_SOCKET") ?? CaddyService.AdminSocket,
     AgentVersion: typeof(AgentRunner).Assembly.GetName().Version?.ToString() ?? "0.1.0",
     ImageDigest: Environment.GetEnvironmentVariable("UNHOST_AGENT_IMAGE_DIGEST"),
-    CaCertificateBase64: Environment.GetEnvironmentVariable("UNHOST_CA_CERTIFICATE"));
+    CaCertificateBase64: Environment.GetEnvironmentVariable("UNHOST_CA_CERTIFICATE"),
+    RegistryProxyListenAddress: Environment.GetEnvironmentVariable("UNHOST_REGISTRY_PROXY_LISTEN")
+        ?? Environment.GetEnvironmentVariable("UNHOST_REGISTRY_PROXY_PORT"));
 
 var shutdown = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) =>

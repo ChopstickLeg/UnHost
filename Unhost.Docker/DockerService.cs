@@ -569,6 +569,421 @@ public sealed class DockerService : IDisposable
         _http.Dispose();
     }
 
+    public async Task<DockerContainerInspectResponse?> InspectContainerIfPresentAsync(
+        string nameOrId, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            return await GetAsync($"/containers/{Uri.EscapeDataString(nameOrId)}/json",
+                Json.DockerContainerInspectResponse, cancellationToken);
+        }
+        catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+    }
+
+    public async Task<bool> ImageExistsAsync(string image, CancellationToken cancellationToken = default)
+    {
+        var prefix = await GetApiPrefixAsync(cancellationToken);
+        try
+        {
+            using var response = await _http.GetAsync(
+                $"{prefix}/images/{Uri.EscapeDataString(image)}/json", cancellationToken);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+                return false;
+            await EnsureSuccessAsync(response, cancellationToken);
+            return true;
+        }
+        catch (HttpRequestException error)
+        {
+            ResetPrefixIfTransportOrServerFailure(error);
+            throw;
+        }
+    }
+
+    public async Task PullImageAsync(string image, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(image);
+        var prefix = await GetApiPrefixAsync(cancellationToken);
+        var (fromImage, tag) = SplitImageAndTag(image);
+        var path = $"{prefix}/images/create?fromImage={Uri.EscapeDataString(fromImage)}";
+        if (!string.IsNullOrEmpty(tag))
+            path += $"&tag={Uri.EscapeDataString(tag)}";
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, path);
+        try
+        {
+            using var response = await _registryHttp.SendAsync(
+                request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            await EnsureSuccessAsync(response, cancellationToken);
+            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+            using var reader = new StreamReader(stream);
+            string? line;
+            while ((line = await reader.ReadLineAsync(cancellationToken)) is not null)
+            {
+                if (string.IsNullOrWhiteSpace(line))
+                    continue;
+                try
+                {
+                    var message = JsonSerializer.Deserialize(line, Json.DockerStreamMessage);
+                    var err = message?.ErrorDetail?.Message ?? message?.Error;
+                    if (!string.IsNullOrWhiteSpace(err))
+                        throw new DockerOperationException(502, $"Could not pull image '{image}': {err.Trim()}");
+                }
+                catch (JsonException)
+                {
+                    // Ignore non-JSON progress fragments.
+                }
+            }
+        }
+        catch (HttpRequestException error)
+        {
+            ResetPrefixIfTransportOrServerFailure(error);
+            throw;
+        }
+    }
+
+    public async Task<DockerContainerCreateResponse> CreateContainerAsync(
+        string name, DockerContainerCreateRequest spec, CancellationToken cancellationToken = default)
+    {
+        using var message = new HttpRequestMessage(HttpMethod.Post, $"/containers/create?name={Uri.EscapeDataString(name)}")
+        {
+            Content = JsonContent.Create(spec, Json.DockerContainerCreateRequest)
+        };
+        var created = await SendAsync(message, Json.DockerContainerCreateResponse, cancellationToken);
+        if (string.IsNullOrWhiteSpace(created.Id))
+            throw new JsonException("Docker created a container without returning its ID.");
+        return created;
+    }
+
+    public async Task PutContainerArchiveAsync(
+        string containerId, string path, Stream tarStream, CancellationToken cancellationToken = default)
+    {
+        var prefix = await GetApiPrefixAsync(cancellationToken);
+        using var request = new HttpRequestMessage(
+            HttpMethod.Put,
+            $"{prefix}/containers/{Uri.EscapeDataString(containerId)}/archive?path={Uri.EscapeDataString(path)}")
+        {
+            Content = new StreamContent(tarStream)
+        };
+        request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/x-tar");
+        try
+        {
+            using var response = await _http.SendAsync(request, cancellationToken);
+            await EnsureSuccessAsync(response, cancellationToken);
+        }
+        catch (HttpRequestException error)
+        {
+            ResetPrefixIfTransportOrServerFailure(error);
+            throw;
+        }
+    }
+
+    public async Task StartContainerAsync(string containerId, CancellationToken cancellationToken = default)
+    {
+        var prefix = await GetApiPrefixAsync(cancellationToken);
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{prefix}/containers/{Uri.EscapeDataString(containerId)}/start");
+        try
+        {
+            using var response = await _http.SendAsync(request, cancellationToken);
+            if (response.StatusCode == HttpStatusCode.NotModified)
+                return;
+            await EnsureSuccessAsync(response, cancellationToken);
+        }
+        catch (HttpRequestException error)
+        {
+            ResetPrefixIfTransportOrServerFailure(error);
+            throw;
+        }
+    }
+
+    public async Task StopContainerAsync(string containerId, int timeoutSeconds = 10, CancellationToken cancellationToken = default)
+    {
+        var prefix = await GetApiPrefixAsync(cancellationToken);
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"{prefix}/containers/{Uri.EscapeDataString(containerId)}/stop?t={timeoutSeconds}");
+        try
+        {
+            using var response = await _registryHttp.SendAsync(request, cancellationToken);
+            if (response.StatusCode is HttpStatusCode.NotModified or HttpStatusCode.NotFound)
+                return;
+            await EnsureSuccessAsync(response, cancellationToken);
+        }
+        catch (HttpRequestException error)
+        {
+            ResetPrefixIfTransportOrServerFailure(error);
+            throw;
+        }
+    }
+
+    public async Task RestartContainerAsync(string containerId, int timeoutSeconds = 10, CancellationToken cancellationToken = default)
+    {
+        var prefix = await GetApiPrefixAsync(cancellationToken);
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"{prefix}/containers/{Uri.EscapeDataString(containerId)}/restart?t={timeoutSeconds}");
+        try
+        {
+            using var response = await _registryHttp.SendAsync(request, cancellationToken);
+            await EnsureSuccessAsync(response, cancellationToken);
+        }
+        catch (HttpRequestException error)
+        {
+            ResetPrefixIfTransportOrServerFailure(error);
+            throw;
+        }
+    }
+
+    public async Task RemoveContainerAsync(string containerId, bool force = false, CancellationToken cancellationToken = default)
+    {
+        var prefix = await GetApiPrefixAsync(cancellationToken);
+        var suffix = force ? "?force=true" : string.Empty;
+        try
+        {
+            using var response = await _http.DeleteAsync(
+                $"{prefix}/containers/{Uri.EscapeDataString(containerId)}{suffix}", cancellationToken);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+                return;
+            await EnsureSuccessAsync(response, cancellationToken);
+        }
+        catch (HttpRequestException error)
+        {
+            ResetPrefixIfTransportOrServerFailure(error);
+            throw;
+        }
+    }
+
+    public async Task<(int ExitCode, string Output)> ExecContainerAsync(
+        string containerId, string[] cmd, CancellationToken cancellationToken = default)
+    {
+        using var createRequest = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"/containers/{Uri.EscapeDataString(containerId)}/exec")
+        {
+            Content = JsonContent.Create(
+                new DockerExecCreateRequest(AttachStdout: true, AttachStderr: true, Cmd: cmd, Tty: false),
+                Json.DockerExecCreateRequest)
+        };
+        var created = await SendAsync(createRequest, Json.DockerExecCreateResponse, cancellationToken);
+        if (string.IsNullOrWhiteSpace(created.Id))
+            throw new JsonException("Docker exec creation did not return an ID.");
+
+        var prefix = await GetApiPrefixAsync(cancellationToken);
+        using var startRequest = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"{prefix}/exec/{Uri.EscapeDataString(created.Id)}/start")
+        {
+            Content = JsonContent.Create(new DockerExecStartRequest(Detach: false, Tty: false), Json.DockerExecStartRequest)
+        };
+
+        var output = new System.Text.StringBuilder();
+        try
+        {
+            using var response = await _registryHttp.SendAsync(
+                startRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            await EnsureSuccessAsync(response, cancellationToken);
+            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+            await foreach (var entry in DockerLogReader.ReadAsync(stream, multiplexed: true, cancellationToken))
+            {
+                if (output.Length < 64 * 1024)
+                    output.Append(entry.Text);
+            }
+        }
+        catch (HttpRequestException error)
+        {
+            ResetPrefixIfTransportOrServerFailure(error);
+            throw;
+        }
+
+        var inspect = await GetAsync($"/exec/{Uri.EscapeDataString(created.Id)}/json",
+            Json.DockerExecInspectResponse, cancellationToken);
+        return (inspect.ExitCode, output.ToString());
+    }
+
+    public async Task EnsureLabeledVolumeAsync(
+        string name, string labelKey, string labelValue, CancellationToken cancellationToken = default)
+    {
+        var existing = await InspectVolumeIfPresentAsync(name, cancellationToken);
+        if (existing is not null)
+        {
+            if (existing.Labels?.GetValueOrDefault(labelKey) != labelValue)
+            {
+                throw new DockerOperationException(
+                    409,
+                    $"A volume named '{name}' already exists without UnHost ownership metadata ({labelKey}={labelValue}). Resolve the name conflict before continuing.");
+            }
+            return;
+        }
+
+        var created = await CreateVolumeAsync(name, new() { [labelKey] = labelValue }, cancellationToken: cancellationToken);
+        if (created.Labels?.GetValueOrDefault(labelKey) != labelValue)
+        {
+            throw new DockerOperationException(
+                409,
+                $"A volume named '{name}' already exists without UnHost ownership metadata ({labelKey}={labelValue}). Resolve the name conflict before continuing.");
+        }
+    }
+
+    public async Task<string> EnsureBridgeNetworkAsync(
+        string name, string labelKey, string labelValue, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var existing = await GetAsync($"/networks/{Uri.EscapeDataString(name)}", Json.DockerNetwork, cancellationToken);
+            if (!string.Equals(existing.Driver, "bridge", StringComparison.Ordinal) ||
+                existing.Labels?.GetValueOrDefault(labelKey) != labelValue)
+            {
+                throw new DockerOperationException(
+                    409,
+                    $"A Docker network named '{name}' already exists and is not managed by UnHost.");
+            }
+
+            return !string.IsNullOrWhiteSpace(existing.Id)
+                ? existing.Id
+                : throw new JsonException($"Docker returned network '{name}' without an ID.");
+        }
+        catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.NotFound)
+        {
+            // Create below.
+        }
+
+        using var message = new HttpRequestMessage(HttpMethod.Post, "/networks/create")
+        {
+            Content = JsonContent.Create(
+                new DockerNetworkCreateRequest(name, "bridge", "local", new() { [labelKey] = labelValue }),
+                Json.DockerNetworkCreateRequest)
+        };
+        var created = await SendAsync(message, Json.DockerNetworkCreateResponse, cancellationToken);
+        return !string.IsNullOrWhiteSpace(created.Id)
+            ? created.Id
+            : throw new JsonException($"Docker created network '{name}' without returning its ID.");
+    }
+
+    public async Task<string> EnsureAttachableOverlayNetworkAsync(
+        string name, string swarmId, string labelKey, string labelValue, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var existing = await GetAsync($"/networks/{Uri.EscapeDataString(name)}", Json.DockerNetwork, cancellationToken);
+            if (!string.Equals(existing.Driver, "overlay", StringComparison.Ordinal) ||
+                !string.Equals(existing.Scope, "swarm", StringComparison.Ordinal) ||
+                existing.Attachable != true ||
+                existing.Labels?.GetValueOrDefault(labelKey) != labelValue ||
+                existing.Labels?.GetValueOrDefault("unhost.registry.swarm") != swarmId)
+            {
+                throw new DockerOperationException(
+                    409,
+                    $"A Docker network named '{name}' already exists and is not a compatible UnHost attachable overlay network.");
+            }
+
+            return !string.IsNullOrWhiteSpace(existing.Id)
+                ? existing.Id
+                : throw new JsonException($"Docker returned network '{name}' without an ID.");
+        }
+        catch (HttpRequestException error) when (error.StatusCode == HttpStatusCode.NotFound)
+        {
+            // Create below.
+        }
+
+        using var message = new HttpRequestMessage(HttpMethod.Post, "/networks/create")
+        {
+            Content = JsonContent.Create(
+                new DockerNetworkCreateRequest(
+                    name,
+                    "overlay",
+                    "swarm",
+                    new()
+                    {
+                        [labelKey] = labelValue,
+                        ["unhost.registry.swarm"] = swarmId
+                    },
+                    Attachable: true),
+                Json.DockerNetworkCreateRequest)
+        };
+        var created = await SendAsync(message, Json.DockerNetworkCreateResponse, cancellationToken);
+        return !string.IsNullOrWhiteSpace(created.Id)
+            ? created.Id
+            : throw new JsonException($"Docker created network '{name}' without returning its ID.");
+    }
+
+    public async Task ConnectContainerToNetworkAsync(
+        string networkIdOrName, string containerId, string[]? aliases = null, CancellationToken cancellationToken = default)
+    {
+        var prefix = await GetApiPrefixAsync(cancellationToken);
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"{prefix}/networks/{Uri.EscapeDataString(networkIdOrName)}/connect")
+        {
+            Content = JsonContent.Create(
+                new DockerNetworkConnectRequest(
+                    containerId,
+                    aliases is { Length: > 0 } ? new DockerEndpointSettings(aliases) : null),
+                Json.DockerNetworkConnectRequest)
+        };
+        try
+        {
+            using var response = await _http.SendAsync(request, cancellationToken);
+            if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.Conflict)
+            {
+                var body = await response.Content.ReadAsStringAsync(cancellationToken);
+                if (body.Contains("already exists", StringComparison.OrdinalIgnoreCase) ||
+                    body.Contains("already connected", StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+            }
+            await EnsureSuccessAsync(response, cancellationToken);
+        }
+        catch (HttpRequestException error)
+        {
+            ResetPrefixIfTransportOrServerFailure(error);
+            throw;
+        }
+    }
+
+    public async Task DisconnectContainerFromNetworkAsync(
+        string networkIdOrName, string containerId, bool force = false, CancellationToken cancellationToken = default)
+    {
+        var prefix = await GetApiPrefixAsync(cancellationToken);
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"{prefix}/networks/{Uri.EscapeDataString(networkIdOrName)}/disconnect")
+        {
+            Content = JsonContent.Create(
+                new DockerNetworkDisconnectRequest(containerId, force),
+                Json.DockerNetworkDisconnectRequest)
+        };
+        try
+        {
+            using var response = await _http.SendAsync(request, cancellationToken);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+                return;
+            await EnsureSuccessAsync(response, cancellationToken);
+        }
+        catch (HttpRequestException error)
+        {
+            ResetPrefixIfTransportOrServerFailure(error);
+            throw;
+        }
+    }
+
+    private static (string FromImage, string? Tag) SplitImageAndTag(string image)
+    {
+        var trimmed = image.Trim();
+        var atIndex = trimmed.IndexOf('@');
+        if (atIndex >= 0)
+            return (trimmed, null);
+
+        var lastSlash = trimmed.LastIndexOf('/');
+        var lastColon = trimmed.LastIndexOf(':');
+        if (lastColon > lastSlash)
+            return (trimmed[..lastColon], trimmed[(lastColon + 1)..]);
+
+        return (trimmed, "latest");
+    }
+
     private void ResetPrefixIfTransportOrServerFailure(HttpRequestException error)
     {
         // Reset the negotiated Engine API prefix on transport errors, 5xx failures, or HTTP 400

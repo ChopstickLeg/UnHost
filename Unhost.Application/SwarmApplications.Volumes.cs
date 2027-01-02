@@ -569,6 +569,8 @@ public sealed partial class SwarmApplications
                 throw;
             }
 
+            await ClearPreservedPreviousSpecIfSetAsync(application);
+
             if (validatedVolumes.Length > 0 && selectedNode is not null)
             {
                 await RecordTrackedVolumesAsync(swarm, service.Spec.Name!, validatedVolumes, selectedNode, CancellationToken.None);

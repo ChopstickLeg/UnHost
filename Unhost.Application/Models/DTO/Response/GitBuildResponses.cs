@@ -23,7 +23,9 @@ public sealed record ApplicationGitSourceResponse(
     long? GitHubRepositoryId = null,
     string? GitHubRepositoryFullName = null,
     bool AutoDeployEnabled = false,
-    string? AutoDeployBranch = null);
+    string? AutoDeployBranch = null,
+    bool UseInternalRegistry = false,
+    string? EffectiveTargetRepository = null);
 
 public sealed record GitBuildSummaryResponse(
     string Id,

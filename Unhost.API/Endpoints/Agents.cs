@@ -216,7 +216,8 @@ public sealed record AgentJoinTokenResponse(
     string ClusterId,
     DateTimeOffset ExpiresAt,
     string CaFingerprintSha256,
-    string CaCertificateBase64);
+    string CaCertificateBase64,
+    int InternalRegistryLocalPort = 5050);
 
 public sealed record AgentSummaryResponse(
     string ClusterId,

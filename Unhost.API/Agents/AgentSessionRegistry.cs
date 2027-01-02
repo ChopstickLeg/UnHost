@@ -11,9 +11,13 @@ public sealed class AgentSessionRegistry
 {
     private readonly ConcurrentDictionary<string, AgentSession> _sessions = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _clusterLocks = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _registryProxyGates = new(StringComparer.Ordinal);
 
     public SemaphoreSlim GetClusterLock(string clusterId) =>
         _clusterLocks.GetOrAdd(clusterId, static _ => new SemaphoreSlim(1, 1));
+
+    public SemaphoreSlim GetRegistryProxyGate(string clusterId) =>
+        _registryProxyGates.GetOrAdd(clusterId, static _ => new SemaphoreSlim(32, 32));
 
     public AgentSession Register(string clusterId, IServerStreamWriter<ControlMessage> streamWriter, string? clientCertIssuerFingerprint = null)
     {
@@ -93,15 +97,21 @@ public sealed class AgentSession : IDisposable
     public IReadOnlyList<string> TrustedCaFingerprints => Volatile.Read(ref _trustedCaFingerprints);
     public bool HelloReceived => Volatile.Read(ref _helloReceived) != 0;
     public bool SupportsTrustBundleSync => Volatile.Read(ref _supportsTrustBundleSync) != 0;
+    public bool RegistryProxyEnabled => Volatile.Read(ref _registryProxyEnabled) != 0;
+    public int RegistryProxyPort => Volatile.Read(ref _registryProxyPort);
     private string[] _trustedCaFingerprints = [];
     private int _helloReceived;
     private int _supportsTrustBundleSync;
+    private int _registryProxyEnabled;
+    private int _registryProxyPort;
 
     public void ApplyHello(HelloNotice hello)
     {
         Hostname = hello.Hostname;
         AgentVersion = hello.AgentVersion;
         ImageDigest = hello.ImageDigest;
+        Volatile.Write(ref _registryProxyEnabled, hello.RegistryProxyEnabled ? 1 : 0);
+        Volatile.Write(ref _registryProxyPort, hello.RegistryProxyPort);
         Volatile.Write(ref _helloReceived, 1);
         if (hello.TrustedCaFingerprints.Count > 0)
         {

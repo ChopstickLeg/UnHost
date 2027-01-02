@@ -43,6 +43,7 @@ public static class McpToolCatalog
         // Registries
         "list_registries",
         "validate_registry",
+        "get_internal_registry",
 
         // Backups
         "list_backup_locations",
@@ -99,6 +100,10 @@ public static class McpToolCatalog
         "create_registry",
         "update_registry",
         "remove_registry",
+        "configure_internal_registry",
+        "provision_internal_registry",
+        "run_internal_registry_gc",
+        "rotate_internal_registry_credentials",
 
         // Backups
         "test_s3_connection",
@@ -224,12 +229,17 @@ public static class McpToolCatalog
         new("POST", "/api/docker/service/{id}/builds", "trigger_git_build", "write", "Triggers a local Git build."),
         new("POST", "/api/agents/{clusterId}/docker/service/{id}/builds", "trigger_git_build", "write", "Triggers a remote Git build."),
 
-        // Registry credentials
+        // Registry credentials & internal registry
         new("GET", "/api/registries", "list_registries", "read", "Lists saved container registries (no secrets)."),
         new("POST", "/api/registries", "create_registry", "write", "Creates a saved container registry credential."),
         new("PUT", "/api/registries/{id}", "update_registry", "write", "Updates a saved container registry credential."),
         new("POST", "/api/registries/{id}/validate", "validate_registry", "read", "Validates a saved container registry credential."),
         new("DELETE", "/api/registries/{id}", "remove_registry", "write", "Deletes a saved container registry credential."),
+        new("GET", "/api/registries/internal", "get_internal_registry", "read", "Inspects the UnHost-managed internal container registry status, storage, and agent access."),
+        new("PUT", "/api/registries/internal", "configure_internal_registry", "write", "Updates UnHost internal container registry settings."),
+        new("POST", "/api/registries/internal/provision", "provision_internal_registry", "write", "Provisions, starts, or repairs the UnHost internal container registry."),
+        new("POST", "/api/registries/internal/gc", "run_internal_registry_gc", "write", "Runs retention pruning and garbage collection on the UnHost internal container registry."),
+        new("POST", "/api/registries/internal/rotate-credentials", "rotate_internal_registry_credentials", "write", "Rotates UnHost internal container registry credentials."),
 
         // Backups (authenticated operator routes)
         new("POST", "/api/backups/s3/test", "test_s3_connection", "write", "Tests S3 credentials with a write probe."),

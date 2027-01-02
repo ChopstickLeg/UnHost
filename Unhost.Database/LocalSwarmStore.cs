@@ -5,6 +5,13 @@ namespace Unhost.Database;
 
 public sealed class LocalSwarmStore(UnhostDbContext context) : ILocalSwarmStore
 {
+    public Task<bool> AnyLocalAsync(CancellationToken cancellationToken)
+    {
+        var database = context;
+        var cancellation = cancellationToken;
+        return database.LocalSwarms.AnyAsync(swarm => !swarm.IsRemote, cancellation);
+    }
+
     public Task<bool> ContainsAsync(string id, CancellationToken cancellationToken, bool? isRemote = false)
     {
         var database = context;

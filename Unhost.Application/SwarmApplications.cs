@@ -206,12 +206,13 @@ public sealed partial class SwarmApplications(
                 spec.Labels[RegistryCredentialLabel] = resolvedAuth.CredentialId;
             else
                 spec.Labels.Remove(RegistryCredentialLabel);
+            var isInternalRegistryAuth = resolvedAuth.IsManagedInternalRegistry;
             spec = await docker.PinImageAsync(
                 spec,
                 resolvedAuth.EncodedHeader,
                 cancellation,
                 resolvedAuth.CredentialName,
-                verifyDigest: !string.IsNullOrWhiteSpace(resolvedAuth.CredentialId));
+                verifyDigest: !string.IsNullOrWhiteSpace(resolvedAuth.CredentialId) || isInternalRegistryAuth);
             await CheckClusterAsync(swarm, cancellation);
 
             var readyToDeploy = false;
@@ -688,7 +689,12 @@ public sealed partial class SwarmApplications(
             {
                 var source = await gitBuildStore.FindSourceReadOnlyAsync(swarm, application.Name, cancellation);
                 if (source is not null)
-                    gitSource = GitBuilds.ToSourceResponse(source);
+                {
+                    var effectiveRepo = source.UseInternalRegistry && registries is not null
+                        ? await registries.TryGetEffectiveInternalRepositoryAsync(swarm, application.Name, cancellation)
+                        : source.TargetRepository;
+                    gitSource = GitBuilds.ToSourceResponse(source, effectiveRepo);
+                }
             }
             if (deploymentStore is not null)
             {
@@ -1181,9 +1187,15 @@ public sealed partial class SwarmApplications(
             RegistryCredentials.ResolvedRegistryAuth resolvedAuth;
             if (registryCredentialId is not null)
             {
-                resolvedAuth = explicitClear || registries is null
-                    ? new RegistryCredentials.ResolvedRegistryAuth(registryAuth, null, null, null)
-                    : await registries.ResolveAuthForImageAsync(registryCredentialId, registryAuth, targetImage, cancellation);
+                resolvedAuth = explicitClear
+                    ? (!string.IsNullOrWhiteSpace(registryAuth)
+                        ? new RegistryCredentials.ResolvedRegistryAuth(registryAuth, null, null, null)
+                        : (registries is not null
+                            ? await registries.ResolveAuthForImageAsync(null, null, targetImage, cancellation)
+                            : default))
+                    : (registries is null
+                        ? new RegistryCredentials.ResolvedRegistryAuth(registryAuth, null, null, null)
+                        : await registries.ResolveAuthForImageAsync(registryCredentialId, registryAuth, targetImage, cancellation));
             }
             else if (!string.IsNullOrWhiteSpace(registryAuth))
             {
@@ -1193,6 +1205,10 @@ public sealed partial class SwarmApplications(
             {
                 resolvedAuth = await registries.ResolveAuthForImageAsync(application.RegistryCredentialId, null, targetImage, cancellation);
             }
+            else if (!isRollback && registries is not null)
+            {
+                resolvedAuth = await registries.ResolveAuthForImageAsync(null, null, targetImage, cancellation);
+            }
             else
             {
                 resolvedAuth = default;
@@ -1200,8 +1216,21 @@ public sealed partial class SwarmApplications(
 
             var headerToSend = resolvedAuth.EncodedHeader;
             var effectiveAuthFrom = registryAuthFrom;
+            DockerServiceSpec? preservedPreviousSpec = null;
+            if (!string.IsNullOrWhiteSpace(application.PreservedPreviousSpec))
+            {
+                try
+                {
+                    preservedPreviousSpec = JsonSerializer.Deserialize(application.PreservedPreviousSpec, Json.DockerServiceSpec);
+                }
+                catch (JsonException)
+                {
+                    preservedPreviousSpec = null;
+                }
+            }
+            var effectivePreviousSpec = preservedPreviousSpec ?? service.PreviousSpec;
             var effectiveRollback = rollback;
-            var usesNativeRollback = isRollback && service.PreviousSpec is null;
+            var usesNativeRollback = isRollback && effectivePreviousSpec is null;
             if (usesNativeRollback)
             {
                 var touchesLocalVolumes = HasWritableLocalVolume(current) ||
@@ -1216,7 +1245,7 @@ public sealed partial class SwarmApplications(
             }
             if (isRollback)
             {
-                if (service.PreviousSpec is { } previousSpec)
+                if (effectivePreviousSpec is { } previousSpec)
                 {
                     var previousCredId = previousSpec.Labels?.GetValueOrDefault(RegistryCredentialLabel)?.Trim();
                     var previousImage = previousSpec.TaskTemplate?.ContainerSpec?.Image;
@@ -1239,9 +1268,14 @@ public sealed partial class SwarmApplications(
                     }
                     else
                     {
-                        resolvedAuth = default;
-                        previousSpec = await docker.PinImageAsync(previousSpec, null, cancellation, null, verifyDigest: true);
-                        headerToSend = DockerRegistryAuthConfig.EmptyHeader;
+                        resolvedAuth = registries is not null
+                            ? await registries.ResolveAuthForImageAsync(null, null, previousImage, cancellation)
+                            : default;
+                        previousSpec = await docker.PinImageAsync(
+                            previousSpec, resolvedAuth.EncodedHeader, cancellation, resolvedAuth.CredentialName, verifyDigest: true);
+                        headerToSend = !string.IsNullOrWhiteSpace(resolvedAuth.EncodedHeader)
+                            ? resolvedAuth.EncodedHeader
+                            : DockerRegistryAuthConfig.EmptyHeader;
                         effectiveAuthFrom = null;
                     }
 
@@ -1328,10 +1362,18 @@ public sealed partial class SwarmApplications(
                 else
                     spec.Labels!.Remove(RegistryCredentialLabel);
 
-                var verifyDigest = imageChanged || explicitClear || !string.IsNullOrWhiteSpace(resolvedAuth.CredentialId);
+                var isInternalRegistryAuth = resolvedAuth.IsManagedInternalRegistry;
+                var verifyDigest = imageChanged || explicitClear ||
+                    !string.IsNullOrWhiteSpace(resolvedAuth.CredentialId) ||
+                    isInternalRegistryAuth;
                 spec = await docker.PinImageAsync(spec, resolvedAuth.EncodedHeader, cancellation, resolvedAuth.CredentialName, verifyDigest);
 
-                if (explicitClear && string.IsNullOrWhiteSpace(registryAuth))
+                if (isInternalRegistryAuth)
+                {
+                    headerToSend = resolvedAuth.EncodedHeader;
+                    effectiveAuthFrom = null;
+                }
+                else if (explicitClear && string.IsNullOrWhiteSpace(registryAuth))
                 {
                     headerToSend = DockerRegistryAuthConfig.EmptyHeader;
                     effectiveAuthFrom = null;
@@ -1466,7 +1508,8 @@ public sealed partial class SwarmApplications(
                     application.PendingRegistryCredentialId is not null ||
                     application.PendingUpdateVersion is not null ||
                     application.PendingExpectsRollout ||
-                    application.PendingExpiresAt is not null)
+                    application.PendingExpiresAt is not null ||
+                    application.PreservedPreviousSpec is not null)
                 {
                     application.RegistryCredentialId = nextCredentialId;
                     application.PreviousRegistryCredentialId = nextPrevious;
@@ -1474,6 +1517,7 @@ public sealed partial class SwarmApplications(
                     application.PendingUpdateVersion = null;
                     application.PendingExpectsRollout = false;
                     application.PendingExpiresAt = null;
+                    application.PreservedPreviousSpec = null;
                     await store.SaveAsync(CancellationToken.None);
                     if (nextPrevious is not null)
                         gate.MarkApplicationsDirty();
@@ -1481,6 +1525,11 @@ public sealed partial class SwarmApplications(
 
                 if (nextPrevious is null || service.UpdateStatus?.StartedAt is null)
                     gate.UpdateBaselines.TryRemove((swarm, service.Id), out _);
+            }
+            else if (application.PreservedPreviousSpec is not null)
+            {
+                application.PreservedPreviousSpec = null;
+                await store.SaveAsync(CancellationToken.None);
             }
             DockerServiceListItem? rolledBackService = null;
             var ingressAdjusted = false;
@@ -1814,6 +1863,8 @@ public sealed partial class SwarmApplications(
                 throw;
             }
 
+            await ClearPreservedPreviousSpecIfSetAsync(application);
+
             if (hasEvictedSecrets || priorHold is not null)
                 await ResolvePostUpdateSecretHoldAsync(swarm, service, updatedSpec, service.Spec, application, priorHold);
 
@@ -1976,6 +2027,7 @@ public sealed partial class SwarmApplications(
                 throw;
             }
             createdSecretId = null;
+            await ClearPreservedPreviousSpecIfSetAsync(applicationRecord);
 
             var pruneStartedAtMs = NowMs();
             var pruned = await PruneUnreferencedSecretsAsync(
@@ -2163,6 +2215,7 @@ public sealed partial class SwarmApplications(
                 throw;
             }
             createdSecretId = null;
+            await ClearPreservedPreviousSpecIfSetAsync(applicationRecord);
 
             var pruneStartedAtMs = NowMs();
             var pruned = await PruneUnreferencedSecretsAsync(
@@ -2301,6 +2354,7 @@ public sealed partial class SwarmApplications(
                 throw;
             }
 
+            await ClearPreservedPreviousSpecIfSetAsync(applicationRecord);
             await ResolvePostUpdateSecretHoldAsync(swarm, service, updatedSpec, service.Spec, applicationRecord, priorHold);
 
             return new(result.Warnings);
@@ -2330,14 +2384,15 @@ public sealed partial class SwarmApplications(
             if (HasCredentialLabelMismatch(swarm, application, service))
                 await SyncCredentialFromSpecLabelAsync(application, service, cancellation);
 
-            if (!string.IsNullOrWhiteSpace(application?.RegistryCredentialId) && registries is not null)
+            if (registries is not null)
             {
                 var resolved = await registries.ResolveAuthForImageAsync(
-                    application.RegistryCredentialId,
+                    application?.RegistryCredentialId,
                     null,
                     service.Spec.TaskTemplate?.ContainerSpec?.Image,
                     cancellation);
-                return (resolved.EncodedHeader, null, heldGate);
+                if (!string.IsNullOrWhiteSpace(resolved.EncodedHeader))
+                    return (resolved.EncodedHeader, null, heldGate);
             }
 
             return (null, "spec", heldGate);
@@ -2664,6 +2719,8 @@ public sealed partial class SwarmApplications(
             throw;
         }
 
+        await ClearPreservedPreviousSpecIfSetAsync(application);
+
         if (hasEvictedSecrets || priorHold is not null || forceResolveHold)
         {
             await ResolvePostUpdateSecretHoldAsync(
@@ -2714,6 +2771,8 @@ public sealed partial class SwarmApplications(
             throw;
         }
 
+        await ClearPreservedPreviousSpecIfSetAsync(application);
+
         if (hasEvictedSecrets || priorHold is not null || forceResolveHold)
         {
             await ResolvePostUpdateSecretHoldAsync(
@@ -2752,6 +2811,16 @@ public sealed partial class SwarmApplications(
             var specReferenced = new HashSet<string>(StringComparer.Ordinal);
             AddReferencedSecretIds(specReferenced, currentSpec.TaskTemplate?.ContainerSpec?.Secrets);
             AddReferencedSecretIds(specReferenced, retainedPreviousSpec?.TaskTemplate?.ContainerSpec?.Secrets);
+            var trackedApp = await store.FindReadOnlyAsync(swarm, appName, cancellation);
+            if (!string.IsNullOrWhiteSpace(trackedApp?.PreservedPreviousSpec))
+            {
+                try
+                {
+                    var preserved = JsonSerializer.Deserialize(trackedApp.PreservedPreviousSpec, Json.DockerServiceSpec);
+                    AddReferencedSecretIds(specReferenced, preserved?.TaskTemplate?.ContainerSpec?.Secrets);
+                }
+                catch (JsonException) { }
+            }
 
             DockerSwarmTask[] tasks;
             var taskReferenced = new HashSet<string>(StringComparer.Ordinal);
@@ -3086,15 +3155,18 @@ public sealed partial class SwarmApplications(
 
             string? changeRegistryAuth = null;
             string? changeAuthFrom = "spec";
-            if (!isScalingDown && !string.IsNullOrWhiteSpace(application.RegistryCredentialId) && registries is not null)
+            if (!isScalingDown && registries is not null)
             {
                 var resolved = await registries.ResolveAuthForImageAsync(
                     application.RegistryCredentialId,
                     null,
                     spec.TaskTemplate?.ContainerSpec?.Image,
                     cancellation);
-                changeRegistryAuth = resolved.EncodedHeader;
-                changeAuthFrom = null;
+                if (!string.IsNullOrWhiteSpace(resolved.EncodedHeader))
+                {
+                    changeRegistryAuth = resolved.EncodedHeader;
+                    changeAuthFrom = null;
+                }
             }
 
             var hasEvictedSecrets = HasEvictedPreviousSecrets(service, spec);
@@ -3131,6 +3203,12 @@ public sealed partial class SwarmApplications(
 
             if (completedBaseline is { } applied)
                 gate.RestartBaselines.TryRemove(applied, out _);
+
+            if (application.PreservedPreviousSpec is not null)
+            {
+                application.PreservedPreviousSpec = null;
+                await store.SaveAsync(CancellationToken.None);
+            }
 
             if (hasEvictedSecrets || priorHold is not null)
                 await ResolvePostUpdateSecretHoldAsync(swarm, service, spec, service.Spec, application, priorHold);
@@ -3396,7 +3474,7 @@ public sealed partial class SwarmApplications(
                     {
                         var pinnedSpec = JsonSerializer.Deserialize(application.PinnedSpec, Json.DockerServiceSpec);
                         string? auth = null;
-                        if (!string.IsNullOrWhiteSpace(application.RegistryCredentialId) && registries is not null)
+                        if (registries is not null)
                         {
                             var pinnedImage = pinnedSpec?.TaskTemplate?.ContainerSpec?.Image;
                             var resolved = await registries.ResolveAuthForImageAsync(
@@ -3544,6 +3622,17 @@ public sealed partial class SwarmApplications(
         application.PinnedSpec = JsonSerializer.Serialize(spec with { Labels = labels }, Json.DockerServiceSpec);
         await store.SaveAsync(cancellation);
         return attachmentOwned;
+    }
+
+    public static string SerializeServiceSpec(DockerServiceSpec spec) =>
+        JsonSerializer.Serialize(spec, Json.DockerServiceSpec);
+
+    private async Task ClearPreservedPreviousSpecIfSetAsync(SwarmApplication? application)
+    {
+        if (application?.PreservedPreviousSpec is null)
+            return;
+        application.PreservedPreviousSpec = null;
+        await store.SaveAsync(CancellationToken.None);
     }
 
     private async Task<bool> HasOwnedIngressAsync(string swarm, CancellationToken cancellation)

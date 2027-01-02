@@ -552,3 +552,93 @@ it('links a GitHub App repository and enables auto-deploy on push to a selected 
   expect(body.autoDeployBranch).toBe('release')
   expect(wrapper.text()).toContain('Auto-deploy: release')
 })
+
+it('allows deploying from Git without specifying a target repository (defaults to UnHost internal registry)', async () => {
+  let postedBody: Record<string, unknown> | null = null
+  const createdBuild: GitBuild = {
+    id: 'build-internal-1',
+    swarmId: 'swarm-1',
+    applicationName: 'zero-config-app',
+    repositoryUrl: 'https://github.com/org/zero-config.git',
+    requestedRef: 'main',
+    resolvedCommit: '1234567890abcdef1234567890abcdef12345678',
+    dockerfilePath: 'Dockerfile',
+    buildContext: '.',
+    targetRepository: '127.0.0.1:5050/unhost/swarm-1/zero-config-app',
+    registryCredentialId: null,
+    registryCredentialName: 'UnHost Internal Registry',
+    status: 'succeeded',
+    currentStage: 'completed',
+    failedStage: null,
+    imageDigest: 'sha256:4444444444444444444444444444444444444444444444444444444444444444',
+    imageReference: '127.0.0.1:5050/unhost/swarm-1/zero-config-app@sha256:4444444444444444444444444444444444444444444444444444444444444444',
+    serviceId: 'svc-int-1',
+    errorMessage: null,
+    logs: 'Pushed to internal registry.\n',
+    logTruncated: false,
+    createdAt: 3000,
+    startedAt: 3001,
+    finishedAt: 3010,
+  }
+
+  fetchMock.mockImplementation((input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (url.includes('/api/docker/services')) return Promise.resolve(Response.json([]))
+    if (url.includes('/api/docker/volumes')) return Promise.resolve(Response.json([]))
+    if (url.includes('/api/registries')) return Promise.resolve(Response.json([]))
+    if (url.includes('/api/builder')) return Promise.resolve(Response.json({ configured: true, reachable: true, mode: 'local-docker' }))
+    if (url.includes('/api/github/apps')) return Promise.resolve(Response.json([]))
+    if (url.includes('/api/docker/git-builds/deploy') && init?.method === 'POST') {
+      postedBody = JSON.parse(String(init.body)) as Record<string, unknown>
+      return Promise.resolve(Response.json(createdBuild, { status: 202 }))
+    }
+    if (url.includes('/api/docker/git-builds/build-internal-1/stream')) {
+      return Promise.resolve(makeSseResponse([{ event: 'done', data: createdBuild }]))
+    }
+    if (url.includes('/api/docker/service/svc-int-1')) {
+      return Promise.resolve(Response.json({
+        ...baseApp,
+        id: 'svc-int-1',
+        name: 'zero-config-app',
+        registryCredentialId: null,
+        gitSource: {
+          repositoryUrl: 'https://github.com/org/zero-config.git',
+          defaultRef: 'main',
+          dockerfilePath: 'Dockerfile',
+          buildContext: '.',
+          targetRepository: '',
+          useInternalRegistry: true,
+          effectiveTargetRepository: '127.0.0.1:5050/unhost/swarm-1/zero-config-app',
+          registryCredentialId: null,
+          hasGitCredentials: false,
+          gitUsername: null,
+          createdAt: 3000,
+          updatedAt: 3000,
+        },
+      }))
+    }
+    return Promise.resolve(Response.json([]))
+  })
+
+  const wrapper = mount(ApplicationsPanel, {
+    props: { swarmId: 'swarm-1', cluster },
+    global: { stubs: { RouterLink: true, ApplicationLogs: true, PublicRoutes: true, ApplicationSettings: true, ApplicationStorage: true, ApplicationDeployments: true, ServiceTasks: true } },
+  })
+  await flushPromises()
+
+  await wrapper.findAll('button').find(b => b.text().includes('Deploy application'))!.trigger('click')
+  await flushPromises()
+  await wrapper.findAll('button').find(b => b.text().includes('Git repository'))!.trigger('click')
+  await flushPromises()
+  await wrapper.findAll('button').find(b => b.text().includes('HTTPS URL'))!.trigger('click')
+  await flushPromises()
+
+  await wrapper.get('#application-name').setValue('zero-config-app')
+  await wrapper.get('#application-git-url').setValue('https://github.com/org/zero-config.git')
+  await wrapper.get('form[aria-label="Deploy application"]').trigger('submit')
+  await flushPromises()
+
+  expect(postedBody).not.toBeNull()
+  expect(postedBody!.targetRepository).toBeNull()
+  expect(postedBody!.registryCredentialId).toBeUndefined()
+})

@@ -15,7 +15,9 @@ public sealed class AgentOperations(
     AgentSessionRegistry sessions,
     AgentCertificateAuthority ca,
     AgentPkiCoordinator pkiCoordinator,
-    DockerService localDocker)
+    DockerService localDocker,
+    IInternalRegistryStore? internalRegistryStore = null,
+    InternalRegistryOptions? internalRegistryOptions = null)
 {
     public async Task<AgentJoinTokenResponse> CreateTokenAsync(
         CreateAgentTokenRequest? request,
@@ -39,12 +41,16 @@ public sealed class AgentOperations(
 
         var issued = await enrollmentStore.CreateTokenAsync(request?.Label, cancellationToken: cancellationToken);
         var (caFingerprintSha256, caRawData) = ca.ExportActiveCaMaterial();
+        var internalRegistryPort = (await (internalRegistryStore?.FindAsync(cancellationToken) ?? Task.FromResult<Unhost.Application.Models.Database.InternalRegistryConfig?>(null)))?.LocalPort
+            ?? internalRegistryOptions?.DefaultLocalPort
+            ?? Unhost.Registry.InternalRegistryNaming.DefaultLocalPort;
         return new AgentJoinTokenResponse(
             issued.Token,
             issued.ClusterId,
             issued.ExpiresAt,
             caFingerprintSha256,
-            Convert.ToBase64String(caRawData));
+            Convert.ToBase64String(caRawData),
+            internalRegistryPort);
     }
 
     public async Task<AgentSummaryResponse[]> ListAgentsAsync(CancellationToken cancellationToken)

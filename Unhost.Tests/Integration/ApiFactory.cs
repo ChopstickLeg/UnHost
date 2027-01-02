@@ -21,6 +21,9 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
     public bool? BuilderEnabled { get; init; }
     public string? CaddyAdminSocketPath { get; init; }
     public IRegistryValidator? RegistryValidator { get; init; }
+    public IInternalRegistryProvisioner? InternalRegistryProvisioner { get; init; }
+    public IInternalRegistryClient? InternalRegistryClient { get; init; }
+    public int InternalRegistryGcCheckIntervalSeconds { get; init; } = 0;
     public IS3BackupStorage? S3BackupStorage { get; init; }
     public IGitHubClient? GitHubClient { get; init; }
     public IGitRepositoryCloner? GitRepositoryCloner { get; init; }
@@ -60,12 +63,29 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
             builder.UseSetting("UnHost:Deployments:RolloutTimeoutSeconds", rolloutSec.ToString());
         if (DeploymentRecoveryTimeoutSeconds is { } recoverySec)
             builder.UseSetting("UnHost:Deployments:RecoveryTimeoutSeconds", recoverySec.ToString());
+        builder.UseSetting("UnHost:InternalRegistry:GcCheckIntervalSeconds", InternalRegistryGcCheckIntervalSeconds.ToString());
         if (RegistryValidator is not null)
         {
             builder.ConfigureServices(services =>
             {
                 services.RemoveAll<IRegistryValidator>();
                 services.AddSingleton(RegistryValidator);
+            });
+        }
+        if (InternalRegistryProvisioner is not null)
+        {
+            builder.ConfigureServices(services =>
+            {
+                services.RemoveAll<IInternalRegistryProvisioner>();
+                services.AddSingleton(InternalRegistryProvisioner);
+            });
+        }
+        if (InternalRegistryClient is not null)
+        {
+            builder.ConfigureServices(services =>
+            {
+                services.RemoveAll<IInternalRegistryClient>();
+                services.AddSingleton(InternalRegistryClient);
             });
         }
         if (S3BackupStorage is not null)
