@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import ApplicationsPanel from '../ApplicationsPanel.vue'
+import { Select } from '@/components/ui/select'
 import type { Application } from '@/lib/applications'
 import type { LocalCluster } from '@/lib/cluster'
 import type { RegistryCredential } from '@/lib/registries'
@@ -344,7 +345,10 @@ it('deploys with a saved registry credential and preserves the existing deployme
   const deployForm = wrapper.get('form[aria-label="Deploy application"]')
   await deployForm.get('#application-name').setValue('private-web')
   await deployForm.get('#application-image').setValue('ghcr.io/org/app:1.0')
-  await deployForm.get('#application-registry').setValue('reg-1')
+  const registrySelect = wrapper.findAllComponents(Select).find(c => c.props('id') === 'application-registry')!
+  registrySelect.vm.$emit('update:modelValue', 'reg-1')
+  registrySelect.vm.$emit('change', 'reg-1')
+  await flushPromises()
 
   enqueueResponse(Response.json({ id: 'priv-1', warnings: null }))
   enqueueResponse(Response.json([privateApp]))

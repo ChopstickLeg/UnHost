@@ -15,7 +15,7 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261230230000_AddOperatorUserApiKeys";
+    public override string LastMigrationId => "20270102012944_AddGitHubAppsAndPushWebhooks";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -175,6 +175,14 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.Property<string>("ApplicationName")
                     .HasColumnType("TEXT");
 
+                b.Property<string>("AutoDeployBranch")
+                    .HasColumnType("TEXT");
+
+                b.Property<bool>("AutoDeployEnabled")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("INTEGER")
+                    .HasDefaultValue(false);
+
                 b.Property<string>("BuildContext")
                     .IsRequired()
                     .HasColumnType("TEXT");
@@ -193,7 +201,25 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.Property<string>("EncryptedGitSecret")
                     .HasColumnType("TEXT");
 
+                b.Property<string>("GitHubAppId")
+                    .HasColumnType("TEXT");
+
+                b.Property<long?>("GitHubInstallationId")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("GitHubRepositoryFullName")
+                    .HasColumnType("TEXT");
+
+                b.Property<long?>("GitHubRepositoryId")
+                    .HasColumnType("INTEGER");
+
                 b.Property<string>("GitUsername")
+                    .HasColumnType("TEXT");
+
+                b.Property<long?>("LastAcceptedWebhookSequence")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("PendingWebhookPushJson")
                     .HasColumnType("TEXT");
 
                 b.Property<string>("RegistryCredentialId")
@@ -212,7 +238,11 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
 
                 b.HasKey("SwarmId", "ApplicationName");
 
+                b.HasIndex("GitHubAppId");
+
                 b.HasIndex("RegistryCredentialId");
+
+                b.HasIndex("GitHubAppId", "GitHubRepositoryId", "AutoDeployEnabled");
 
                 b.ToTable("ApplicationGitSources");
             });
@@ -296,6 +326,9 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                     .IsRequired()
                     .HasColumnType("TEXT");
 
+                b.Property<string>("DisplayGitRef")
+                    .HasColumnType("TEXT");
+
                 b.Property<string>("DockerfilePath")
                     .IsRequired()
                     .HasColumnType("TEXT");
@@ -357,6 +390,18 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                     .IsRequired()
                     .HasColumnType("TEXT");
 
+                b.Property<string>("Trigger")
+                    .IsRequired()
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("TEXT")
+                    .HasDefaultValue("git_deploy");
+
+                b.Property<string>("TriggerSummary")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("WebhookDeliveryId")
+                    .HasColumnType("TEXT");
+
                 b.HasKey("Id");
 
                 b.HasIndex("Status");
@@ -364,6 +409,228 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.HasIndex("SwarmId", "ApplicationName", "CreatedAt");
 
                 b.ToTable("GitBuilds");
+            });
+
+        modelBuilder.Entity("Unhost.Application.Models.Database.GitHubAppConnection", b =>
+            {
+                b.Property<string>("Id")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("ClientId")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<long>("CreatedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("EncryptedClientSecret")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("EncryptedPrivateKeyPem")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("EncryptedWebhookSecret")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<long>("GitHubAppId")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("HtmlUrl")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("Name")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("OwnerLogin")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("OwnerType")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("PublicBaseUrl")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("Slug")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<long>("UpdatedAt")
+                    .HasColumnType("INTEGER");
+
+                b.HasKey("Id");
+
+                b.HasIndex("GitHubAppId")
+                    .IsUnique();
+
+                b.ToTable("GitHubApps");
+            });
+
+        modelBuilder.Entity("Unhost.Application.Models.Database.GitHubAppInstallation", b =>
+            {
+                b.Property<long>("InstallationId")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("AccountLogin")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("AccountType")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("GitHubAppConnectionId")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("HtmlUrl")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("RepositorySelection")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<long?>("SuspendedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<long>("SyncedAt")
+                    .HasColumnType("INTEGER");
+
+                b.HasKey("InstallationId");
+
+                b.HasIndex("GitHubAppConnectionId");
+
+                b.ToTable("GitHubAppInstallations");
+            });
+
+        modelBuilder.Entity("Unhost.Application.Models.Database.GitHubManifestSession", b =>
+            {
+                b.Property<string>("State")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("AppName")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<long>("CreatedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<long>("ExpiresAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("OperatorUserId")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("Organization")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("PublicBaseUrl")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("WebhookRouteId")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.HasKey("State");
+
+                b.HasIndex("ExpiresAt");
+
+                b.ToTable("GitHubManifestSessions");
+            });
+
+        modelBuilder.Entity("Unhost.Application.Models.Database.GitHubWebhookDelivery", b =>
+            {
+                b.Property<string>("Id")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("BranchName")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("CommitSha")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("DeliveryId")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("Detail")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("EventName")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("GitHubAppConnectionId")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("Outcome")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("Pusher")
+                    .HasColumnType("TEXT");
+
+                b.Property<long>("ReceiptSequence")
+                    .HasColumnType("INTEGER");
+
+                b.Property<long>("ReceivedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("Ref")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("RepositoryFullName")
+                    .HasColumnType("TEXT");
+
+                b.Property<long?>("RepositoryId")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("TriggeredBuildIdsJson")
+                    .HasColumnType("TEXT");
+
+                b.HasKey("Id");
+
+                b.HasIndex("GitHubAppConnectionId", "DeliveryId")
+                    .IsUnique();
+
+                b.HasIndex("GitHubAppConnectionId", "ReceivedAt");
+
+                b.ToTable("GitHubWebhookDeliveries");
+            });
+
+        modelBuilder.Entity("Unhost.Application.Models.Database.GitHubWebhookDeliveryDispatch", b =>
+            {
+                b.Property<string>("GitHubAppConnectionId")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("DeliveryId")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("SwarmId")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("ApplicationName")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("BuildId")
+                    .HasColumnType("TEXT");
+
+                b.Property<long>("DispatchedAt")
+                    .HasColumnType("INTEGER");
+
+                b.HasKey("GitHubAppConnectionId", "DeliveryId", "SwarmId", "ApplicationName");
+
+                b.ToTable("GitHubWebhookDeliveryDispatches");
             });
 
         modelBuilder.Entity("Unhost.Application.Models.Database.InstallationSetup", b =>
@@ -721,6 +988,11 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
 
         modelBuilder.Entity("Unhost.Application.Models.Database.ApplicationGitSource", b =>
             {
+                b.HasOne("Unhost.Application.Models.Database.GitHubAppConnection", null)
+                    .WithMany()
+                    .HasForeignKey("GitHubAppId")
+                    .OnDelete(DeleteBehavior.Restrict);
+
                 b.HasOne("Unhost.Application.Models.Database.RegistryCredential", null)
                     .WithMany()
                     .HasForeignKey("RegistryCredentialId")
@@ -735,6 +1007,33 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.HasOne("Unhost.Application.Models.Database.SwarmApplication", null)
                     .WithOne()
                     .HasForeignKey("Unhost.Application.Models.Database.ApplicationGitSource", "SwarmId", "ApplicationName")
+                    .OnDelete(DeleteBehavior.Cascade)
+                    .IsRequired();
+            });
+
+        modelBuilder.Entity("Unhost.Application.Models.Database.GitHubAppInstallation", b =>
+            {
+                b.HasOne("Unhost.Application.Models.Database.GitHubAppConnection", null)
+                    .WithMany()
+                    .HasForeignKey("GitHubAppConnectionId")
+                    .OnDelete(DeleteBehavior.Cascade)
+                    .IsRequired();
+            });
+
+        modelBuilder.Entity("Unhost.Application.Models.Database.GitHubWebhookDelivery", b =>
+            {
+                b.HasOne("Unhost.Application.Models.Database.GitHubAppConnection", null)
+                    .WithMany()
+                    .HasForeignKey("GitHubAppConnectionId")
+                    .OnDelete(DeleteBehavior.Cascade)
+                    .IsRequired();
+            });
+
+        modelBuilder.Entity("Unhost.Application.Models.Database.GitHubWebhookDeliveryDispatch", b =>
+            {
+                b.HasOne("Unhost.Application.Models.Database.GitHubAppConnection", null)
+                    .WithMany()
+                    .HasForeignKey("GitHubAppConnectionId")
                     .OnDelete(DeleteBehavior.Cascade)
                     .IsRequired();
             });

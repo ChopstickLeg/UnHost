@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading.Channels;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -9,6 +11,7 @@ using Unhost.Application.Models.DTO.Response;
 using Unhost.Docker;
 using Unhost.Docker.Models;
 using Unhost.Git;
+using Unhost.GitHub;
 
 namespace Unhost.Application;
 
@@ -27,6 +30,31 @@ public enum CancelBuildResult
     Canceled,
     AlreadyDeploying
 }
+
+public enum WebhookSlotResult
+{
+    ReservedNow,
+    QueuedLatest,
+    Superseded,
+    Busy
+}
+
+public sealed record QueuedWebhookPush(
+    string SwarmId,
+    string ApplicationName,
+    string? ClusterId,
+    string CommitSha,
+    string BranchName,
+    string DeliveryId,
+    string TriggerSummary,
+    string GitHubAppId,
+    long GitHubInstallationId,
+    long GitHubRepositoryId,
+    string ServiceId,
+    long Sequence);
+
+[JsonSerializable(typeof(QueuedWebhookPush))]
+internal partial class QueuedWebhookPushJsonContext : JsonSerializerContext;
 
 public sealed record GitBuildTimeoutOptions(
     TimeSpan? CloneTimeout = null,
@@ -56,11 +84,21 @@ public sealed class GitBuildExecutionPlan
     public VolumeMountInput[]? InitialVolumes { get; init; }
     public required NormalizedGitRepository Repository { get; init; }
     public required string GitRef { get; init; }
+    public string? DisplayGitRef { get; init; }
     public required string DockerfilePath { get; init; }
     public required string BuildContext { get; init; }
     public required string TargetRepository { get; init; }
     public string? GitUsername { get; init; }
     public string? GitToken { get; set; }
+    public string? GitHubAppId { get; init; }
+    public long? GitHubInstallationId { get; init; }
+    public long? GitHubRepositoryId { get; init; }
+    public string? GitHubRepositoryFullName { get; init; }
+    public bool AutoDeployEnabled { get; init; }
+    public string? AutoDeployBranch { get; init; }
+    public string Trigger { get; init; } = "git_deploy";
+    public string? WebhookDeliveryId { get; init; }
+    public string? TriggerSummary { get; init; }
     public RegistryCredentials.ResolvedBuildRegistryAuth RegistryAuth { get; set; }
 
     public override string ToString() => nameof(GitBuildExecutionPlan);
@@ -89,7 +127,13 @@ public sealed class GitBuildCoordinator : IDisposable
     private readonly string _workspaceRoot;
 
     private readonly ConcurrentDictionary<string, ActiveBuildRun> _activeById = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<(string SwarmId, string ApplicationName), string> _activeByApp = new();
+    private readonly Lock _slotLock = new();
+    private readonly Dictionary<(string SwarmId, string ApplicationName), string> _activeByApp = new();
+    private readonly Dictionary<string, string> _activeGitHubAppByBuild = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string SwarmId, string ApplicationName), QueuedWebhookPush> _pendingWebhookPushes = new();
+    private readonly Dictionary<(string SwarmId, string ApplicationName), long> _highestAcceptedWebhookSequence = new();
+    private readonly SemaphoreSlim _pendingWebhookPersistGate = new(1, 1);
+    private long _webhookSequence = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1000L;
     private readonly Lock _terminalFallbackLock = new();
     private readonly Dictionary<string, GitBuildResponse> _unpersistedTerminals = new(StringComparer.Ordinal);
     private readonly Queue<string> _unpersistedTerminalOrder = new();
@@ -113,29 +157,258 @@ public sealed class GitBuildCoordinator : IDisposable
         _workspaceRoot = workspaceRoot ?? Path.Combine(Path.GetTempPath(), "unhost-git-builds");
     }
 
-    public bool HasActiveBuild(string swarmId, string applicationName) =>
-        _activeByApp.ContainsKey((swarmId, applicationName));
+    public long NextWebhookSequence() => Interlocked.Increment(ref _webhookSequence);
 
-    public string? GetActiveBuildId(string swarmId, string applicationName) =>
-        _activeByApp.TryGetValue((swarmId, applicationName), out var buildId) ? buildId : null;
+    public bool HasActiveBuild(string swarmId, string applicationName)
+    {
+        lock (_slotLock)
+            return _activeByApp.ContainsKey((swarmId, applicationName));
+    }
 
-    public bool TryReserveApplicationSlot(string swarmId, string applicationName, string buildId) =>
-        _activeByApp.TryAdd((swarmId, applicationName), buildId);
+    public bool HasActiveBuildsForGitHubApp(string appConnectionId)
+    {
+        if (string.IsNullOrWhiteSpace(appConnectionId))
+            return false;
 
-    public void ReleaseApplicationSlot(string swarmId, string applicationName, string buildId) =>
-        _activeByApp.TryRemove(KeyValuePair.Create((swarmId, applicationName), buildId));
+        lock (_slotLock)
+        {
+            foreach (var activeAppId in _activeGitHubAppByBuild.Values)
+            {
+                if (string.Equals(activeAppId, appConnectionId, StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
+        }
+    }
+
+    public string? GetActiveBuildId(string swarmId, string applicationName)
+    {
+        lock (_slotLock)
+            return _activeByApp.TryGetValue((swarmId, applicationName), out var buildId) ? buildId : null;
+    }
+
+    public bool TryReserveApplicationSlot(
+        string swarmId,
+        string applicationName,
+        string buildId,
+        string? gitHubAppId = null)
+    {
+        lock (_slotLock)
+        {
+            if (!_activeByApp.TryAdd((swarmId, applicationName), buildId))
+                return false;
+            if (!string.IsNullOrWhiteSpace(gitHubAppId))
+                _activeGitHubAppByBuild[buildId] = gitHubAppId;
+            return true;
+        }
+    }
+
+    public bool TryReserveIfIdle(
+        string swarmId,
+        string applicationName,
+        string buildId,
+        string? gitHubAppId = null)
+    {
+        lock (_slotLock)
+        {
+            var key = (swarmId, applicationName);
+            if (_activeByApp.ContainsKey(key))
+                return false;
+
+            _activeByApp[key] = buildId;
+            if (!string.IsNullOrWhiteSpace(gitHubAppId))
+                _activeGitHubAppByBuild[buildId] = gitHubAppId;
+            return true;
+        }
+    }
+
+    public WebhookSlotResult PublishCommittedWebhookPush(
+        string swarmId,
+        string applicationName,
+        string buildId,
+        QueuedWebhookPush queuedPush)
+    {
+        lock (_slotLock)
+        {
+            var key = (swarmId, applicationName);
+            if (_highestAcceptedWebhookSequence.TryGetValue(key, out var highWater) &&
+                queuedPush.Sequence < highWater)
+            {
+                return WebhookSlotResult.Superseded;
+            }
+
+            _highestAcceptedWebhookSequence[key] = queuedPush.Sequence;
+
+            if (!_activeByApp.ContainsKey(key))
+            {
+                _activeByApp[key] = buildId;
+                if (!string.IsNullOrWhiteSpace(queuedPush.GitHubAppId))
+                    _activeGitHubAppByBuild[buildId] = queuedPush.GitHubAppId;
+                return WebhookSlotResult.ReservedNow;
+            }
+
+            if (!_pendingWebhookPushes.TryGetValue(key, out var existing) || queuedPush.Sequence >= existing.Sequence)
+            {
+                _pendingWebhookPushes[key] = queuedPush;
+            }
+            return WebhookSlotResult.QueuedLatest;
+        }
+    }
+
+    public void RecordAcceptedWebhookSequence(string swarmId, string applicationName, long sequence)
+    {
+        lock (_slotLock)
+        {
+            var key = (swarmId, applicationName);
+            if (!_highestAcceptedWebhookSequence.TryGetValue(key, out var current) || sequence > current)
+                _highestAcceptedWebhookSequence[key] = sequence;
+        }
+    }
+
+    public void ClearPendingWebhookPush(string swarmId, string applicationName)
+    {
+        lock (_slotLock)
+            _pendingWebhookPushes.Remove((swarmId, applicationName));
+    }
+
+    public bool IsPendingWebhookPushCurrent(string swarmId, string applicationName, long sequence)
+    {
+        lock (_slotLock)
+        {
+            return _pendingWebhookPushes.TryGetValue((swarmId, applicationName), out var current) &&
+                current.Sequence == sequence;
+        }
+    }
+
+    public SemaphoreSlim PendingWebhookPersistGate => _pendingWebhookPersistGate;
+
+    public void ReleaseApplicationSlot(string swarmId, string applicationName, string buildId)
+    {
+        lock (_slotLock)
+        {
+            var key = (swarmId, applicationName);
+            if (_activeByApp.TryGetValue(key, out var existing) && string.Equals(existing, buildId, StringComparison.Ordinal))
+                _activeByApp.Remove(key);
+            _activeGitHubAppByBuild.Remove(buildId);
+        }
+    }
+
+    public void ReleaseApplicationSlotOrTransferNext(string swarmId, string applicationName, string buildId)
+    {
+        var nextQueued = ReleaseApplicationSlotAndTransferNext(swarmId, applicationName, buildId);
+        if (nextQueued is { } handoff)
+        {
+            _ = Task.Run(() => DispatchQueuedWebhookPushAsync(handoff.Push, handoff.ReservedBuildId), CancellationToken.None);
+        }
+    }
+
+    private (QueuedWebhookPush Push, string ReservedBuildId)? ReleaseApplicationSlotAndTransferNext(
+        string swarmId,
+        string applicationName,
+        string buildId)
+    {
+        lock (_slotLock)
+        {
+            var key = (swarmId, applicationName);
+            if (_activeByApp.TryGetValue(key, out var existing) && string.Equals(existing, buildId, StringComparison.Ordinal))
+                _activeByApp.Remove(key);
+            _activeGitHubAppByBuild.Remove(buildId);
+
+            if (!_shutdownCts.IsCancellationRequested &&
+                !_activeByApp.ContainsKey(key) &&
+                _pendingWebhookPushes.Remove(key, out var next))
+            {
+                // Atomically transfer slot ownership to the pending push before releasing _slotLock
+                // so a concurrent newer push queues behind this reserved handoff instead of racing ahead.
+                var nextBuildId = Guid.NewGuid().ToString("N");
+                _activeByApp[key] = nextBuildId;
+                if (!string.IsNullOrWhiteSpace(next.GitHubAppId))
+                    _activeGitHubAppByBuild[nextBuildId] = next.GitHubAppId;
+                return (next, nextBuildId);
+            }
+
+            return null;
+        }
+    }
+
+    public static string SerializeQueuedPush(QueuedWebhookPush push) =>
+        JsonSerializer.Serialize(push, QueuedWebhookPushJsonContext.Default.QueuedWebhookPush);
+
+    public static QueuedWebhookPush? DeserializeQueuedPush(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+            return null;
+        try
+        {
+            return JsonSerializer.Deserialize(json, QueuedWebhookPushJsonContext.Default.QueuedWebhookPush);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
 
     public async Task RecoverInterruptedBuildsAsync(CancellationToken cancellationToken)
     {
+        var resumedPushes = new List<(QueuedWebhookPush Push, string ReservedBuildId)>();
         try
         {
             using var scope = _scopeFactory.CreateScope();
             var store = scope.ServiceProvider.GetRequiredService<IGitBuildStore>();
-            var recovered = await store.MarkInterruptedBuildsFailedAsync(
-                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), cancellationToken);
-            if (recovered > 0)
+            var finishedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var recovered = await store.MarkInterruptedBuildsFailedAsync(finishedAt, cancellationToken);
+            if (recovered.Length > 0)
             {
-                _logger.LogInformation("Marked {Count} interrupted Git build(s) as failed on startup.", recovered);
+                _logger.LogInformation("Marked {Count} interrupted Git build(s) as failed on startup.", recovered.Length);
+                foreach (var build in recovered)
+                {
+                    if (string.Equals(build.Trigger, "github_push", StringComparison.Ordinal))
+                    {
+                        await RecordPreDeployWebhookFailureAsync(
+                            build.SwarmId,
+                            build.ApplicationName,
+                            build.ClusterId,
+                            build.Id,
+                            build.ResolvedCommit ?? (GitBuildValidation.IsFullCommitSha(build.RequestedRef) ? build.RequestedRef : null),
+                            build.DisplayGitRef ?? build.RequestedRef,
+                            build.TriggerSummary,
+                            build.FailedStage ?? build.CurrentStage,
+                            build.ErrorMessage ?? "The build was interrupted when UnHost restarted.",
+                            build.StartedAt ?? build.CreatedAt,
+                            finishedAt);
+                    }
+                }
+            }
+
+            var gitHubStore = scope.ServiceProvider.GetService<IGitHubStore>();
+            if (gitHubStore is not null)
+            {
+                var interruptedDeliveries = await gitHubStore.MarkStaleProcessingDeliveriesInterruptedAsync(
+                    long.MaxValue, cancellationToken);
+                if (interruptedDeliveries > 0)
+                {
+                    _logger.LogInformation("Marked {Count} interrupted GitHub webhook delivery record(s) retryable on startup.",
+                        interruptedDeliveries);
+                }
+
+                var webhookSources = await gitHubStore.ListSourcesWithWebhookStateAsync(cancellationToken);
+                foreach (var source in webhookSources)
+                {
+                    if (source.LastAcceptedWebhookSequence is { } watermark)
+                    {
+                        RecordAcceptedWebhookSequence(source.SwarmId, source.ApplicationName, watermark);
+                    }
+
+                    var queued = DeserializeQueuedPush(source.PendingWebhookPushJson);
+                    if (queued is null)
+                        continue;
+
+                    var reservedBuildId = Guid.NewGuid().ToString("N");
+                    if (TryReserveApplicationSlot(source.SwarmId, source.ApplicationName, reservedBuildId, queued.GitHubAppId))
+                    {
+                        resumedPushes.Add((queued, reservedBuildId));
+                    }
+                }
             }
         }
         catch (Exception error) when (error is not OperationCanceledException)
@@ -144,6 +417,11 @@ public sealed class GitBuildCoordinator : IDisposable
         }
 
         TryDeleteDirectorySafely(_workspaceRoot);
+
+        foreach (var (push, reservedBuildId) in resumedPushes)
+        {
+            _ = Task.Run(() => DispatchQueuedWebhookPushAsync(push, reservedBuildId), CancellationToken.None);
+        }
     }
 
     public void StartBuild(GitBuild initialRecord, GitBuildExecutionPlan plan)
@@ -215,6 +493,8 @@ public sealed class GitBuildCoordinator : IDisposable
         var tarPath = Path.Combine(workspaceDir, "context.tar");
         var currentStage = "clone";
         string? ephemeralBuildTag = null;
+        string? resolvedCommitForFailure = null;
+        string? mintedCloneToken = null;
         var lastFlush = DateTimeOffset.UtcNow;
 
         async Task AppendRedactedLogAsync(string stage, string line)
@@ -236,7 +516,23 @@ public sealed class GitBuildCoordinator : IDisposable
             // Stage 1: Clone
             currentStage = "clone";
             run.TransitionStage("running", "clone", startedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            if (!string.IsNullOrWhiteSpace(plan.TriggerSummary))
+                await AppendRedactedLogAsync("clone", $"Trigger: {plan.TriggerSummary}");
             await PersistSnapshotBestEffortAsync(run);
+
+            var cloneUsername = plan.GitUsername;
+            var cloneToken = plan.GitToken;
+            if (!string.IsNullOrWhiteSpace(plan.GitHubAppId) && plan.GitHubInstallationId is { } installationId)
+            {
+                using var tokenScope = _scopeFactory.CreateScope();
+                var gitHubApps = tokenScope.ServiceProvider.GetService<GitHubApps>()
+                    ?? throw new ApplicationProblem(503, "GitHub App integration is not enabled.");
+                mintedCloneToken = await gitHubApps.MintInstallationCloneTokenAsync(
+                    plan.GitHubAppId, installationId, plan.GitHubRepositoryId, run.Token);
+                cloneUsername = GitHubConstants.InstallationGitUsername;
+                cloneToken = mintedCloneToken;
+                redactor.AddBasicCredentials(cloneUsername, cloneToken);
+            }
 
             string resolvedCommit;
             using (var cloneCts = CancellationTokenSource.CreateLinkedTokenSource(run.Token))
@@ -248,14 +544,15 @@ public sealed class GitBuildCoordinator : IDisposable
                     plan.Repository.IsLoopbackHttp,
                     plan.GitRef,
                     repoDir,
-                    plan.GitUsername,
-                    plan.GitToken);
+                    cloneUsername,
+                    cloneToken);
                 resolvedCommit = await _cloner.CloneAndResolveCommitAsync(
                     cloneRequest,
                     line => AppendRedactedLogAsync("clone", line),
                     cloneCts.Token);
             }
 
+            resolvedCommitForFailure = resolvedCommit;
             run.SetResolvedCommit(resolvedCommit);
             await PersistSnapshotBestEffortAsync(run);
 
@@ -352,40 +649,69 @@ public sealed class GitBuildCoordinator : IDisposable
         }
         catch (OperationCanceledException) when (run.WasCancelRequested || _shutdownCts.IsCancellationRequested)
         {
+            var finishedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var reason = _shutdownCts.IsCancellationRequested
                 ? "The build was interrupted because UnHost is shutting down."
                 : $"Build was canceled during the {currentStage} stage.";
             await AppendRedactedLogAsync(currentStage, reason);
-            run.SetCanceled(currentStage, reason, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            run.SetCanceled(currentStage, reason, finishedAt);
             await PersistTerminalSnapshotWithRetryAsync(run);
+            if (string.Equals(plan.Trigger, "github_push", StringComparison.Ordinal) && !plan.IsNewApplication)
+            {
+                await RecordPreDeployWebhookFailureAsync(
+                    plan.SwarmId, plan.ApplicationName, plan.ClusterId, plan.BuildId,
+                    resolvedCommitForFailure ?? (GitBuildValidation.IsFullCommitSha(plan.GitRef) ? plan.GitRef : null),
+                    plan.DisplayGitRef ?? plan.GitRef, plan.TriggerSummary, currentStage, reason,
+                    run.Snapshot().StartedAt, finishedAt);
+            }
         }
         catch (OperationCanceledException)
         {
+            var finishedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var reason = $"The {currentStage} stage timed out.";
             await AppendRedactedLogAsync(currentStage, $"ERROR: {reason}");
-            run.SetFailure(currentStage, reason, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            run.SetFailure(currentStage, reason, finishedAt);
             await PersistTerminalSnapshotWithRetryAsync(run);
+            if (string.Equals(plan.Trigger, "github_push", StringComparison.Ordinal) && !plan.IsNewApplication)
+            {
+                await RecordPreDeployWebhookFailureAsync(
+                    plan.SwarmId, plan.ApplicationName, plan.ClusterId, plan.BuildId,
+                    resolvedCommitForFailure ?? (GitBuildValidation.IsFullCommitSha(plan.GitRef) ? plan.GitRef : null),
+                    plan.DisplayGitRef ?? plan.GitRef, plan.TriggerSummary, currentStage, reason,
+                    run.Snapshot().StartedAt, finishedAt);
+            }
         }
         catch (Exception error)
         {
+            var finishedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var rawMessage = error switch
             {
                 ApplicationProblem problem => problem.Message,
                 DockerOperationException dockerError => dockerError.Message,
                 GitOperationException gitError => gitError.Message,
+                GitHubOperationException gitHubError => gitHubError.Message,
                 _ => $"The {currentStage} stage failed unexpectedly."
             };
             var safeMessage = redactor.Redact(rawMessage);
             await AppendRedactedLogAsync(currentStage, $"ERROR ({currentStage}): {safeMessage}");
             _logger.LogWarning("Git build {BuildId} failed at stage {Stage}: {Message}",
                 plan.BuildId, currentStage, safeMessage);
-            run.SetFailure(currentStage, safeMessage, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            run.SetFailure(currentStage, safeMessage, finishedAt);
             await PersistTerminalSnapshotWithRetryAsync(run);
+            if (string.Equals(plan.Trigger, "github_push", StringComparison.Ordinal) && !plan.IsNewApplication)
+            {
+                await RecordPreDeployWebhookFailureAsync(
+                    plan.SwarmId, plan.ApplicationName, plan.ClusterId, plan.BuildId,
+                    resolvedCommitForFailure ?? (GitBuildValidation.IsFullCommitSha(plan.GitRef) ? plan.GitRef : null),
+                    plan.DisplayGitRef ?? plan.GitRef, plan.TriggerSummary, currentStage, safeMessage,
+                    run.Snapshot().StartedAt, finishedAt);
+            }
         }
         finally
         {
             // Clear any in-memory secrets immediately.
             plan.GitToken = null;
+            mintedCloneToken = null;
             plan.InitialSecrets = null;
             plan.RegistryAuth = default;
 
@@ -399,10 +725,15 @@ public sealed class GitBuildCoordinator : IDisposable
             // Release the application slot and remove from active map BEFORE broadcasting "done",
             // so a client reacting immediately to the SSE "done" event reads the persisted SQLite
             // state and can immediately start a follow-up build without racing on the slot lock.
-            ReleaseApplicationSlot(plan.SwarmId, plan.ApplicationName, plan.BuildId);
+            var nextQueued = ReleaseApplicationSlotAndTransferNext(plan.SwarmId, plan.ApplicationName, plan.BuildId);
             _activeById.TryRemove(KeyValuePair.Create(plan.BuildId, run));
             run.CompleteAndNotifyDone();
             run.Dispose();
+
+            if (nextQueued is { } handoff)
+            {
+                _ = Task.Run(() => DispatchQueuedWebhookPushAsync(handoff.Push, handoff.ReservedBuildId), CancellationToken.None);
+            }
         }
     }
 
@@ -416,10 +747,11 @@ public sealed class GitBuildCoordinator : IDisposable
         var services = scope.ServiceProvider;
         var apps = await _swarmResolver.ResolveAsync(services, plan.ClusterId, plan.SwarmId, cancellationToken);
         var deploymentSource = new DeploymentSourceMetadata(
-            Trigger: "git_deploy",
+            Trigger: plan.Trigger,
             GitCommit: resolvedCommit,
-            GitRef: plan.GitRef,
-            GitBuildId: plan.BuildId);
+            GitRef: plan.DisplayGitRef ?? plan.GitRef,
+            GitBuildId: plan.BuildId,
+            Notes: plan.TriggerSummary);
 
         if (plan.IsNewApplication)
         {
@@ -466,6 +798,12 @@ public sealed class GitBuildCoordinator : IDisposable
                     RegistryCredentialId = plan.RegistryAuth.CredentialId,
                     GitUsername = plan.GitUsername,
                     EncryptedGitSecret = encryptedGitSecret,
+                    GitHubAppId = plan.GitHubAppId,
+                    GitHubInstallationId = plan.GitHubInstallationId,
+                    GitHubRepositoryId = plan.GitHubRepositoryId,
+                    GitHubRepositoryFullName = plan.GitHubRepositoryFullName,
+                    AutoDeployEnabled = plan.AutoDeployEnabled,
+                    AutoDeployBranch = plan.AutoDeployBranch,
                     CreatedAt = now,
                     UpdatedAt = now
                 });
@@ -480,6 +818,12 @@ public sealed class GitBuildCoordinator : IDisposable
                 existingSource.RegistryCredentialId = plan.RegistryAuth.CredentialId;
                 existingSource.GitUsername = plan.GitUsername;
                 existingSource.EncryptedGitSecret = encryptedGitSecret;
+                existingSource.GitHubAppId = plan.GitHubAppId;
+                existingSource.GitHubInstallationId = plan.GitHubInstallationId;
+                existingSource.GitHubRepositoryId = plan.GitHubRepositoryId;
+                existingSource.GitHubRepositoryFullName = plan.GitHubRepositoryFullName;
+                existingSource.AutoDeployEnabled = plan.AutoDeployEnabled;
+                existingSource.AutoDeployBranch = plan.AutoDeployBranch;
                 existingSource.UpdatedAt = now;
             }
 
@@ -533,6 +877,115 @@ public sealed class GitBuildCoordinator : IDisposable
         }
 
         throw new ApplicationProblem(409, "The application changed concurrently during deployment. Retry the build.");
+    }
+
+    private async Task DispatchQueuedWebhookPushAsync(QueuedWebhookPush queued, string reservedBuildId)
+    {
+        try
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var gitBuilds = scope.ServiceProvider.GetRequiredService<GitBuilds>();
+            await gitBuilds.StartQueuedWebhookPushAsync(queued, reservedBuildId, _shutdownCts.Token);
+        }
+        catch (OperationCanceledException) when (_shutdownCts.IsCancellationRequested)
+        {
+            ReleaseApplicationSlot(queued.SwarmId, queued.ApplicationName, reservedBuildId);
+        }
+        catch (Exception error)
+        {
+            ReleaseApplicationSlotOrTransferNext(queued.SwarmId, queued.ApplicationName, reservedBuildId);
+            _logger.LogWarning(error,
+                "Could not start queued GitHub push build for {SwarmId}/{App} (commit {Commit}).",
+                queued.SwarmId, queued.ApplicationName, queued.CommitSha);
+        }
+    }
+
+    internal async Task RecordPreDeployWebhookFailureAsync(
+        string swarmId,
+        string applicationName,
+        string? clusterId,
+        string? buildId,
+        string? commitSha,
+        string? branchName,
+        string? triggerSummary,
+        string failedStage,
+        string errorMessage,
+        long? startedAt,
+        long finishedAt,
+        bool alreadyHoldsSwarmGate = false)
+    {
+        try
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var services = scope.ServiceProvider;
+            var deploymentStore = services.GetService<IApplicationDeploymentStore>();
+            var appStore = services.GetService<ISwarmApplicationStore>();
+            var gate = services.GetService<ApplicationMutationGate>();
+            if (deploymentStore is null || appStore is null || gate is null)
+                return;
+
+            var swarmGate = alreadyHoldsSwarmGate ? null : gate.ForSwarm(swarmId);
+            if (swarmGate is not null)
+                await swarmGate.WaitAsync(CancellationToken.None);
+            try
+            {
+                var app = await appStore.FindAsync(swarmId, applicationName, CancellationToken.None);
+                if (app is null)
+                    return;
+
+                if (!string.IsNullOrEmpty(buildId))
+                {
+                    var latest = await deploymentStore.FindLatestAsync(swarmId, applicationName, CancellationToken.None);
+                    if (latest is not null && string.Equals(latest.GitBuildId, buildId, StringComparison.Ordinal))
+                        return;
+                }
+
+                var maxVersion = await deploymentStore.MaxConfigVersionAsync(swarmId, applicationName, CancellationToken.None);
+                var safeReason = string.IsNullOrWhiteSpace(errorMessage)
+                    ? $"GitHub push build failed during the {failedStage} stage."
+                    : $"Build failed during {failedStage}: {errorMessage}";
+                if (safeReason.Length > 300)
+                    safeReason = safeReason[..297] + "...";
+
+                deploymentStore.Add(new ApplicationDeployment
+                {
+                    Id = Guid.NewGuid().ToString("N"),
+                    SwarmId = swarmId,
+                    ApplicationName = applicationName,
+                    IntentId = app.IntentId,
+                    ServiceId = app.ServiceId,
+                    ClusterId = clusterId,
+                    ConfigVersion = maxVersion + 1,
+                    Trigger = "github_push",
+                    Image = null,
+                    ImageDigest = null,
+                    GitCommit = commitSha,
+                    GitRef = branchName,
+                    GitBuildId = buildId,
+                    RegistryCredentialId = app.RegistryCredentialId,
+                    SpecSnapshotJson = "{}",
+                    DesiredReplicas = 0,
+                    Status = "failed",
+                    FailureReason = safeReason,
+                    RecoveryStatus = "none",
+                    RecoveryMessage = "Build failed before modifying the running service.",
+                    Notes = triggerSummary,
+                    CreatedAt = startedAt ?? finishedAt,
+                    FinishedAt = finishedAt
+                });
+                await deploymentStore.SaveAsync(CancellationToken.None);
+            }
+            finally
+            {
+                swarmGate?.Release();
+            }
+        }
+        catch (Exception error)
+        {
+            _logger.LogDebug(error,
+                "Could not record failed GitHub push build {BuildId} in deployment history for {SwarmId}/{App}.",
+                buildId, swarmId, applicationName);
+        }
     }
 
     private async Task PersistTerminalSnapshotWithRetryAsync(ActiveBuildRun run)
@@ -865,6 +1318,9 @@ public sealed class GitBuildCoordinator : IDisposable
         private readonly string _targetRepository;
         private readonly string? _registryCredentialId;
         private readonly string? _registryCredentialName;
+        private readonly string _trigger;
+        private readonly string? _webhookDeliveryId;
+        private readonly string? _triggerSummary;
         private readonly long _createdAt;
 
         private string _status;
@@ -896,6 +1352,9 @@ public sealed class GitBuildCoordinator : IDisposable
             _targetRepository = initial.TargetRepository;
             _registryCredentialId = initial.RegistryCredentialId;
             _registryCredentialName = initial.RegistryCredentialName;
+            _trigger = initial.Trigger;
+            _webhookDeliveryId = initial.WebhookDeliveryId;
+            _triggerSummary = initial.TriggerSummary;
             _createdAt = initial.CreatedAt;
             _status = initial.Status;
             _currentStage = initial.CurrentStage;
@@ -1109,7 +1568,10 @@ public sealed class GitBuildCoordinator : IDisposable
             _logTruncated,
             _createdAt,
             _startedAt,
-            _finishedAt);
+            _finishedAt,
+            _trigger,
+            _webhookDeliveryId,
+            _triggerSummary);
 
         public void Dispose() => _cts.Dispose();
     }

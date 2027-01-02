@@ -19,6 +19,7 @@
     <ProjectReference Include="../Unhost.Database/Unhost.Database.csproj" />
     <ProjectReference Include="../Unhost.Docker/Unhost.Docker.csproj" />
     <ProjectReference Include="../Unhost.Git/Unhost.Git.csproj" />
+    <ProjectReference Include="../Unhost.GitHub/Unhost.GitHub.csproj" />
     <ProjectReference Include="../Unhost.Registry/Unhost.Registry.csproj" />
     <ProjectReference Include="../Unhost.S3/Unhost.S3.csproj" />
     <Using Include="Xunit" />

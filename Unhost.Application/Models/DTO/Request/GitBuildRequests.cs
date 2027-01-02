@@ -15,7 +15,13 @@ public sealed record CreateGitApplicationRequest(
     EnvironmentVariableInput[]? EnvironmentVariables = null,
     InitialSecretInput[]? Secrets = null,
     string? StorageNodeId = null,
-    VolumeMountInput[]? Volumes = null)
+    VolumeMountInput[]? Volumes = null,
+    string? GitHubAppId = null,
+    long? GitHubInstallationId = null,
+    long? GitHubRepositoryId = null,
+    string? GitHubRepositoryFullName = null,
+    bool AutoDeployEnabled = false,
+    string? AutoDeployBranch = null)
 {
     public override string ToString() => nameof(CreateGitApplicationRequest);
 }
@@ -29,7 +35,13 @@ public sealed record UpsertApplicationGitSourceRequest(
     string? RegistryCredentialId = null,
     string? GitUsername = null,
     string? GitToken = null,
-    bool ClearGitCredentials = false)
+    bool ClearGitCredentials = false,
+    string? GitHubAppId = null,
+    long? GitHubInstallationId = null,
+    long? GitHubRepositoryId = null,
+    string? GitHubRepositoryFullName = null,
+    bool AutoDeployEnabled = false,
+    string? AutoDeployBranch = null)
 {
     public override string ToString() => nameof(UpsertApplicationGitSourceRequest);
 }

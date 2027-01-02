@@ -221,6 +221,17 @@ By default, UnHost uses its local Docker Engine (`UnHost__DockerSocketPath` or `
   - `GET` / `POST /api/docker/service/{id}/builds?swarmId=<id>` lists build history or starts a manual build for a branch, tag, or commit SHA.
   - `GET /api/docker/git-builds/{buildId}?swarmId=<id>`, `GET /api/docker/git-builds/{buildId}/stream?swarmId=<id>` (SSE), and `POST /api/docker/git-builds/{buildId}/cancel?swarmId=<id>` inspect, stream, or cancel a build.
 
+### GitHub Apps and verified push webhooks
+
+UnHost supports connecting one or more private GitHub Apps via the GitHub App Manifest flow (**GitHub** tab at `/github`) so operators can browse accessible repositories and branches, clone private repositories using short-lived GitHub installation tokens (no personal access tokens), and opt applications into automatic deployments on verified `push` webhooks.
+
+- **One-click Manifest setup:** Open **GitHub** (`/github`), enter a unique GitHub App name (and optional organization slug), confirm UnHost's reachable public URL, and click **Create GitHub App on GitHub**. UnHost exchanges the one-time callback code and stores the App private key, client secret, and webhook secret encrypted at rest with ASP.NET Core Data Protection.
+- **Verified & deduplicated webhooks:** Each connected GitHub App receives webhooks at its isolated endpoint `POST /api/webhooks/github/{appId}` and verifies `X-Hub-Signature-256` (HMAC-SHA256) in constant time. Deliveries are deduplicated atomically by `(appId, X-GitHub-Delivery)` so redeliveries never start duplicate builds.
+- **Coalescing & deployment history:** Matching pushes build the exact commit SHA from the webhook payload on the existing builder, coalesce overlapping pushes to the latest commit while a build is active, and record both the `GitHub push` trigger and outcome (including pre-deploy build failures) in deployment history.
+- **Optional environment variables:**
+  - `UnHost__PublicBaseUrl`: default public URL pre-filled for GitHub App callbacks and webhooks when running behind a reverse proxy or tunnel.
+  - `UnHost__GitHub__ApiBaseUrl` / `UnHost__GitHub__WebBaseUrl`: override GitHub API and web base URLs (defaults to `https://api.github.com` and `https://github.com`).
+
 ## Deployment history and automatic failure recovery
 
 UnHost persists every deployment attempt in SQLite across restarts, recording the pinned image digest, resolved Git commit (when present), monotonically increasing configuration version, environment variables, secret references (never plaintext secret values), status, and failure or recovery outcome.

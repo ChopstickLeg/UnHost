@@ -235,3 +235,42 @@ it('offers keep-current-secrets fallback when a historical secret was deleted fr
   )
   expect(wrapper.text()).toContain('Retained currently attached secrets.')
 })
+
+it('displays GitHub push webhook trigger and pre-deploy build failure in deployment history', async () => {
+  const pushFailed: ApplicationDeployment = {
+    ...workingV1,
+    id: 'dep-gh-1',
+    configVersion: 5,
+    trigger: 'github_push',
+    image: null,
+    imageDigest: null,
+    gitCommit: 'deadbeef1234567890abcdef1234567890abcdef',
+    gitRef: 'main',
+    gitBuildId: 'build-gh-1',
+    status: 'failed',
+    isLastWorking: false,
+    failureReason: 'Build failed during build: Dockerfile syntax error',
+    recoveryStatus: 'none',
+    recoveryMessage: 'Build failed before modifying the running service.',
+    notes: 'GitHub push to main by octocat (deadbee, delivery del-1)',
+    createdAt: 1700000050000,
+    finishedAt: 1700000055000,
+  }
+
+  fetchMock.mockResolvedValueOnce(Response.json({
+    latestDeployment: pushFailed,
+    lastWorkingDeployment: workingV2,
+    deployments: [pushFailed, workingV2],
+  }))
+
+  const wrapper = mount(ApplicationDeployments, {
+    props: { swarmId: 'swarm-1', application: baseApp },
+  })
+  await flushPromises()
+
+  const text = wrapper.text()
+  expect(text).toContain('GitHub push')
+  expect(text).toContain('deadbee')
+  expect(text).toContain('Dockerfile syntax error')
+  expect(text).toContain('GitHub push to main by octocat')
+})

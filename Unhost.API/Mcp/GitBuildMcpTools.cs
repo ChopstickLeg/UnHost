@@ -33,8 +33,8 @@ public sealed class GitBuildMcpTools
         McpClusterResolver resolver,
         GitBuilds builds,
         [Description("Lowercase application name (up to 63 chars).")] string name,
-        [Description("HTTPS Git repository URL.")] string repositoryUrl,
         [Description("Target image repository to push the built image (e.g. 'ghcr.io/org/app').")] string targetRepository,
+        [Description("HTTPS Git repository URL (required unless gitHubAppId is provided).")] string? repositoryUrl = null,
         [Description("Application kind: 'web' (default) or 'worker'.")] string kind = "web",
         [Description("Desired replica count (default 1).")] ulong replicas = 1,
         [Description("Git branch, tag, or commit ref (defaults to repository default branch if omitted).")] string? gitRef = null,
@@ -47,6 +47,12 @@ public sealed class GitBuildMcpTools
         [Description("Optional initial Docker Swarm secrets (write-only; never returned).")] InitialSecretInput[]? secrets = null,
         [Description("Optional Swarm storage node ID when attaching named volumes.")] string? storageNodeId = null,
         [Description("Optional named volume mounts.")] VolumeMountInput[]? volumes = null,
+        [Description("Optional connected GitHub App ID from list_github_apps.")] string? gitHubAppId = null,
+        [Description("Optional GitHub App installation ID when linking a GitHub App repository.")] long? gitHubInstallationId = null,
+        [Description("Optional GitHub numeric repository ID when linking a GitHub App repository.")] long? gitHubRepositoryId = null,
+        [Description("Optional GitHub repository full name ('owner/repo') when linking a GitHub App repository.")] string? gitHubRepositoryFullName = null,
+        [Description("When true (and linked to a GitHub App), automatically build and deploy on verified GitHub push webhooks.")] bool autoDeployEnabled = false,
+        [Description("Branch name watched for automatic GitHub push deployments (defaults to gitRef).")] string? autoDeployBranch = null,
         [Description("Remote cluster ID from list_clusters. Omit or pass null for the local Swarm.")] string? clusterId = null,
         CancellationToken cancellationToken = default) =>
         McpToolExecution.RunAsync(async () =>
@@ -67,7 +73,13 @@ public sealed class GitBuildMcpTools
                 environmentVariables,
                 secrets,
                 storageNodeId,
-                volumes);
+                volumes,
+                gitHubAppId,
+                gitHubInstallationId,
+                gitHubRepositoryId,
+                gitHubRepositoryFullName,
+                autoDeployEnabled,
+                autoDeployBranch);
             var created = await builds.StartNewApplicationBuildAsync(
                 cluster.Applications,
                 cluster.SwarmId,
@@ -103,8 +115,8 @@ public sealed class GitBuildMcpTools
         McpClusterResolver resolver,
         GitBuilds builds,
         [Description("Application name or Swarm service ID.")] string application,
-        [Description("HTTPS Git repository URL.")] string repositoryUrl,
         [Description("Target image repository to push built images (e.g. 'ghcr.io/org/app').")] string targetRepository,
+        [Description("HTTPS Git repository URL (required unless gitHubAppId is provided).")] string? repositoryUrl = null,
         [Description("Default Git branch or ref.")] string? defaultRef = null,
         [Description("Relative path to Dockerfile (default 'Dockerfile').")] string? dockerfilePath = null,
         [Description("Relative build context directory (default '.').")] string? buildContext = null,
@@ -112,6 +124,12 @@ public sealed class GitBuildMcpTools
         [Description("Optional Git username for private repositories.")] string? gitUsername = null,
         [Description("Optional Git access token for private repositories (write-only; never returned).")] string? gitToken = null,
         [Description("When true, clears any stored Git credentials for this application.")] bool clearGitCredentials = false,
+        [Description("Optional connected GitHub App ID from list_github_apps.")] string? gitHubAppId = null,
+        [Description("Optional GitHub App installation ID when linking a GitHub App repository.")] long? gitHubInstallationId = null,
+        [Description("Optional GitHub numeric repository ID when linking a GitHub App repository.")] long? gitHubRepositoryId = null,
+        [Description("Optional GitHub repository full name ('owner/repo') when linking a GitHub App repository.")] string? gitHubRepositoryFullName = null,
+        [Description("When true (and linked to a GitHub App), automatically build and deploy on verified GitHub push webhooks.")] bool autoDeployEnabled = false,
+        [Description("Branch name watched for automatic GitHub push deployments (defaults to defaultRef).")] string? autoDeployBranch = null,
         [Description("Remote cluster ID from list_clusters. Omit or pass null for the local Swarm.")] string? clusterId = null,
         CancellationToken cancellationToken = default) =>
         McpToolExecution.RunAsync(async () =>
@@ -127,7 +145,13 @@ public sealed class GitBuildMcpTools
                 registryCredentialId,
                 gitUsername,
                 gitToken,
-                clearGitCredentials);
+                clearGitCredentials,
+                gitHubAppId,
+                gitHubInstallationId,
+                gitHubRepositoryId,
+                gitHubRepositoryFullName,
+                autoDeployEnabled,
+                autoDeployBranch);
             var saved = await builds.UpsertGitSourceAsync(cluster.Applications, cluster.SwarmId, serviceId, request, cancellationToken);
             return McpToolExecution.Ok(saved, McpJsonSerializerContext.Default.ApplicationGitSourceResponse);
         }, cancellationToken);

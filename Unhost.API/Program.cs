@@ -17,6 +17,7 @@ using Unhost.Caddy;
 using Unhost.Database;
 using Unhost.Docker;
 using Unhost.Git;
+using Unhost.GitHub;
 using Unhost.Registry;
 using Unhost.S3;
 
@@ -156,6 +157,7 @@ builder.Services.AddMcpServer(options =>
     .WithTools<VolumeMcpTools>(McpToolExecution.SerializerOptions)
     .WithTools<IngressMcpTools>(McpToolExecution.SerializerOptions)
     .WithTools<GitBuildMcpTools>(McpToolExecution.SerializerOptions)
+    .WithTools<GitHubMcpTools>(McpToolExecution.SerializerOptions)
     .WithTools<RegistryMcpTools>(McpToolExecution.SerializerOptions)
     .WithTools<BackupMcpTools>(McpToolExecution.SerializerOptions);
 
@@ -177,6 +179,7 @@ builder.Services.AddSingleton<SwarmInitialization>();
 builder.Services.AddSingleton<ServiceLogStreams>();
 builder.Services.AddSingleton<IRegistrySecretProtector, DataProtectionRegistrySecretProtector>();
 builder.Services.AddSingleton<IGitSecretProtector, DataProtectionGitSecretProtector>();
+builder.Services.AddSingleton<IGitHubSecretProtector, DataProtectionGitHubSecretProtector>();
 builder.Services.AddSingleton<IBackupSecretProtector, DataProtectionBackupSecretProtector>();
 builder.Services.AddSingleton<IS3BackupStorage, AwsS3BackupStorage>();
 builder.Services.AddSingleton<IControlPlaneBackupArchive>(sp =>
@@ -226,11 +229,34 @@ builder.Services.AddSingleton<IRegistryValidator>(_ => new RegistryValidator(new
 {
     Timeout = TimeSpan.FromSeconds(15)
 }));
+builder.Services.AddSingleton<IGitHubClient>(_ =>
+{
+    var options = new GitHubClientOptions
+    {
+        ApiBaseUrl = string.IsNullOrWhiteSpace(builder.Configuration["UnHost:GitHub:ApiBaseUrl"])
+            ? GitHubConstants.DefaultApiBaseUrl
+            : builder.Configuration["UnHost:GitHub:ApiBaseUrl"]!,
+        WebBaseUrl = string.IsNullOrWhiteSpace(builder.Configuration["UnHost:GitHub:WebBaseUrl"])
+            ? GitHubConstants.DefaultWebBaseUrl
+            : builder.Configuration["UnHost:GitHub:WebBaseUrl"]!
+    };
+    return new GitHubClient(new HttpClient(new SocketsHttpHandler
+    {
+        AllowAutoRedirect = false,
+        UseCookies = false,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(2)
+    })
+    {
+        Timeout = options.RequestTimeout
+    }, options);
+});
 builder.Services.AddScoped<OperatorApiKeys>();
 builder.Services.AddScoped<AgentOperations>();
 builder.Services.AddScoped<McpClusterResolver>();
 builder.Services.AddScoped<RegistryCredentials>();
 builder.Services.AddScoped<BackupLocations>();
+builder.Services.AddScoped<GitHubApps>();
+builder.Services.AddScoped<GitHubWebhookProcessor>();
 builder.Services.AddScoped<GitBuilds>();
 builder.Services.AddScoped<ClusterOperations>();
 builder.Services.AddScoped<IngressRoutes>();
@@ -318,6 +344,9 @@ apiEndpoints.MapAgentEndpoints();
 apiEndpoints.MapRegistryEndpoints();
 apiEndpoints.MapBackupEndpoints();
 apiEndpoints.MapBuilderEndpoints();
+apiEndpoints.MapGitHubEndpoints();
+
+app.MapGitHubWebhookAndCallbackEndpoints();
 
 if (configuredAgentGrpcPort is not null)
 {

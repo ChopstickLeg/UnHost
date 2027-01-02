@@ -21,6 +21,11 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
     public DbSet<SwarmVolume> SwarmVolumes => Set<SwarmVolume>();
     public DbSet<BackupLocation> BackupLocations => Set<BackupLocation>();
     public DbSet<OperatorUserApiKey> OperatorUserApiKeys => Set<OperatorUserApiKey>();
+    public DbSet<GitHubAppConnection> GitHubApps => Set<GitHubAppConnection>();
+    public DbSet<GitHubAppInstallation> GitHubAppInstallations => Set<GitHubAppInstallation>();
+    public DbSet<GitHubManifestSession> GitHubManifestSessions => Set<GitHubManifestSession>();
+    public DbSet<GitHubWebhookDelivery> GitHubWebhookDeliveries => Set<GitHubWebhookDelivery>();
+    public DbSet<GitHubWebhookDeliveryDispatch> GitHubWebhookDeliveryDispatches => Set<GitHubWebhookDeliveryDispatch>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -102,7 +107,11 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
             source.HasOne<LocalSwarm>().WithMany().HasForeignKey(x => x.SwarmId).OnDelete(DeleteBehavior.NoAction);
             source.HasOne<SwarmApplication>().WithOne().HasForeignKey<ApplicationGitSource>(x => new { x.SwarmId, x.ApplicationName }).OnDelete(DeleteBehavior.Cascade);
             source.HasOne<RegistryCredential>().WithMany().HasForeignKey(x => x.RegistryCredentialId).OnDelete(DeleteBehavior.Restrict);
+            source.HasOne<GitHubAppConnection>().WithMany().HasForeignKey(x => x.GitHubAppId).OnDelete(DeleteBehavior.Restrict);
+            source.Property(x => x.AutoDeployEnabled).HasDefaultValue(false);
             source.HasIndex(x => x.RegistryCredentialId);
+            source.HasIndex(x => x.GitHubAppId);
+            source.HasIndex(x => new { x.GitHubAppId, x.GitHubRepositoryId, x.AutoDeployEnabled });
         });
 
         modelBuilder.Entity<GitBuild>(build =>
@@ -110,6 +119,7 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
             build.ToTable("GitBuilds");
             build.HasKey(x => x.Id);
             build.Property(x => x.Id).ValueGeneratedNever();
+            build.Property(x => x.Trigger).HasDefaultValue("git_deploy");
             build.HasIndex(x => new { x.SwarmId, x.ApplicationName, x.CreatedAt });
             build.HasIndex(x => x.Status);
         });
@@ -150,6 +160,57 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
             apiKey.HasOne<OperatorUser>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Cascade);
             apiKey.HasIndex(x => x.KeyHash).IsUnique();
             apiKey.HasIndex(x => x.UserId);
+        });
+
+        modelBuilder.Entity<GitHubAppConnection>(app =>
+        {
+            app.ToTable("GitHubApps");
+            app.HasKey(x => x.Id);
+            app.Property(x => x.Id).ValueGeneratedNever();
+            app.HasIndex(x => x.GitHubAppId).IsUnique();
+        });
+
+        modelBuilder.Entity<GitHubAppInstallation>(installation =>
+        {
+            installation.ToTable("GitHubAppInstallations");
+            installation.HasKey(x => x.InstallationId);
+            installation.Property(x => x.InstallationId).ValueGeneratedNever();
+            installation.HasOne<GitHubAppConnection>()
+                .WithMany()
+                .HasForeignKey(x => x.GitHubAppConnectionId)
+                .OnDelete(DeleteBehavior.Cascade);
+            installation.HasIndex(x => x.GitHubAppConnectionId);
+        });
+
+        modelBuilder.Entity<GitHubManifestSession>(session =>
+        {
+            session.ToTable("GitHubManifestSessions");
+            session.HasKey(x => x.State);
+            session.Property(x => x.State).ValueGeneratedNever();
+            session.HasIndex(x => x.ExpiresAt);
+        });
+
+        modelBuilder.Entity<GitHubWebhookDelivery>(delivery =>
+        {
+            delivery.ToTable("GitHubWebhookDeliveries");
+            delivery.HasKey(x => x.Id);
+            delivery.Property(x => x.Id).ValueGeneratedNever();
+            delivery.HasOne<GitHubAppConnection>()
+                .WithMany()
+                .HasForeignKey(x => x.GitHubAppConnectionId)
+                .OnDelete(DeleteBehavior.Cascade);
+            delivery.HasIndex(x => new { x.GitHubAppConnectionId, x.DeliveryId }).IsUnique();
+            delivery.HasIndex(x => new { x.GitHubAppConnectionId, x.ReceivedAt });
+        });
+
+        modelBuilder.Entity<GitHubWebhookDeliveryDispatch>(dispatch =>
+        {
+            dispatch.ToTable("GitHubWebhookDeliveryDispatches");
+            dispatch.HasKey(x => new { x.GitHubAppConnectionId, x.DeliveryId, x.SwarmId, x.ApplicationName });
+            dispatch.HasOne<GitHubAppConnection>()
+                .WithMany()
+                .HasForeignKey(x => x.GitHubAppConnectionId)
+                .OnDelete(DeleteBehavior.Cascade);
         });
     }
 }

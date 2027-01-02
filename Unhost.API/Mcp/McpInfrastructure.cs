@@ -17,6 +17,7 @@ using Unhost.Application.Models.DTO.Response;
 using Unhost.Caddy;
 using Unhost.Docker;
 using Unhost.Git;
+using Unhost.GitHub;
 using Unhost.Registry;
 using Unhost.S3;
 
@@ -476,6 +477,10 @@ public static class McpToolExecution
         {
             return Error(error.Message);
         }
+        catch (GitHubOperationException error)
+        {
+            return Error(error.Message);
+        }
         catch (HttpRequestException error)
         {
             var message = string.IsNullOrWhiteSpace(error.Message)
@@ -524,6 +529,14 @@ public static class McpAuditFilter
         "targetRepository",
         "storageNodeId",
         "registryCredentialId",
+        "gitHubAppId",
+        "gitHubInstallationId",
+        "gitHubRepositoryId",
+        "gitHubRepositoryFullName",
+        "autoDeployEnabled",
+        "autoDeployBranch",
+        "installationId",
+        "repository",
         "rollback",
         "force",
         "forgetOnly",
@@ -846,6 +859,19 @@ public static class McpAuditFilter
 [JsonSerializable(typeof(BackupSnapshotResponse[]))]
 [JsonSerializable(typeof(ExportBackupResponse))]
 [JsonSerializable(typeof(RestoreBackupResponse))]
+[JsonSerializable(typeof(GitHubAppInstallationResponse))]
+[JsonSerializable(typeof(GitHubAppInstallationResponse[]))]
+[JsonSerializable(typeof(GitHubAppConnectionResponse))]
+[JsonSerializable(typeof(GitHubAppConnectionResponse[]))]
+[JsonSerializable(typeof(GitHubRepositoryResponse))]
+[JsonSerializable(typeof(GitHubRepositoryResponse[]))]
+[JsonSerializable(typeof(GitHubBranchResponse))]
+[JsonSerializable(typeof(GitHubBranchResponse[]))]
+[JsonSerializable(typeof(GitHubDockerfileResponse))]
+[JsonSerializable(typeof(GitHubDockerfileResponse[]))]
+[JsonSerializable(typeof(GitHubDockerfileListResponse))]
+[JsonSerializable(typeof(GitHubWebhookDeliveryResponse))]
+[JsonSerializable(typeof(GitHubWebhookDeliveryResponse[]))]
 [JsonSerializable(typeof(EnvironmentVariableInput))]
 [JsonSerializable(typeof(EnvironmentVariableInput[]))]
 [JsonSerializable(typeof(InitialSecretInput))]
@@ -856,6 +882,8 @@ public static class McpAuditFilter
 [JsonSerializable(typeof(string[]))]
 [JsonSerializable(typeof(int))]
 [JsonSerializable(typeof(int?))]
+[JsonSerializable(typeof(long))]
+[JsonSerializable(typeof(long?))]
 [JsonSerializable(typeof(ulong))]
 [JsonSerializable(typeof(ulong?))]
 [JsonSerializable(typeof(bool))]

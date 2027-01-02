@@ -17,4 +17,5 @@ public sealed record DeploymentSourceMetadata(
     string Trigger,
     string? GitCommit = null,
     string? GitRef = null,
-    string? GitBuildId = null);
+    string? GitBuildId = null,
+    string? Notes = null);

@@ -15,6 +15,8 @@ public interface IApplicationDeploymentStore
         string swarmId, string applicationName, string? intentId, int? beforeConfigVersion, CancellationToken cancellationToken);
     Task<int> MaxConfigVersionAsync(
         string swarmId, string applicationName, CancellationToken cancellationToken);
+    Task<bool> HasRealSnapshotAsync(
+        string swarmId, string applicationName, CancellationToken cancellationToken);
     Task<bool> HasActiveAsync(CancellationToken cancellationToken);
     Task<bool> HasActiveForApplicationAsync(
         string swarmId, string applicationName, CancellationToken cancellationToken);

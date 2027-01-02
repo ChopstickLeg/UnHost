@@ -22,6 +22,12 @@ export interface ApplicationGitSource {
   gitUsername: string | null
   createdAt: number
   updatedAt: number
+  gitHubAppId?: string | null
+  gitHubInstallationId?: number | null
+  gitHubRepositoryId?: number | null
+  gitHubRepositoryFullName?: string | null
+  autoDeployEnabled?: boolean
+  autoDeployBranch?: string | null
 }
 
 export interface GitBuildSummary {
@@ -46,6 +52,9 @@ export interface GitBuildSummary {
   createdAt: number
   startedAt: number | null
   finishedAt: number | null
+  trigger?: string
+  webhookDeliveryId?: string | null
+  triggerSummary?: string | null
 }
 
 export interface GitBuild extends GitBuildSummary {
@@ -93,6 +102,12 @@ export interface CreateGitApplicationInput {
   secrets?: InitialSecret[]
   storageNodeId?: string | null
   volumes?: VolumeMountInput[]
+  gitHubAppId?: string | null
+  gitHubInstallationId?: number | null
+  gitHubRepositoryId?: number | null
+  gitHubRepositoryFullName?: string | null
+  autoDeployEnabled?: boolean
+  autoDeployBranch?: string | null
 }
 
 export interface UpsertApplicationGitSourceInput {
@@ -105,6 +120,12 @@ export interface UpsertApplicationGitSourceInput {
   gitUsername?: string | null
   gitToken?: string | null
   clearGitCredentials?: boolean
+  gitHubAppId?: string | null
+  gitHubInstallationId?: number | null
+  gitHubRepositoryId?: number | null
+  gitHubRepositoryFullName?: string | null
+  autoDeployEnabled?: boolean
+  autoDeployBranch?: string | null
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -244,6 +265,14 @@ export async function deployGitApplication(
       readOnly: Boolean(volume.readOnly),
     }))
   }
+  if (input.gitHubAppId) {
+    body.gitHubAppId = input.gitHubAppId
+    body.gitHubInstallationId = input.gitHubInstallationId ?? null
+    body.gitHubRepositoryId = input.gitHubRepositoryId ?? null
+    body.gitHubRepositoryFullName = input.gitHubRepositoryFullName ?? null
+    body.autoDeployEnabled = Boolean(input.autoDeployEnabled)
+    body.autoDeployBranch = input.autoDeployBranch || null
+  }
 
   const response = await gitBuildRequest('git-builds/deploy', target, {
     method: 'POST',
@@ -271,7 +300,14 @@ export async function upsertApplicationGitSource(
     registryCredentialId: input.registryCredentialId || null,
     clearGitCredentials: Boolean(input.clearGitCredentials),
   }
-  if (!input.clearGitCredentials) {
+  if (input.gitHubAppId) {
+    body.gitHubAppId = input.gitHubAppId
+    body.gitHubInstallationId = input.gitHubInstallationId ?? null
+    body.gitHubRepositoryId = input.gitHubRepositoryId ?? null
+    body.gitHubRepositoryFullName = input.gitHubRepositoryFullName ?? null
+    body.autoDeployEnabled = Boolean(input.autoDeployEnabled)
+    body.autoDeployBranch = input.autoDeployBranch || null
+  } else if (!input.clearGitCredentials) {
     if (input.gitUsername) body.gitUsername = input.gitUsername
     if (input.gitToken) body.gitToken = input.gitToken
   }

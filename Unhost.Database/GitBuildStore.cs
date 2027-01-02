@@ -91,7 +91,7 @@ public sealed class GitBuildStore(UnhostDbContext context) : IGitBuildStore
 
     public void AddBuild(GitBuild build) => context.Add(build);
 
-    public async Task<int> MarkInterruptedBuildsFailedAsync(long finishedAt, CancellationToken cancellationToken)
+    public async Task<GitBuild[]> MarkInterruptedBuildsFailedAsync(long finishedAt, CancellationToken cancellationToken)
     {
         var database = context;
         var cancellation = cancellationToken;
@@ -100,7 +100,7 @@ public sealed class GitBuildStore(UnhostDbContext context) : IGitBuildStore
             .ToArrayAsync(cancellation);
 
         if (active.Length == 0)
-            return 0;
+            return [];
 
         foreach (var build in active)
         {
@@ -113,7 +113,7 @@ public sealed class GitBuildStore(UnhostDbContext context) : IGitBuildStore
         }
 
         await database.SaveChangesAsync(cancellation);
-        return active.Length;
+        return active;
     }
 
     public async Task SaveAsync(CancellationToken cancellationToken)
@@ -124,7 +124,7 @@ public sealed class GitBuildStore(UnhostDbContext context) : IGitBuildStore
         }
         catch (DbUpdateException error) when (error.InnerException is SqliteException { SqliteExtendedErrorCode: 787 or 1811 })
         {
-            throw new ApplicationProblem(422, "The selected registry credential is no longer available.");
+            throw new ApplicationProblem(422, "The selected registry credential or GitHub App connection is no longer available.");
         }
     }
 }

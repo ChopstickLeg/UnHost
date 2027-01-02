@@ -4,8 +4,17 @@ using Unhost.Application.Models.Database;
 using Unhost.Application.Models.DTO.Request;
 using Unhost.Application.Models.DTO.Response;
 using Unhost.Git;
+using Unhost.GitHub;
+using Unhost.GitHub.Models;
 
 namespace Unhost.Application;
+
+public readonly record struct WebhookBuildDispatchResult(
+    string? BuildId,
+    bool Queued,
+    string? FailureReason,
+    bool AlreadyDispatched = false,
+    bool Superseded = false);
 
 public sealed partial class GitBuilds(
     IGitBuildStore store,
@@ -14,7 +23,9 @@ public sealed partial class GitBuilds(
     IImageBuilder builder,
     GitBuildCoordinator coordinator,
     ISwarmApplicationStore applicationStore,
-    ApplicationMutationGate gate)
+    ApplicationMutationGate gate,
+    GitHubApps? gitHubApps = null,
+    IGitHubStore? gitHubStore = null)
 {
     private const int DefaultHistoryLimit = 20;
 
@@ -49,7 +60,6 @@ public sealed partial class GitBuilds(
         if (inspected.RolloutStatus is "pending" or "missing" or "removing")
             throw new ApplicationProblem(409, "Wait for the application to finish deploying before configuring its Git source.");
 
-        var repo = GitBuildValidation.ValidateRepositoryUrl(request.RepositoryUrl);
         var defaultRef = GitBuildValidation.ValidateGitRef(request.DefaultRef, allowDefault: true);
         var dockerfilePath = GitBuildValidation.ValidateDockerfilePath(request.DockerfilePath);
         var buildContext = GitBuildValidation.ValidateBuildContext(request.BuildContext);
@@ -57,9 +67,23 @@ public sealed partial class GitBuilds(
         var registryCredentialId = string.IsNullOrWhiteSpace(request.RegistryCredentialId)
             ? null
             : request.RegistryCredentialId.Trim();
+        var gitHubAppId = string.IsNullOrWhiteSpace(request.GitHubAppId)
+            ? null
+            : request.GitHubAppId.Trim();
 
         if (request.ClearGitCredentials && (!string.IsNullOrEmpty(request.GitToken) || !string.IsNullOrWhiteSpace(request.GitUsername)))
             throw new ApplicationProblem(400, "Do not supply Git credentials when clearing stored Git credentials.");
+
+        if (gitHubAppId is not null && (!string.IsNullOrEmpty(request.GitToken) || !string.IsNullOrWhiteSpace(request.GitUsername)))
+            throw new ApplicationProblem(400, "Do not supply manual Git credentials when linking a GitHub App repository.");
+
+        var (autoDeployEnabled, autoDeployBranch) = ValidateAutoDeployConfig(
+            gitHubAppId is not null, request.AutoDeployEnabled, request.AutoDeployBranch, defaultRef);
+
+        NormalizedGitRepository repo;
+        long? gitHubInstallationId = null;
+        long? gitHubRepositoryId = null;
+        string? gitHubRepositoryFullName = null;
 
         var swarmGate = gate.ForSwarm(swarmId);
         await swarmGate.WaitAsync(cancellationToken);
@@ -75,11 +99,36 @@ public sealed partial class GitBuilds(
                 !string.Equals(trackedApp.ServiceId, inspected.Id, StringComparison.Ordinal))
                 throw new ApplicationProblem(409, "The application is being removed or is no longer managed in this Swarm cluster.");
 
-            if (registryCredentialId is not null)
+            if (registryCredentialId is not null || gitHubAppId is not null)
             {
                 await gate.CredentialGate.WaitAsync(cancellationToken);
                 credentialGateHeld = true;
+            }
+
+            if (registryCredentialId is not null)
+            {
                 _ = await registries.ResolveBuildAuthAsync(registryCredentialId, targetRepository, cancellationToken);
+            }
+
+            if (gitHubAppId is not null)
+            {
+                if (gitHubApps is null)
+                    throw new ApplicationProblem(503, "GitHub App integration is not enabled.");
+
+                var linked = await gitHubApps.ValidateRepositoryLinkAsync(
+                    gitHubAppId,
+                    request.GitHubInstallationId,
+                    request.GitHubRepositoryId,
+                    request.GitHubRepositoryFullName,
+                    cancellationToken);
+                repo = GitBuildValidation.ValidateRepositoryUrl(linked.CloneUrl);
+                gitHubInstallationId = linked.InstallationId;
+                gitHubRepositoryId = linked.RepositoryId;
+                gitHubRepositoryFullName = linked.RepositoryFullName;
+            }
+            else
+            {
+                repo = GitBuildValidation.ValidateRepositoryUrl(request.RepositoryUrl);
             }
 
             var existing = await store.FindSourceAsync(swarmId, inspected.Name, cancellationToken);
@@ -90,7 +139,7 @@ public sealed partial class GitBuilds(
             string? finalUsername;
             string? finalEncryptedSecret;
 
-            if (request.ClearGitCredentials)
+            if (gitHubAppId is not null || request.ClearGitCredentials)
             {
                 finalUsername = null;
                 finalEncryptedSecret = null;
@@ -141,6 +190,12 @@ public sealed partial class GitBuilds(
                     RegistryCredentialId = registryCredentialId,
                     GitUsername = finalUsername,
                     EncryptedGitSecret = finalEncryptedSecret,
+                    GitHubAppId = gitHubAppId,
+                    GitHubInstallationId = gitHubInstallationId,
+                    GitHubRepositoryId = gitHubRepositoryId,
+                    GitHubRepositoryFullName = gitHubRepositoryFullName,
+                    AutoDeployEnabled = autoDeployEnabled,
+                    AutoDeployBranch = autoDeployBranch,
                     CreatedAt = now,
                     UpdatedAt = now
                 };
@@ -148,6 +203,13 @@ public sealed partial class GitBuilds(
             }
             else
             {
+                var webhookTargetChanged =
+                    !string.Equals(existing.GitHubAppId, gitHubAppId, StringComparison.Ordinal) ||
+                    existing.GitHubInstallationId != gitHubInstallationId ||
+                    existing.GitHubRepositoryId != gitHubRepositoryId ||
+                    existing.AutoDeployEnabled != autoDeployEnabled ||
+                    !string.Equals(existing.AutoDeployBranch, autoDeployBranch, StringComparison.Ordinal);
+
                 existing.RepositoryUrl = repo.Url;
                 existing.DefaultRef = defaultRef;
                 existing.DockerfilePath = dockerfilePath;
@@ -156,6 +218,17 @@ public sealed partial class GitBuilds(
                 existing.RegistryCredentialId = registryCredentialId;
                 existing.GitUsername = finalUsername;
                 existing.EncryptedGitSecret = finalEncryptedSecret;
+                existing.GitHubAppId = gitHubAppId;
+                existing.GitHubInstallationId = gitHubInstallationId;
+                existing.GitHubRepositoryId = gitHubRepositoryId;
+                existing.GitHubRepositoryFullName = gitHubRepositoryFullName;
+                existing.AutoDeployEnabled = autoDeployEnabled;
+                existing.AutoDeployBranch = autoDeployBranch;
+                if (webhookTargetChanged)
+                {
+                    existing.PendingWebhookPushJson = null;
+                    coordinator.ClearPendingWebhookPush(swarmId, inspected.Name);
+                }
                 existing.UpdatedAt = now;
             }
 
@@ -187,6 +260,7 @@ public sealed partial class GitBuilds(
         if (existing is null)
             return;
 
+        coordinator.ClearPendingWebhookPush(swarmId, inspected.Name);
         store.RemoveSource(existing);
         await store.SaveAsync(cancellationToken);
     }
@@ -209,14 +283,30 @@ public sealed partial class GitBuilds(
             throw new ApplicationProblem(400, "Choose application kind 'web' or 'worker'.");
 
         var replicas = request.Replicas ?? 1;
-        var repo = GitBuildValidation.ValidateRepositoryUrl(request.RepositoryUrl);
         var gitRef = GitBuildValidation.ValidateGitRef(request.GitRef, allowDefault: true);
         var dockerfilePath = GitBuildValidation.ValidateDockerfilePath(request.DockerfilePath);
         var buildContext = GitBuildValidation.ValidateBuildContext(request.BuildContext);
         var targetRepository = GitBuildValidation.ValidateTargetRepository(request.TargetRepository);
-        var (gitUsername, gitToken) = GitBuildValidation.ValidateGitCredentials(request.GitUsername, request.GitToken);
-        if (gitUsername is not null && string.IsNullOrEmpty(gitToken))
-            throw new ApplicationProblem(400, "Enter a Git access token alongside the Git username.");
+        var gitHubAppId = string.IsNullOrWhiteSpace(request.GitHubAppId)
+            ? null
+            : request.GitHubAppId.Trim();
+
+        string? gitUsername = null;
+        string? gitToken = null;
+        if (gitHubAppId is not null)
+        {
+            if (!string.IsNullOrEmpty(request.GitToken) || !string.IsNullOrWhiteSpace(request.GitUsername))
+                throw new ApplicationProblem(400, "Do not supply manual Git credentials when linking a GitHub App repository.");
+        }
+        else
+        {
+            (gitUsername, gitToken) = GitBuildValidation.ValidateGitCredentials(request.GitUsername, request.GitToken);
+            if (gitUsername is not null && string.IsNullOrEmpty(gitToken))
+                throw new ApplicationProblem(400, "Enter a Git access token alongside the Git username.");
+        }
+
+        var (autoDeployEnabled, autoDeployBranch) = ValidateAutoDeployConfig(
+            gitHubAppId is not null, request.AutoDeployEnabled, request.AutoDeployBranch, gitRef);
 
         // Validate initial env vars, secrets, and storage volumes upfront so invalid inputs fail synchronously.
         if (request.EnvironmentVariables is not null)
@@ -249,19 +339,46 @@ public sealed partial class GitBuilds(
             : request.RegistryCredentialId.Trim();
 
         var buildId = Guid.NewGuid().ToString("N");
-        if (!coordinator.TryReserveApplicationSlot(swarmId, rawName, buildId))
-            throw new ApplicationProblem(409, $"A Git build is already in progress for '{rawName}'.");
-
         var started = false;
+        var slotReserved = false;
         var credentialGateHeld = false;
         try
         {
-            // Serialize credential resolution + queued GitBuild persistence with RegistryCredentials.RemoveAsync / UpdateAsync
-            // so a referenced credential cannot be deleted or retargeted while the new-app build is active.
-            if (registryCredentialId is not null)
+            // Serialize credential/GitHub App validation + slot reservation with RegistryCredentials / GitHubApps removal
+            // so a referenced credential or GitHub App cannot be deleted before the active build reference is registered.
+            if (registryCredentialId is not null || gitHubAppId is not null)
             {
                 await gate.CredentialGate.WaitAsync(cancellationToken);
                 credentialGateHeld = true;
+            }
+
+            if (!coordinator.TryReserveApplicationSlot(swarmId, rawName, buildId, gitHubAppId))
+                throw new ApplicationProblem(409, $"A Git build is already in progress for '{rawName}'.");
+            slotReserved = true;
+
+            NormalizedGitRepository repo;
+            long? gitHubInstallationId = null;
+            long? gitHubRepositoryId = null;
+            string? gitHubRepositoryFullName = null;
+            if (gitHubAppId is not null)
+            {
+                if (gitHubApps is null)
+                    throw new ApplicationProblem(503, "GitHub App integration is not enabled.");
+
+                var linked = await gitHubApps.ValidateRepositoryLinkAsync(
+                    gitHubAppId,
+                    request.GitHubInstallationId,
+                    request.GitHubRepositoryId,
+                    request.GitHubRepositoryFullName,
+                    cancellationToken);
+                repo = GitBuildValidation.ValidateRepositoryUrl(linked.CloneUrl);
+                gitHubInstallationId = linked.InstallationId;
+                gitHubRepositoryId = linked.RepositoryId;
+                gitHubRepositoryFullName = linked.RepositoryFullName;
+            }
+            else
+            {
+                repo = GitBuildValidation.ValidateRepositoryUrl(request.RepositoryUrl);
             }
 
             var resolvedRegistry = await registries.ResolveBuildAuthAsync(registryCredentialId, targetRepository, cancellationToken);
@@ -274,11 +391,13 @@ public sealed partial class GitBuilds(
                 ClusterId = clusterId,
                 RepositoryUrl = repo.Url,
                 RequestedRef = gitRef,
+                DisplayGitRef = gitRef,
                 DockerfilePath = dockerfilePath,
                 BuildContext = buildContext,
                 TargetRepository = targetRepository,
                 RegistryCredentialId = resolvedRegistry.CredentialId,
                 RegistryCredentialName = resolvedRegistry.CredentialName,
+                Trigger = "git_deploy",
                 Status = "queued",
                 CurrentStage = "queued",
                 LogText = string.Empty,
@@ -303,11 +422,19 @@ public sealed partial class GitBuilds(
                 InitialVolumes = request.Volumes,
                 Repository = repo,
                 GitRef = gitRef,
+                DisplayGitRef = gitRef,
                 DockerfilePath = dockerfilePath,
                 BuildContext = buildContext,
                 TargetRepository = targetRepository,
                 GitUsername = gitUsername,
                 GitToken = gitToken,
+                GitHubAppId = gitHubAppId,
+                GitHubInstallationId = gitHubInstallationId,
+                GitHubRepositoryId = gitHubRepositoryId,
+                GitHubRepositoryFullName = gitHubRepositoryFullName,
+                AutoDeployEnabled = autoDeployEnabled,
+                AutoDeployBranch = autoDeployBranch,
+                Trigger = "git_deploy",
                 RegistryAuth = resolvedRegistry
             };
 
@@ -319,7 +446,7 @@ public sealed partial class GitBuilds(
         {
             if (credentialGateHeld)
                 gate.CredentialGate.Release();
-            if (!started)
+            if (slotReserved && !started)
                 coordinator.ReleaseApplicationSlot(swarmId, rawName, buildId);
         }
     }
@@ -351,7 +478,7 @@ public sealed partial class GitBuilds(
             : GitBuildValidation.ValidateGitRef(request.GitRef);
 
         string? gitToken = null;
-        if (!string.IsNullOrEmpty(source.EncryptedGitSecret))
+        if (source.GitHubAppId is null && !string.IsNullOrEmpty(source.EncryptedGitSecret))
         {
             try
             {
@@ -368,7 +495,7 @@ public sealed partial class GitBuilds(
             source.RegistryCredentialId, source.TargetRepository, cancellationToken);
 
         var buildId = Guid.NewGuid().ToString("N");
-        if (!coordinator.TryReserveApplicationSlot(swarmId, inspected.Name, buildId))
+        if (!coordinator.TryReserveApplicationSlot(swarmId, inspected.Name, buildId, source.GitHubAppId))
             throw new ApplicationProblem(409, $"A Git build is already in progress for '{inspected.Name}'.");
 
         var started = false;
@@ -383,11 +510,13 @@ public sealed partial class GitBuilds(
                 ClusterId = clusterId,
                 RepositoryUrl = source.RepositoryUrl,
                 RequestedRef = gitRef,
+                DisplayGitRef = gitRef,
                 DockerfilePath = source.DockerfilePath,
                 BuildContext = source.BuildContext,
                 TargetRepository = source.TargetRepository,
                 RegistryCredentialId = resolvedRegistry.CredentialId,
                 RegistryCredentialName = resolvedRegistry.CredentialName,
+                Trigger = "git_deploy",
                 Status = "queued",
                 CurrentStage = "queued",
                 LogText = string.Empty,
@@ -407,11 +536,19 @@ public sealed partial class GitBuilds(
                 ExistingServiceId = inspected.Id,
                 Repository = repo,
                 GitRef = gitRef,
+                DisplayGitRef = gitRef,
                 DockerfilePath = source.DockerfilePath,
                 BuildContext = source.BuildContext,
                 TargetRepository = source.TargetRepository,
-                GitUsername = source.GitUsername,
+                GitUsername = source.GitHubAppId is null ? source.GitUsername : null,
                 GitToken = gitToken,
+                GitHubAppId = source.GitHubAppId,
+                GitHubInstallationId = source.GitHubInstallationId,
+                GitHubRepositoryId = source.GitHubRepositoryId,
+                GitHubRepositoryFullName = source.GitHubRepositoryFullName,
+                AutoDeployEnabled = source.AutoDeployEnabled,
+                AutoDeployBranch = source.AutoDeployBranch,
+                Trigger = "git_deploy",
                 RegistryAuth = resolvedRegistry
             };
 
@@ -424,6 +561,400 @@ public sealed partial class GitBuilds(
             if (!started)
                 coordinator.ReleaseApplicationSlot(swarmId, inspected.Name, buildId);
         }
+    }
+
+    public async Task<WebhookBuildDispatchResult> HandleWebhookPushAsync(
+        ApplicationGitSource matchedSource,
+        string? clusterId,
+        ParsedGitHubPushEvent pushEvent,
+        long receiptSequence,
+        CancellationToken cancellationToken)
+    {
+        var swarmGate = gate.ForSwarm(matchedSource.SwarmId);
+        await swarmGate.WaitAsync(cancellationToken);
+        try
+        {
+            // Reload source & application under the same Swarm gate used by UpsertGitSourceAsync so
+            // a concurrent repository relink or auto-deploy toggle cannot race with webhook dispatch.
+            var source = await store.FindSourceAsync(matchedSource.SwarmId, matchedSource.ApplicationName, cancellationToken);
+            if (source is not null)
+                source = await store.ReloadSourceAsync(source, cancellationToken);
+
+            if (source is null ||
+                !source.AutoDeployEnabled ||
+                string.IsNullOrWhiteSpace(source.GitHubAppId) ||
+                !string.Equals(source.GitHubAppId, matchedSource.GitHubAppId, StringComparison.Ordinal) ||
+                source.GitHubInstallationId is not { } installationId ||
+                installationId != matchedSource.GitHubInstallationId ||
+                (pushEvent.InstallationId is { } payloadInstallationId && installationId != payloadInstallationId) ||
+                source.GitHubRepositoryId is not { } repositoryId ||
+                repositoryId != pushEvent.RepositoryId)
+            {
+                return new WebhookBuildDispatchResult(null, false, null, Superseded: true);
+            }
+
+            var watchedBranch = string.IsNullOrWhiteSpace(source.AutoDeployBranch)
+                ? source.DefaultRef
+                : source.AutoDeployBranch;
+            var branch = pushEvent.BranchName ?? watchedBranch;
+            if (!string.Equals(watchedBranch, branch, StringComparison.Ordinal))
+                return new WebhookBuildDispatchResult(null, false, null, Superseded: true);
+
+            if (source.LastAcceptedWebhookSequence is { } persistedHighWater &&
+                receiptSequence < persistedHighWater)
+            {
+                return new WebhookBuildDispatchResult(null, false, null, Superseded: true);
+            }
+
+            if (gitHubStore is not null &&
+                await gitHubStore.HasDeliveryDispatchAsync(
+                    source.GitHubAppId, pushEvent.DeliveryId, source.SwarmId, source.ApplicationName, cancellationToken))
+            {
+                return new WebhookBuildDispatchResult(null, false, null, AlreadyDispatched: true);
+            }
+
+            var trackedApp = await applicationStore.FindReadOnlyAsync(source.SwarmId, source.ApplicationName, cancellationToken);
+            if (trackedApp is null || trackedApp.Removing || string.IsNullOrWhiteSpace(trackedApp.ServiceId))
+            {
+                return new WebhookBuildDispatchResult(null, false, "Application is not currently deployed in this Swarm cluster.");
+            }
+
+            // If the linked repository was renamed on GitHub, refresh its stored full name and canonical
+            // clone URL before building or queueing so git clone (which disables HTTP redirects when
+            // credentials are supplied) uses the current URL.
+            var (refreshedCloneUrl, normalizedFullName) = ResolveWebhookCloneUrl(source.RepositoryUrl, pushEvent.RepositoryFullName);
+            if (!string.Equals(source.GitHubRepositoryFullName, normalizedFullName, StringComparison.Ordinal) ||
+                !string.Equals(source.RepositoryUrl, refreshedCloneUrl, StringComparison.Ordinal))
+            {
+                GitBuildValidation.ValidateRepositoryUrl(refreshedCloneUrl);
+                source.GitHubRepositoryFullName = normalizedFullName;
+                source.RepositoryUrl = refreshedCloneUrl;
+                source.UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            }
+
+            var triggerSummary = FormatWebhookTriggerSummary(branch, pushEvent.CommitSha, pushEvent.PusherName, pushEvent.CommitMessage, pushEvent.DeliveryId);
+            var queuedRequest = new QueuedWebhookPush(
+                SwarmId: source.SwarmId,
+                ApplicationName: source.ApplicationName,
+                ClusterId: clusterId,
+                CommitSha: pushEvent.CommitSha,
+                BranchName: branch,
+                DeliveryId: pushEvent.DeliveryId,
+                TriggerSummary: triggerSummary,
+                GitHubAppId: source.GitHubAppId,
+                GitHubInstallationId: installationId,
+                GitHubRepositoryId: repositoryId,
+                ServiceId: trackedApp.ServiceId,
+                Sequence: receiptSequence);
+
+            return await StartOrQueueWebhookPushLockedAsync(
+                source, trackedApp, queuedRequest, preReservedBuildId: null, recordDeliveryClaim: true, cancellationToken);
+        }
+        finally
+        {
+            swarmGate.Release();
+        }
+    }
+
+    internal async Task StartQueuedWebhookPushAsync(
+        QueuedWebhookPush queued,
+        string preReservedBuildId,
+        CancellationToken cancellationToken)
+    {
+        var handedOffToRunner = false;
+        try
+        {
+            var swarmGate = gate.ForSwarm(queued.SwarmId);
+            await swarmGate.WaitAsync(cancellationToken);
+            try
+            {
+                var source = await store.FindSourceAsync(queued.SwarmId, queued.ApplicationName, cancellationToken);
+                if (source is not null)
+                    source = await store.ReloadSourceAsync(source, cancellationToken);
+
+                var sourceStillMatches = source is not null &&
+                    source.AutoDeployEnabled &&
+                    string.Equals(source.GitHubAppId, queued.GitHubAppId, StringComparison.Ordinal) &&
+                    source.GitHubInstallationId == queued.GitHubInstallationId &&
+                    source.GitHubRepositoryId == queued.GitHubRepositoryId &&
+                    string.Equals(
+                        string.IsNullOrWhiteSpace(source.AutoDeployBranch) ? source.DefaultRef : source.AutoDeployBranch,
+                        queued.BranchName,
+                        StringComparison.Ordinal);
+
+                var trackedApp = sourceStillMatches
+                    ? await applicationStore.FindReadOnlyAsync(queued.SwarmId, queued.ApplicationName, cancellationToken)
+                    : null;
+
+                var appStillMatches = trackedApp is not null &&
+                    !trackedApp.Removing &&
+                    string.Equals(trackedApp.ServiceId, queued.ServiceId, StringComparison.Ordinal);
+
+                if (!sourceStillMatches || !appStillMatches)
+                {
+                    if (source is not null && !string.IsNullOrEmpty(source.PendingWebhookPushJson))
+                    {
+                        var persisted = GitBuildCoordinator.DeserializeQueuedPush(source.PendingWebhookPushJson);
+                        if (persisted is null || persisted.Sequence <= queued.Sequence)
+                        {
+                            source.PendingWebhookPushJson = null;
+                            await store.SaveAsync(cancellationToken);
+                        }
+                    }
+                    return;
+                }
+
+                // Clear PendingWebhookPushJson on the tracked source entity WITHOUT saving separately so the
+                // pending marker clear and the new GitBuild insert commit atomically in a single SQLite transaction.
+                if (!string.IsNullOrEmpty(source!.PendingWebhookPushJson))
+                {
+                    var persisted = GitBuildCoordinator.DeserializeQueuedPush(source.PendingWebhookPushJson);
+                    if (persisted is null || persisted.Sequence <= queued.Sequence)
+                    {
+                        source.PendingWebhookPushJson = null;
+                    }
+                }
+
+                var result = await StartOrQueueWebhookPushLockedAsync(
+                    source, trackedApp!, queued, preReservedBuildId, recordDeliveryClaim: false, cancellationToken);
+                handedOffToRunner = result.BuildId is not null;
+                if (!handedOffToRunner && source.PendingWebhookPushJson is null)
+                {
+                    await store.SaveAsync(cancellationToken);
+                }
+            }
+            finally
+            {
+                swarmGate.Release();
+            }
+        }
+        finally
+        {
+            if (!handedOffToRunner)
+            {
+                coordinator.ReleaseApplicationSlotOrTransferNext(queued.SwarmId, queued.ApplicationName, preReservedBuildId);
+            }
+        }
+    }
+
+    private async Task<WebhookBuildDispatchResult> StartOrQueueWebhookPushLockedAsync(
+        ApplicationGitSource source,
+        SwarmApplication trackedApp,
+        QueuedWebhookPush push,
+        string? preReservedBuildId,
+        bool recordDeliveryClaim,
+        CancellationToken cancellationToken)
+    {
+        if (!builder.IsConfigured)
+        {
+            const string reason = "No Docker builder is configured for Git builds.";
+            await coordinator.RecordPreDeployWebhookFailureAsync(
+                source.SwarmId,
+                source.ApplicationName,
+                push.ClusterId,
+                buildId: null,
+                commitSha: push.CommitSha,
+                branchName: push.BranchName,
+                triggerSummary: push.TriggerSummary,
+                failedStage: "queued",
+                errorMessage: reason,
+                startedAt: null,
+                finishedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                alreadyHoldsSwarmGate: true);
+            return new WebhookBuildDispatchResult(null, false, reason);
+        }
+
+        var repo = GitBuildValidation.ValidateRepositoryUrl(source.RepositoryUrl);
+        RegistryCredentials.ResolvedBuildRegistryAuth resolvedRegistry;
+        try
+        {
+            resolvedRegistry = await registries.ResolveBuildAuthAsync(
+                source.RegistryCredentialId, source.TargetRepository, cancellationToken);
+        }
+        catch (ApplicationProblem problem)
+        {
+            await coordinator.RecordPreDeployWebhookFailureAsync(
+                source.SwarmId,
+                source.ApplicationName,
+                push.ClusterId,
+                buildId: null,
+                commitSha: push.CommitSha,
+                branchName: push.BranchName,
+                triggerSummary: push.TriggerSummary,
+                failedStage: "queued",
+                errorMessage: problem.Message,
+                startedAt: null,
+                finishedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                alreadyHoldsSwarmGate: true);
+            return new WebhookBuildDispatchResult(null, false, problem.Message);
+        }
+
+        var buildId = preReservedBuildId ?? Guid.NewGuid().ToString("N");
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var claimAlreadyCommitted = false;
+        if (preReservedBuildId is null)
+        {
+            if (!coordinator.TryReserveIfIdle(source.SwarmId, source.ApplicationName, buildId, push.GitHubAppId))
+            {
+                // Commit durable pending work, delivery claim, and sequence watermark BEFORE publishing
+                // into the in-memory pending queue so cancellation can never leave an unclaimed handoff.
+                await PersistPendingWebhookPushAndClaimAsync(source, push, recordDeliveryClaim, now, cancellationToken);
+                claimAlreadyCommitted = true;
+
+                var published = coordinator.PublishCommittedWebhookPush(source.SwarmId, source.ApplicationName, buildId, push);
+                if (published == WebhookSlotResult.QueuedLatest)
+                    return new WebhookBuildDispatchResult(null, true, null);
+                if (published == WebhookSlotResult.Superseded)
+                    return new WebhookBuildDispatchResult(null, false, null, Superseded: true);
+
+                // The active build finished while we were committing to SQLite and we now own the slot:
+                // clear PendingWebhookPushJson atomically alongside inserting the new GitBuild below.
+                var existingPending = GitBuildCoordinator.DeserializeQueuedPush(source.PendingWebhookPushJson);
+                if (existingPending is null || existingPending.Sequence <= push.Sequence)
+                    source.PendingWebhookPushJson = null;
+            }
+        }
+
+        var started = false;
+        try
+        {
+            var buildRecord = new GitBuild
+            {
+                Id = buildId,
+                SwarmId = source.SwarmId,
+                ApplicationName = source.ApplicationName,
+                ClusterId = push.ClusterId,
+                RepositoryUrl = source.RepositoryUrl,
+                RequestedRef = push.CommitSha,
+                DisplayGitRef = push.BranchName,
+                DockerfilePath = source.DockerfilePath,
+                BuildContext = source.BuildContext,
+                TargetRepository = source.TargetRepository,
+                RegistryCredentialId = resolvedRegistry.CredentialId,
+                RegistryCredentialName = resolvedRegistry.CredentialName,
+                Trigger = "github_push",
+                WebhookDeliveryId = push.DeliveryId,
+                TriggerSummary = push.TriggerSummary,
+                Status = "queued",
+                CurrentStage = "queued",
+                LogText = string.Empty,
+                CreatedAt = now
+            };
+
+            store.AddBuild(buildRecord);
+            if (!source.LastAcceptedWebhookSequence.HasValue || push.Sequence > source.LastAcceptedWebhookSequence.Value)
+                source.LastAcceptedWebhookSequence = push.Sequence;
+
+            if (recordDeliveryClaim && !claimAlreadyCommitted && gitHubStore is not null)
+            {
+                gitHubStore.AddDeliveryDispatch(new GitHubWebhookDeliveryDispatch
+                {
+                    GitHubAppConnectionId = push.GitHubAppId,
+                    DeliveryId = push.DeliveryId,
+                    SwarmId = source.SwarmId,
+                    ApplicationName = source.ApplicationName,
+                    BuildId = buildId,
+                    DispatchedAt = now
+                });
+            }
+            await store.SaveAsync(claimAlreadyCommitted ? CancellationToken.None : cancellationToken);
+            coordinator.RecordAcceptedWebhookSequence(source.SwarmId, source.ApplicationName, push.Sequence);
+
+            var plan = new GitBuildExecutionPlan
+            {
+                BuildId = buildId,
+                SwarmId = source.SwarmId,
+                ApplicationName = source.ApplicationName,
+                ClusterId = push.ClusterId,
+                IsNewApplication = false,
+                ExistingServiceId = trackedApp.ServiceId,
+                Repository = repo,
+                GitRef = push.CommitSha,
+                DisplayGitRef = push.BranchName,
+                DockerfilePath = source.DockerfilePath,
+                BuildContext = source.BuildContext,
+                TargetRepository = source.TargetRepository,
+                GitUsername = null,
+                GitToken = null,
+                GitHubAppId = source.GitHubAppId,
+                GitHubInstallationId = source.GitHubInstallationId,
+                GitHubRepositoryId = source.GitHubRepositoryId,
+                GitHubRepositoryFullName = source.GitHubRepositoryFullName,
+                AutoDeployEnabled = source.AutoDeployEnabled,
+                AutoDeployBranch = source.AutoDeployBranch,
+                Trigger = "github_push",
+                WebhookDeliveryId = push.DeliveryId,
+                TriggerSummary = push.TriggerSummary,
+                RegistryAuth = resolvedRegistry
+            };
+
+            coordinator.StartBuild(buildRecord, plan);
+            started = true;
+            return new WebhookBuildDispatchResult(buildId, false, null);
+        }
+        finally
+        {
+            if (preReservedBuildId is null && !started)
+                coordinator.ReleaseApplicationSlotOrTransferNext(source.SwarmId, source.ApplicationName, buildId);
+        }
+    }
+
+    private async Task PersistPendingWebhookPushAndClaimAsync(
+        ApplicationGitSource trackedSource,
+        QueuedWebhookPush push,
+        bool recordDeliveryClaim,
+        long nowMs,
+        CancellationToken cancellationToken)
+    {
+        await coordinator.PendingWebhookPersistGate.WaitAsync(cancellationToken);
+        try
+        {
+            // Always persist durable pending work when sequence is at least as new as any stored pending push
+            // (even if an active build just popped the in-memory slot and is now waiting on swarmGate to start it),
+            // so a crash before the handed-off build commits never loses the claimed delivery.
+            var existing = GitBuildCoordinator.DeserializeQueuedPush(trackedSource.PendingWebhookPushJson);
+            if (existing is null || push.Sequence >= existing.Sequence)
+            {
+                trackedSource.PendingWebhookPushJson = GitBuildCoordinator.SerializeQueuedPush(push);
+            }
+            if (!trackedSource.LastAcceptedWebhookSequence.HasValue || push.Sequence > trackedSource.LastAcceptedWebhookSequence.Value)
+            {
+                trackedSource.LastAcceptedWebhookSequence = push.Sequence;
+            }
+
+            if (recordDeliveryClaim && gitHubStore is not null)
+            {
+                gitHubStore.AddDeliveryDispatch(new GitHubWebhookDeliveryDispatch
+                {
+                    GitHubAppConnectionId = push.GitHubAppId,
+                    DeliveryId = push.DeliveryId,
+                    SwarmId = trackedSource.SwarmId,
+                    ApplicationName = trackedSource.ApplicationName,
+                    BuildId = null,
+                    DispatchedAt = nowMs
+                });
+            }
+
+            await store.SaveAsync(cancellationToken);
+        }
+        finally
+        {
+            coordinator.PendingWebhookPersistGate.Release();
+        }
+    }
+
+    private (string CloneUrl, string RepositoryFullName) ResolveWebhookCloneUrl(
+        string existingRepositoryUrl,
+        string repositoryFullName)
+    {
+        if (gitHubApps is not null)
+            return gitHubApps.ResolveCanonicalCloneUrl(repositoryFullName);
+
+        var (owner, repo) = GitHubValidation.ParseRepositoryFullName(repositoryFullName);
+        var baseUrl = Uri.TryCreate(existingRepositoryUrl, UriKind.Absolute, out var existingUri)
+            ? existingUri.GetLeftPart(UriPartial.Authority)
+            : "https://github.com";
+        return (GitHubValidation.NormalizeCloneUrl(baseUrl, owner, repo), $"{owner}/{repo}");
     }
 
     public async Task<GitBuildSummaryResponse[]> ListBuildsAsync(
@@ -487,7 +1018,66 @@ public sealed partial class GitBuilds(
         !string.IsNullOrEmpty(source.EncryptedGitSecret),
         source.GitUsername,
         source.CreatedAt,
-        source.UpdatedAt);
+        source.UpdatedAt,
+        source.GitHubAppId,
+        source.GitHubInstallationId,
+        source.GitHubRepositoryId,
+        source.GitHubRepositoryFullName,
+        source.AutoDeployEnabled,
+        source.AutoDeployBranch);
+
+    private static (bool Enabled, string? Branch) ValidateAutoDeployConfig(
+        bool hasGitHubApp,
+        bool autoDeployEnabled,
+        string? rawAutoDeployBranch,
+        string defaultRef)
+    {
+        if (!autoDeployEnabled)
+        {
+            if (hasGitHubApp && !string.IsNullOrWhiteSpace(rawAutoDeployBranch))
+            {
+                var normalizedOptional = NormalizeBranchName(rawAutoDeployBranch);
+                return (false, normalizedOptional);
+            }
+            return (false, null);
+        }
+
+        if (!hasGitHubApp)
+            throw new ApplicationProblem(400, "Link a GitHub App repository to enable automatic push deployments.");
+
+        var candidate = string.IsNullOrWhiteSpace(rawAutoDeployBranch) ? defaultRef : rawAutoDeployBranch;
+        var branch = NormalizeBranchName(candidate);
+        if (GitBuildValidation.IsFullCommitSha(branch))
+            throw new ApplicationProblem(400, "Auto-deploy requires a Git branch name (not a commit SHA).");
+
+        return (true, branch);
+    }
+
+    private static string NormalizeBranchName(string rawBranch)
+    {
+        var trimmed = rawBranch.Trim();
+        if (trimmed.StartsWith("refs/heads/", StringComparison.Ordinal))
+            trimmed = trimmed["refs/heads/".Length..];
+        return GitBuildValidation.ValidateGitRef(trimmed, allowDefault: false);
+    }
+
+    private static string FormatWebhookTriggerSummary(
+        string branch,
+        string commitSha,
+        string? pusher,
+        string? commitMessage,
+        string deliveryId)
+    {
+        var shortSha = commitSha.Length > 7 ? commitSha[..7] : commitSha;
+        var shortDelivery = deliveryId.Length > 12 ? deliveryId[..12] : deliveryId;
+        var actor = string.IsNullOrWhiteSpace(pusher) ? "GitHub" : pusher;
+        var summary = $"GitHub push to {branch} by {actor} ({shortSha}, delivery {shortDelivery})";
+        if (!string.IsNullOrWhiteSpace(commitMessage))
+        {
+            summary += $": {commitMessage}";
+        }
+        return summary.Length <= 280 ? summary : summary[..277] + "...";
+    }
 
     private static GitBuildSummaryResponse ToSummaryResponse(GitBuild build) => new(
         build.Id,
@@ -510,7 +1100,10 @@ public sealed partial class GitBuilds(
         build.ErrorMessage,
         build.CreatedAt,
         build.StartedAt,
-        build.FinishedAt);
+        build.FinishedAt,
+        build.Trigger,
+        build.WebhookDeliveryId,
+        build.TriggerSummary);
 
     private static GitBuildSummaryResponse ToSummaryResponse(GitBuildResponse build) => new(
         build.Id,
@@ -533,7 +1126,10 @@ public sealed partial class GitBuilds(
         build.ErrorMessage,
         build.CreatedAt,
         build.StartedAt,
-        build.FinishedAt);
+        build.FinishedAt,
+        build.Trigger,
+        build.WebhookDeliveryId,
+        build.TriggerSummary);
 
     private static GitBuildResponse ToBuildResponse(GitBuild build) => new(
         build.Id,
@@ -558,7 +1154,10 @@ public sealed partial class GitBuilds(
         build.LogTruncated,
         build.CreatedAt,
         build.StartedAt,
-        build.FinishedAt);
+        build.FinishedAt,
+        build.Trigger,
+        build.WebhookDeliveryId,
+        build.TriggerSummary);
 
     [GeneratedRegex(@"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z")]
     private static partial Regex ApplicationNamePattern();

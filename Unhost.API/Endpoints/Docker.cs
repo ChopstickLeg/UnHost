@@ -7,6 +7,7 @@ using Unhost.Application.Models.DTO.Request;
 using Unhost.Docker;
 using Unhost.Docker.Models;
 using Unhost.Git;
+using Unhost.GitHub;
 
 namespace Unhost.API.Endpoints;
 
@@ -30,6 +31,10 @@ public static class Docker
                     return Results.Problem(error.Message, statusCode: error.StatusCode);
                 }
                 catch (GitOperationException error)
+                {
+                    return Results.Problem(error.Message, statusCode: error.StatusCode);
+                }
+                catch (GitHubOperationException error)
                 {
                     return Results.Problem(error.Message, statusCode: error.StatusCode);
                 }
