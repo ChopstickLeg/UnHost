@@ -29,6 +29,7 @@ public static class DatabaseRegistration
         services.AddScoped<IAgentEnrollmentStore, AgentEnrollmentStore>();
         services.AddScoped<IRegistryCredentialStore, RegistryCredentialStore>();
         services.AddScoped<IGitBuildStore, GitBuildStore>();
+        services.AddScoped<IGitHubStore, GitHubStore>();
         services.AddScoped<IApplicationDeploymentStore, ApplicationDeploymentStore>();
         services.AddScoped<ISwarmVolumeStore, SwarmVolumeStore>();
         services.AddScoped<IBackupLocationStore, BackupLocationStore>();

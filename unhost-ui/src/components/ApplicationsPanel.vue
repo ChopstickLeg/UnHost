@@ -13,6 +13,7 @@ import ServiceTasks from './ServiceTasks.vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Select, type SelectOption } from '@/components/ui/select'
 import {
   ApplicationRequestError, deployApplication, inspectApplication, listApplications, removeApplication,
   restartApplication, scaleApplication, updateApplicationImage,
@@ -24,6 +25,10 @@ import {
   cancelGitBuild, deployGitApplication, getBuilderStatus, getGitBuild, streamGitBuild,
   type BuilderStatus, type GitBuild,
 } from '@/lib/gitBuilds'
+import {
+  listGitHubApps, listGitHubBranches, listGitHubDockerfiles, listGitHubRepositories,
+  type GitHubAppConnection, type GitHubBranch, type GitHubDockerfileLocation, type GitHubRepository,
+} from '@/lib/github'
 import { listRegistries, type RegistryCredential } from '@/lib/registries'
 import { listSwarmVolumes, type SwarmVolume, type VolumeMountInput } from '@/lib/volumes'
 
@@ -53,7 +58,96 @@ const gitBuildContext = ref('.')
 const gitTargetRepository = ref('')
 const gitUsername = ref('')
 const gitToken = ref('')
+const gitSourceProvider = ref<'manual' | 'github'>('github')
+const deployGitHubApps = ref<GitHubAppConnection[]>([])
+const deployGitHubAppsLoading = ref(false)
+const deployGitHubAppsError = ref('')
+const deployGitHubAppId = ref('')
+const deployGitHubRepos = ref<GitHubRepository[]>([])
+const deployGitHubReposLoading = ref(false)
+const deployGitHubReposError = ref('')
+const deployGitHubRepoKey = ref('')
+const deployGitHubBranches = ref<GitHubBranch[]>([])
+const deployGitHubBranchesLoading = ref(false)
+const deployGitHubDockerfiles = ref<GitHubDockerfileLocation[]>([])
+const deployGitHubDockerfilesLoading = ref(false)
+const deployGitHubDockerfilesTruncated = ref(false)
+const deployCustomDockerfile = ref(false)
+const CUSTOM_DOCKERFILE_VALUE = '__custom__'
+let deployDockerfileEditVersion = 0
+const deployAutoDeployEnabled = ref(false)
+const deployAutoDeployBranch = ref('main')
 const gitBuilderStatus = ref<BuilderStatus | null>(null)
+const deploySelectedGitHubRepo = computed(() => {
+  if (!deployGitHubRepoKey.value) return null
+  return deployGitHubRepos.value.find(r => `${r.installationId}:${r.id}` === deployGitHubRepoKey.value) ?? null
+})
+const deployGitHubAppOptions = computed<SelectOption[]>(() =>
+  deployGitHubApps.value.map(app => ({
+    value: app.id,
+    label: `@${app.ownerLogin}`,
+    description: app.name,
+  })),
+)
+const deployGitHubRepoOptions = computed<SelectOption[]>(() =>
+  deployGitHubRepos.value.map(repo => ({
+    value: `${repo.installationId}:${repo.id}`,
+    label: repo.fullName,
+    description: repo.private ? 'private' : 'public',
+  })),
+)
+const deployGitHubBranchOptions = computed<SelectOption[]>(() =>
+  deployGitHubBranches.value.map(branch => ({
+    value: branch.name,
+    label: branch.name,
+    description: branch.protected ? 'protected' : undefined,
+  })),
+)
+const deployDockerfileOptions = computed<SelectOption[]>(() => [
+  ...deployGitHubDockerfiles.value.map(item => ({
+    value: item.path,
+    label: item.path,
+    description: `context: ${item.suggestedBuildContext}`,
+  })),
+  { value: CUSTOM_DOCKERFILE_VALUE, label: 'Custom path…', description: 'manual' },
+])
+function contextRelativeDockerfilePath(repoRelativePath: string, suggestedContext: string): string {
+  if (suggestedContext === '.') return repoRelativePath
+  const prefix = suggestedContext.replace(/\/+$/, '') + '/'
+  return repoRelativePath.startsWith(prefix) ? repoRelativePath.slice(prefix.length) : repoRelativePath
+}
+
+function resolveRepoRelativeDockerfilePath(dockerfile: string, context: string): string {
+  const cleanFile = dockerfile.trim().replace(/^\/+/, '')
+  const cleanContext = context.trim().replace(/^\/+|\/+$/g, '')
+  if (!cleanContext || cleanContext === '.') return cleanFile
+  return `${cleanContext}/${cleanFile}`
+}
+
+const deployDockerfileSelectValue = computed(() => {
+  if (!deployCustomDockerfile.value) {
+    const repoPath = resolveRepoRelativeDockerfilePath(gitDockerfilePath.value, gitBuildContext.value)
+    if (deployGitHubDockerfiles.value.some(d => d.path === repoPath)) {
+      return repoPath
+    }
+  }
+  return CUSTOM_DOCKERFILE_VALUE
+})
+const registryOptions = computed<SelectOption[]>(() => [
+  { value: '', label: 'Public (no credential)' },
+  ...registries.value.map(registry => ({
+    value: registry.id,
+    label: registry.name,
+    description: registry.serverAddress,
+  })),
+])
+const storageNodeOptions = computed<SelectOption[]>(() =>
+  clusterNodes.value.map(node => ({
+    value: node.id,
+    label: node.hostname,
+    description: `${node.role} · ${node.readiness}`,
+  })),
+)
 const deployGitBuild = ref<GitBuild | null>(null)
 const cancelingDeployBuild = ref(false)
 const registries = ref<RegistryCredential[]>([])
@@ -130,6 +224,10 @@ let registriesRequest: AbortController | undefined
 let volumesRequest: AbortController | undefined
 let deployBuildStream: AbortController | undefined
 let deployBuilderRequest: AbortController | undefined
+let deployGitHubAppsRequest: AbortController | undefined
+let deployGitHubReposRequest: AbortController | undefined
+let deployGitHubBranchesRequest: AbortController | undefined
+let deployGitHubDockerfilesRequest: AbortController | undefined
 let active = true
 let hasLoaded = false
 let copyTimer: ReturnType<typeof setTimeout> | undefined
@@ -359,12 +457,220 @@ function clearDeploySecrets() {
   deploySecretRows.value = []
 }
 
+function resumeDeployGitHubSelection() {
+  if (!deployOpen.value || deploySourceMode.value !== 'git' || gitSourceProvider.value !== 'github') return
+  if (!deployGitHubApps.value.length && !deployGitHubAppsLoading.value) {
+    void loadDeployGitHubApps()
+  } else if (!deployGitHubAppId.value && deployGitHubApps.value.length === 1) {
+    deployGitHubAppId.value = deployGitHubApps.value[0]!.id
+    void loadDeployGitHubRepos()
+  } else if (deployGitHubAppId.value && !deployGitHubRepos.value.length && !deployGitHubReposLoading.value) {
+    void loadDeployGitHubRepos()
+  } else if (deploySelectedGitHubRepo.value && !deployGitHubBranches.value.length && !deployGitHubBranchesLoading.value) {
+    void loadDeployGitHubBranches()
+  } else if (
+    deploySelectedGitHubRepo.value &&
+    !deployGitHubDockerfiles.value.length &&
+    !deployCustomDockerfile.value &&
+    !deployGitHubDockerfilesLoading.value
+  ) {
+    void loadDeployGitHubDockerfiles()
+  }
+}
+
 function selectDeploySourceMode(mode: 'image' | 'git') {
   if (isDeployGitRunning.value) return
   deploySourceMode.value = mode
   deployError.value = ''
-  if (mode === 'git' && !gitBuilderStatus.value) {
+  if (mode !== 'git') {
+    deployGitHubReposRequest?.abort()
+    deployGitHubBranchesRequest?.abort()
+    deployGitHubDockerfilesRequest?.abort()
+    deployGitHubReposLoading.value = false
+    deployGitHubBranchesLoading.value = false
+    deployGitHubDockerfilesLoading.value = false
+    return
+  }
+  if (!gitBuilderStatus.value) {
     void loadDeployBuilderStatus()
+  }
+  if (!deployGitHubApps.value.length && !deployGitHubAppsLoading.value) {
+    void loadDeployGitHubApps()
+  } else {
+    resumeDeployGitHubSelection()
+  }
+}
+
+async function loadDeployGitHubApps() {
+  deployGitHubAppsRequest?.abort()
+  const controller = new AbortController()
+  deployGitHubAppsRequest = controller
+  deployGitHubAppsLoading.value = true
+  deployGitHubAppsError.value = ''
+  try {
+    const items = await listGitHubApps(controller.signal)
+    if (controller.signal.aborted || !active) return
+    deployGitHubApps.value = items
+    if (gitSourceProvider.value === 'github' && !deployGitHubAppId.value && items.length === 1) {
+      deployGitHubAppId.value = items[0]!.id
+      void loadDeployGitHubRepos()
+    }
+  } catch (cause) {
+    if (!controller.signal.aborted && active) deployGitHubAppsError.value = message(cause)
+  } finally {
+    if (deployGitHubAppsRequest === controller) deployGitHubAppsLoading.value = false
+  }
+}
+
+async function loadDeployGitHubRepos() {
+  deployGitHubReposRequest?.abort()
+  deployGitHubBranchesRequest?.abort()
+  deployGitHubDockerfilesRequest?.abort()
+  deployGitHubRepos.value = []
+  deployGitHubBranches.value = []
+  deployGitHubDockerfiles.value = []
+  deployGitHubDockerfilesTruncated.value = false
+  deployCustomDockerfile.value = false
+  deployGitHubRepoKey.value = ''
+  deployGitHubReposError.value = ''
+  if (!deployGitHubAppId.value) {
+    return
+  }
+  const controller = new AbortController()
+  deployGitHubReposRequest = controller
+  deployGitHubReposLoading.value = true
+  try {
+    const items = await listGitHubRepositories(deployGitHubAppId.value, undefined, controller.signal)
+    if (!controller.signal.aborted && active) deployGitHubRepos.value = items
+  } catch (cause) {
+    if (!controller.signal.aborted && active) {
+      deployGitHubReposError.value = message(cause)
+      deployGitHubRepos.value = []
+    }
+  } finally {
+    if (deployGitHubReposRequest === controller) deployGitHubReposLoading.value = false
+  }
+}
+
+function markDeployDockerfileManuallyEdited() {
+  deployDockerfileEditVersion++
+  if (deployGitHubDockerfilesRequest) {
+    deployGitHubDockerfilesRequest.abort()
+    deployGitHubDockerfilesRequest = undefined
+    deployGitHubDockerfilesLoading.value = false
+  }
+}
+
+async function loadDeployGitHubDockerfiles(refName?: string) {
+  deployGitHubDockerfilesRequest?.abort()
+  deployGitHubDockerfiles.value = []
+  deployGitHubDockerfilesTruncated.value = false
+  const repo = deploySelectedGitHubRepo.value
+  if (gitSourceProvider.value !== 'github' || !deployGitHubAppId.value || !repo) {
+    return
+  }
+  const editVersionAtStart = deployDockerfileEditVersion
+  const controller = new AbortController()
+  deployGitHubDockerfilesRequest = controller
+  deployGitHubDockerfilesLoading.value = true
+  try {
+    const result = await listGitHubDockerfiles(
+      deployGitHubAppId.value,
+      repo.installationId,
+      repo.fullName,
+      refName ?? (gitRef.value || repo.defaultBranch || 'main'),
+      controller.signal,
+    )
+    if (controller.signal.aborted || !active || !deployOpen.value || deploySourceMode.value !== 'git' || gitSourceProvider.value !== 'github') {
+      return
+    }
+    deployGitHubDockerfiles.value = result.dockerfiles
+    deployGitHubDockerfilesTruncated.value = result.truncated
+    if (editVersionAtStart !== deployDockerfileEditVersion) {
+      return
+    }
+    const first = result.dockerfiles[0]
+    if (first) {
+      deployCustomDockerfile.value = false
+      gitBuildContext.value = first.suggestedBuildContext
+      gitDockerfilePath.value = contextRelativeDockerfilePath(first.path, first.suggestedBuildContext)
+    } else {
+      deployCustomDockerfile.value = true
+    }
+  } catch {
+    if (!controller.signal.aborted && active) {
+      deployGitHubDockerfiles.value = []
+      deployGitHubDockerfilesTruncated.value = false
+    }
+  } finally {
+    if (deployGitHubDockerfilesRequest === controller) deployGitHubDockerfilesLoading.value = false
+  }
+}
+
+function onDeployGitHubBranchChanged(branchName: string) {
+  gitRef.value = branchName
+  deployAutoDeployBranch.value = branchName
+  void loadDeployGitHubDockerfiles(branchName)
+}
+
+function onDeployDockerfileSelected(value: string) {
+  markDeployDockerfileManuallyEdited()
+  if (value === CUSTOM_DOCKERFILE_VALUE) {
+    deployCustomDockerfile.value = true
+    return
+  }
+  const match = deployGitHubDockerfiles.value.find(item => item.path === value)
+  deployCustomDockerfile.value = false
+  if (match) {
+    gitBuildContext.value = match.suggestedBuildContext
+    gitDockerfilePath.value = contextRelativeDockerfilePath(match.path, match.suggestedBuildContext)
+  } else {
+    gitDockerfilePath.value = value
+  }
+}
+
+async function loadDeployGitHubBranches() {
+  deployGitHubBranchesRequest?.abort()
+  deployGitHubDockerfilesRequest?.abort()
+  deployGitHubBranches.value = []
+  deployGitHubDockerfiles.value = []
+  deployGitHubDockerfilesTruncated.value = false
+  deployCustomDockerfile.value = false
+  const repo = deploySelectedGitHubRepo.value
+  if (!deployGitHubAppId.value || !repo) {
+    return
+  }
+  const defaultBranch = repo.defaultBranch || 'main'
+  gitRepoUrl.value = repo.cloneUrl
+  gitRef.value = defaultBranch
+  deployAutoDeployBranch.value = defaultBranch
+  const controller = new AbortController()
+  deployGitHubBranchesRequest = controller
+  deployGitHubBranchesLoading.value = true
+  void loadDeployGitHubDockerfiles(defaultBranch)
+  try {
+    const items = await listGitHubBranches(deployGitHubAppId.value, repo.installationId, repo.fullName, controller.signal)
+    if (!controller.signal.aborted && active) deployGitHubBranches.value = items
+  } catch {
+    if (!controller.signal.aborted && active) deployGitHubBranches.value = []
+  } finally {
+    if (deployGitHubBranchesRequest === controller) deployGitHubBranchesLoading.value = false
+  }
+}
+
+function selectGitSourceProvider(provider: 'manual' | 'github') {
+  gitSourceProvider.value = provider
+  deployError.value = ''
+  if (provider === 'github') {
+    resumeDeployGitHubSelection()
+  } else {
+    deployGitHubReposRequest?.abort()
+    deployGitHubBranchesRequest?.abort()
+    deployGitHubDockerfilesRequest?.abort()
+    deployGitHubReposLoading.value = false
+    deployGitHubBranchesLoading.value = false
+    deployGitHubDockerfilesLoading.value = false
+    deployAutoDeployEnabled.value = false
   }
 }
 
@@ -409,8 +715,16 @@ function toggleDeployOpen() {
   deployOpen.value = !deployOpen.value
   if (!deployOpen.value) {
     clearDeploySecrets()
+    deployGitHubReposRequest?.abort()
+    deployGitHubBranchesRequest?.abort()
+    deployGitHubDockerfilesRequest?.abort()
+    deployGitHubReposLoading.value = false
+    deployGitHubBranchesLoading.value = false
+    deployGitHubDockerfilesLoading.value = false
     deploySettingsOpen.value = false
     deployStorageOpen.value = false
+  } else {
+    resumeDeployGitHubSelection()
   }
 }
 
@@ -486,6 +800,10 @@ onBeforeUnmount(() => {
   volumesRequest?.abort()
   deployBuildStream?.abort()
   deployBuilderRequest?.abort()
+  deployGitHubAppsRequest?.abort()
+  deployGitHubReposRequest?.abort()
+  deployGitHubBranchesRequest?.abort()
+  deployGitHubDockerfilesRequest?.abort()
 })
 
 function addDeployEnvRow() {
@@ -509,7 +827,12 @@ async function deploy() {
   deployError.value = ''
   const count = replicaCount(replicas.value)
   if (deploySourceMode.value === 'git') {
-    if (count === null || !name.value.trim() || !gitRepoUrl.value.trim() || !gitTargetRepository.value.trim()) {
+    if (gitSourceProvider.value === 'github') {
+      if (count === null || !name.value.trim() || !deployGitHubAppId.value || !deploySelectedGitHubRepo.value || !gitTargetRepository.value.trim()) {
+        deployError.value = 'Enter an application name, select a GitHub App and repository, enter a target image repository, and enter a non-negative whole number of replicas.'
+        return
+      }
+    } else if (count === null || !name.value.trim() || !gitRepoUrl.value.trim() || !gitTargetRepository.value.trim()) {
       deployError.value = 'Enter an application name, an HTTPS Git repository URL, a target image repository, and a non-negative whole number of replicas.'
       return
     }
@@ -592,18 +915,32 @@ async function deploy() {
   deploying.value = true
   try {
     if (deploySourceMode.value === 'git') {
+      const ghRepo = gitSourceProvider.value === 'github' ? deploySelectedGitHubRepo.value : null
+      const effectiveRef = gitRef.value.trim() || ghRepo?.defaultBranch || 'main'
       const started = await deployGitApplication(props.swarmId, {
         name: name.value.trim(),
         kind: kind.value,
         replicas: count,
-        repositoryUrl: gitRepoUrl.value.trim(),
-        gitRef: gitRef.value.trim() || 'main',
+        repositoryUrl: ghRepo ? ghRepo.cloneUrl : gitRepoUrl.value.trim(),
+        gitRef: effectiveRef,
         dockerfilePath: gitDockerfilePath.value.trim() || 'Dockerfile',
         buildContext: gitBuildContext.value.trim() || '.',
         targetRepository: gitTargetRepository.value.trim(),
         registryCredentialId: registryCredentialId.value || null,
-        gitUsername: gitUsername.value.trim() || null,
-        gitToken: gitToken.value || null,
+        gitUsername: ghRepo ? null : (gitUsername.value.trim() || null),
+        gitToken: ghRepo ? null : (gitToken.value || null),
+        ...(ghRepo
+          ? {
+              gitHubAppId: deployGitHubAppId.value,
+              gitHubInstallationId: ghRepo.installationId,
+              gitHubRepositoryId: ghRepo.id,
+              gitHubRepositoryFullName: ghRepo.fullName,
+              autoDeployEnabled: deployAutoDeployEnabled.value,
+              autoDeployBranch: deployAutoDeployEnabled.value
+                ? (deployAutoDeployBranch.value.trim() || effectiveRef)
+                : null,
+            }
+          : {}),
         ...(initialEnv.length ? { environmentVariables: initialEnv } : {}),
         ...(initialSecrets.length ? { secrets: initialSecrets } : {}),
         ...(initialVolumes.length ? { storageNodeId: deployStorageNodeId.value, volumes: initialVolumes } : {}),
@@ -916,7 +1253,7 @@ function statusColor(status: string | null) {
         </Button>
         <Button aria-controls="deploy-application" :aria-expanded="deployOpen"
           :disabled="deploying" @click="toggleDeployOpen">
-          <Plus v-if="!deployOpen" aria-hidden="true" /> {{ deployOpen ? 'Hide deploy form' : 'Deploy application' }}
+          <Plus v-if="!deployOpen" aria-hidden="true" /> {{ deployOpen ? 'Cancel' : 'Deploy application' }}
         </Button>
       </div>
     </div>
@@ -956,7 +1293,12 @@ function statusColor(status: string | null) {
         </span>
       </div>
       <form aria-label="Deploy application" class="space-y-4" @submit.prevent="deploy">
-        <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-[1fr_2fr_10rem_7rem]">
+        <div
+          class="grid gap-4 sm:grid-cols-2"
+          :class="deploySourceMode === 'git'
+            ? 'lg:grid-cols-[1fr_10rem_7rem]'
+            : 'lg:grid-cols-[1fr_2fr_10rem_7rem]'"
+        >
           <div class="space-y-2">
             <Label for="application-name">Name</Label>
             <Input id="application-name" v-model="name" placeholder="my-app" required :disabled="busy" />
@@ -964,11 +1306,6 @@ function statusColor(status: string | null) {
           <div v-if="deploySourceMode === 'image'" class="space-y-2">
             <Label for="application-image">Image reference</Label>
             <Input id="application-image" v-model="image" class="font-mono" placeholder="nginx:stable or ghcr.io/org/app:1.0"
-              required :disabled="busy" />
-          </div>
-          <div v-else class="space-y-2">
-            <Label for="application-git-url">HTTPS Git repository URL</Label>
-            <Input id="application-git-url" v-model="gitRepoUrl" class="font-mono" placeholder="https://github.com/org/repo.git"
               required :disabled="busy" />
           </div>
           <div class="space-y-2">
@@ -988,25 +1325,167 @@ function statusColor(status: string | null) {
           </div>
         </div>
         <div v-if="deploySourceMode === 'git'" class="space-y-4 rounded-lg border border-border bg-muted/20 p-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div role="tablist" aria-label="Git provider" class="flex w-fit rounded-lg border border-input bg-muted p-0.5">
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="gitSourceProvider === 'github'"
+                :disabled="busy"
+                class="h-7 rounded-md px-3 text-xs text-muted-foreground hover:text-foreground aria-selected:bg-card aria-selected:text-foreground"
+                @click="selectGitSourceProvider('github')"
+              >
+                GitHub App
+              </button>
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="gitSourceProvider === 'manual'"
+                :disabled="busy"
+                class="h-7 rounded-md px-3 text-xs text-muted-foreground hover:text-foreground aria-selected:bg-card aria-selected:text-foreground"
+                @click="selectGitSourceProvider('manual')"
+              >
+                HTTPS URL
+              </button>
+            </div>
+            <RouterLink :to="{ name: 'github' }" class="text-xs text-muted-foreground underline hover:text-foreground">
+              Manage GitHub Apps
+            </RouterLink>
+          </div>
+          <div v-if="gitSourceProvider === 'manual'" class="space-y-1.5">
+            <Label for="application-git-url">HTTPS Git repository URL</Label>
+            <Input
+              id="application-git-url"
+              v-model="gitRepoUrl"
+              class="font-mono"
+              placeholder="https://github.com/org/repo.git"
+              required
+              :disabled="busy"
+            />
+          </div>
+          <div v-if="gitSourceProvider === 'github'" class="grid gap-4 sm:grid-cols-2">
+            <div class="space-y-1.5">
+              <Label for="application-github-app">Connected GitHub account</Label>
+              <Select
+                id="application-github-app"
+                v-model="deployGitHubAppId"
+                :options="deployGitHubAppOptions"
+                :placeholder="deployGitHubAppsLoading ? 'Loading GitHub accounts…' : 'Select a GitHub account…'"
+                :disabled="busy || deployGitHubAppsLoading"
+                @change="loadDeployGitHubRepos()"
+              />
+              <p v-if="deployGitHubAppsError" role="alert" class="text-xs text-red-300">{{ deployGitHubAppsError }}</p>
+              <p v-else-if="!deployGitHubAppsLoading && !deployGitHubApps.length" class="text-xs text-muted-foreground">
+                No GitHub accounts connected yet. Connect one on the <RouterLink :to="{ name: 'github' }" class="underline">GitHub</RouterLink> page first.
+              </p>
+            </div>
+            <div class="space-y-1.5">
+              <Label for="application-github-repo">GitHub repository</Label>
+              <Select
+                id="application-github-repo"
+                v-model="deployGitHubRepoKey"
+                :options="deployGitHubRepoOptions"
+                :placeholder="deployGitHubReposLoading ? 'Loading repositories…' : 'Select a repository…'"
+                :disabled="busy || !deployGitHubAppId || deployGitHubReposLoading"
+                @change="loadDeployGitHubBranches()"
+              />
+              <p v-if="deployGitHubReposError" role="alert" class="text-xs text-red-300">{{ deployGitHubReposError }}</p>
+            </div>
+          </div>
           <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <div class="space-y-2">
               <Label for="application-git-ref">Branch, tag, or commit</Label>
-              <Input id="application-git-ref" v-model="gitRef" class="font-mono text-xs" placeholder="main" required :disabled="busy" />
+              <Select
+                v-if="gitSourceProvider === 'github' && deployGitHubBranches.length"
+                id="application-git-ref"
+                :model-value="gitRef"
+                :options="deployGitHubBranchOptions"
+                :placeholder="deployGitHubBranchesLoading ? 'Loading branches…' : 'Select a branch…'"
+                :disabled="busy || deployGitHubBranchesLoading"
+                class="font-mono text-xs"
+                @change="onDeployGitHubBranchChanged"
+              />
+              <Input v-else id="application-git-ref" v-model="gitRef" class="font-mono text-xs" placeholder="main" required :disabled="busy" />
+            </div>
+            <div class="space-y-2">
+              <Label
+                :for="gitSourceProvider === 'github' && deployGitHubDockerfiles.length && !deployCustomDockerfile
+                  ? 'application-git-dockerfile-select'
+                  : 'application-git-dockerfile'"
+              >
+                Dockerfile path
+              </Label>
+              <Select
+                v-if="gitSourceProvider === 'github' && deployGitHubDockerfiles.length"
+                id="application-git-dockerfile-select"
+                aria-label="Dockerfile path"
+                :model-value="deployDockerfileSelectValue"
+                :options="deployDockerfileOptions"
+                :placeholder="deployGitHubDockerfilesLoading ? 'Scanning repository…' : 'Select a Dockerfile…'"
+                :disabled="busy || deployGitHubDockerfilesLoading"
+                class="font-mono text-xs"
+                @change="onDeployDockerfileSelected"
+              />
+              <Input
+                v-if="gitSourceProvider !== 'github' || !deployGitHubDockerfiles.length || deployCustomDockerfile"
+                id="application-git-dockerfile"
+                v-model="gitDockerfilePath"
+                class="font-mono text-xs"
+                :placeholder="deployGitHubDockerfilesLoading ? 'Scanning for Dockerfiles…' : 'Dockerfile'"
+                :disabled="busy"
+                @input="markDeployDockerfileManuallyEdited()"
+              />
+              <p v-if="gitSourceProvider === 'github' && deployGitHubDockerfilesTruncated" class="text-[11px] text-muted-foreground">
+                Large repository tree was truncated; pick Custom path… if your Dockerfile is not listed.
+              </p>
+            </div>
+            <div class="space-y-2">
+              <Label for="application-git-context">Build context</Label>
+              <Input
+                id="application-git-context"
+                v-model="gitBuildContext"
+                class="font-mono text-xs"
+                placeholder="."
+                :disabled="busy"
+                @input="markDeployDockerfileManuallyEdited()"
+              />
             </div>
             <div class="space-y-2">
               <Label for="application-git-target">Target image repository</Label>
               <Input id="application-git-target" v-model="gitTargetRepository" class="font-mono text-xs" placeholder="ghcr.io/org/my-app" required :disabled="busy" />
-            </div>
-            <div class="space-y-2">
-              <Label for="application-git-dockerfile">Dockerfile path</Label>
-              <Input id="application-git-dockerfile" v-model="gitDockerfilePath" class="font-mono text-xs" placeholder="Dockerfile" :disabled="busy" />
-            </div>
-            <div class="space-y-2">
-              <Label for="application-git-context">Build context</Label>
-              <Input id="application-git-context" v-model="gitBuildContext" class="font-mono text-xs" placeholder="." :disabled="busy" />
+              <p class="text-[11px] text-muted-foreground">
+                Registry path where UnHost pushes the built image so Swarm can deploy its digest.
+              </p>
             </div>
           </div>
-          <div class="grid gap-4 border-t border-border pt-3 sm:grid-cols-2">
+          <div v-if="gitSourceProvider === 'github'" class="space-y-2 rounded-md border border-border bg-background/40 p-3">
+            <label class="flex items-center gap-2 text-xs font-medium">
+              <input v-model="deployAutoDeployEnabled" type="checkbox" :disabled="busy" />
+              Automatically build &amp; deploy on verified GitHub push webhooks
+            </label>
+            <div v-if="deployAutoDeployEnabled" class="space-y-1 pt-1 sm:max-w-xs">
+              <Label for="application-autodeploy-branch" class="text-xs">Watched branch</Label>
+              <Select
+                v-if="deployGitHubBranches.length"
+                id="application-autodeploy-branch"
+                v-model="deployAutoDeployBranch"
+                :options="deployGitHubBranchOptions"
+                placeholder="Select watched branch…"
+                :disabled="busy"
+                class="h-8 font-mono text-xs"
+              />
+              <Input
+                v-else
+                id="application-autodeploy-branch"
+                v-model="deployAutoDeployBranch"
+                class="font-mono text-xs"
+                placeholder="main"
+                required
+                :disabled="busy"
+              />
+            </div>
+          </div>
+          <div v-else class="grid gap-4 border-t border-border pt-3 sm:grid-cols-2">
             <div class="space-y-1.5">
               <Label for="application-git-username" class="text-xs">Private repository username (optional)</Label>
               <Input id="application-git-username" v-model="gitUsername" autocomplete="username" class="text-xs" placeholder="x-access-token or username" :disabled="busy" />
@@ -1017,27 +1496,28 @@ function statusColor(status: string | null) {
             </div>
           </div>
           <p class="text-xs text-muted-foreground">
-            Builds on the configured builder, pushes to the target repository, and deploys the pushed image digest. Git and registry credentials are encrypted at rest and never logged.
+            Builds on the configured builder, pushes to the target image repository, and deploys the pinned digest. Git and registry credentials are encrypted at rest and never logged.
           </p>
         </div>
         <div class="grid gap-2 sm:max-w-md">
           <div class="flex items-center justify-between gap-2">
-            <Label for="application-registry">Registry credential</Label>
+            <Label for="application-registry">
+              {{ deploySourceMode === 'git' ? 'Container registry credential (for built image)' : 'Registry credential' }}
+            </Label>
             <RouterLink :to="{ name: 'registries' }" class="text-xs text-muted-foreground underline hover:text-foreground">
               Manage registries
             </RouterLink>
           </div>
-          <select
+          <Select
             id="application-registry"
             v-model="registryCredentialId"
+            :options="registryOptions"
+            placeholder="Public (no credential)"
             :disabled="busy"
-            class="h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm text-foreground shadow-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-60"
-          >
-            <option value="">Public (no credential)</option>
-            <option v-for="registry in registries" :key="registry.id" :value="registry.id">
-              {{ registry.name }} ({{ registry.serverAddress }})
-            </option>
-          </select>
+          />
+          <p v-if="deploySourceMode === 'git'" class="text-[11px] text-muted-foreground">
+            Used to push and pull the built image in your target image repository (separate from GitHub source access).
+          </p>
           <p v-if="registriesError" role="alert" class="flex items-center gap-2 text-xs text-red-300">
             <span>Could not load saved registries: {{ registriesError }}</span>
             <button type="button" class="underline hover:text-foreground" @click="refreshRegistries">Retry</button>
@@ -1052,17 +1532,13 @@ function statusColor(status: string | null) {
           <div v-if="deployStorageOpen" class="space-y-4 rounded-lg border border-border bg-muted/20 p-4">
             <div class="space-y-1.5 sm:max-w-md">
               <Label for="deploy-storage-node" class="text-xs">Storage node (hard placement constraint)</Label>
-              <select
+              <Select
                 id="deploy-storage-node"
                 v-model="deployStorageNodeId"
+                :options="storageNodeOptions"
+                placeholder="Select a Swarm node…"
                 :disabled="busy"
-                class="h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm text-foreground shadow-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-60"
-              >
-                <option value="">Select a Swarm node…</option>
-                <option v-for="node in clusterNodes" :key="node.id" :value="node.id">
-                  {{ node.hostname }} ({{ node.role }} · {{ node.readiness }} / {{ node.availability }})
-                </option>
-              </select>
+              />
               <p class="text-xs text-muted-foreground">
                 Pins the application to this node so Swarm never starts it with an empty replacement volume elsewhere.
               </p>
@@ -1200,9 +1676,9 @@ function statusColor(status: string | null) {
           </div>
         </div>
         <p v-if="deployError" role="alert" class="text-sm text-red-300">{{ deployError }}</p>
-        <Button type="submit" :disabled="busy || (deploySourceMode === 'git' && gitBuilderStatus?.configured === false)">
+        <Button type="submit" :disabled="busy || (deploySourceMode === 'git' && (gitBuilderStatus?.configured === false || (gitSourceProvider === 'github' && deployGitHubDockerfilesLoading)))">
           {{ deploySourceMode === 'git'
-            ? (deploying ? 'Starting build…' : isDeployGitRunning ? 'Building & deploying…' : 'Build & deploy from Git')
+            ? (deploying ? 'Starting build…' : isDeployGitRunning ? 'Building & deploying…' : (gitSourceProvider === 'github' && deployGitHubDockerfilesLoading ? 'Scanning Dockerfiles…' : 'Build & deploy from Git'))
             : (deploying ? 'Deploying…' : 'Deploy application') }}
         </Button>
       </form>
@@ -1399,17 +1875,13 @@ function statusColor(status: string | null) {
                 </div>
                 <div class="space-y-1.5">
                   <Label for="update-registry">Registry credential</Label>
-                  <select
+                  <Select
                     id="update-registry"
                     v-model="updateRegistryId"
+                    :options="registryOptions"
+                    placeholder="Public (no credential)"
                     :disabled="busy"
-                    class="h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm text-foreground shadow-xs outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-60"
-                  >
-                    <option value="">Public (no credential)</option>
-                    <option v-for="registry in registries" :key="registry.id" :value="registry.id">
-                      {{ registry.name }} ({{ registry.serverAddress }})
-                    </option>
-                  </select>
+                  />
                   <p v-if="registriesError" role="alert" class="flex items-center gap-2 text-xs text-red-300">
                     <span>Could not load saved registries: {{ registriesError }}</span>
                     <button type="button" class="underline hover:text-foreground" @click="refreshRegistries">Retry</button>

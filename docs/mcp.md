@@ -102,6 +102,19 @@ Local and remote Swarm endpoints are collapsed into single tools with an optiona
 | `trigger_git_build` | `write` | Triggers a new Git build and deploy for an existing application. |
 | `cancel_git_build` | `write` | Cancels an in-progress Git build. |
 
+### GitHub Apps & Push Webhooks (`Unhost.API/Mcp/GitHubMcpTools.cs`)
+
+| Tool | Scope | Description |
+| --- | --- | --- |
+| `list_github_apps` | `read` | Lists connected GitHub Apps, synced installations, webhook URLs, and linked counts (no secrets). |
+| `get_github_app` | `read` | Gets details for a connected GitHub App. |
+| `list_github_repositories` | `read` | Lists repositories accessible to a connected GitHub App. |
+| `list_github_branches` | `read` | Lists branches for a repository accessible to a GitHub App installation. |
+| `list_github_dockerfiles` | `read` | Discovers Dockerfile paths and suggested build contexts in a GitHub repository branch. |
+| `list_github_webhook_deliveries` | `read` | Lists recent verified GitHub webhook deliveries processed for a GitHub App. |
+| `sync_github_app_installations` | `write` | Synchronizes installations from GitHub for a connected GitHub App. |
+| `remove_github_app` | `write` | Removes an unlinked GitHub App connection (destructive). |
+
 ### Container Registries (`Unhost.API/Mcp/RegistryMcpTools.cs`)
 
 | Tool | Scope | Description |
@@ -136,4 +149,5 @@ Local and remote Swarm endpoints are collapsed into single tools with an optiona
 - Health / readiness probe: `GET /api/status`
 - API key lifecycle (cookie-only so a leaked MCP key cannot mint or revoke keys): `/api/api-keys*`
 - Uninitialized bootstrap restore: `POST /api/backups/restore/snapshots`, `POST /api/backups/restore`
+- GitHub App Manifest browser redirects & incoming HMAC-verified push webhooks: `POST /api/github/apps/manifest`, `GET /api/github/apps/callback`, `GET /api/github/apps/{id}/setup`, `POST /api/webhooks/github/{appId}`
 - Raw `X-Registry-Auth` header passthrough (MCP tools reference saved `registryCredentialId` entries instead)

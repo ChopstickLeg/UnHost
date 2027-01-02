@@ -23,7 +23,7 @@ public interface IGitBuildStore
     Task<GitBuild?> FindBuildInSwarmAsync(string swarmId, string buildId, CancellationToken cancellationToken);
     Task<GitBuild[]> ListBuildsAsync(string swarmId, string applicationName, int limit, CancellationToken cancellationToken);
     void AddBuild(GitBuild build);
-    Task<int> MarkInterruptedBuildsFailedAsync(long finishedAt, CancellationToken cancellationToken);
+    Task<GitBuild[]> MarkInterruptedBuildsFailedAsync(long finishedAt, CancellationToken cancellationToken);
     Task SaveAsync(CancellationToken cancellationToken);
 }
 

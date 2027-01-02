@@ -534,6 +534,7 @@ public sealed class McpApiTests
             typeof(VolumeMcpTools),
             typeof(IngressMcpTools),
             typeof(GitBuildMcpTools),
+            typeof(GitHubMcpTools),
             typeof(RegistryMcpTools),
             typeof(BackupMcpTools)
         };

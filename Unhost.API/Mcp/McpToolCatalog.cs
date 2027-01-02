@@ -46,7 +46,15 @@ public static class McpToolCatalog
 
         // Backups
         "list_backup_locations",
-        "list_backup_snapshots"
+        "list_backup_snapshots",
+
+        // GitHub Apps & webhooks
+        "list_github_apps",
+        "get_github_app",
+        "list_github_repositories",
+        "list_github_branches",
+        "list_github_dockerfiles",
+        "list_github_webhook_deliveries"
     };
 
     public static readonly IReadOnlySet<string> WriteToolNames = new HashSet<string>(StringComparer.Ordinal)
@@ -99,7 +107,11 @@ public static class McpToolCatalog
         "test_backup_location",
         "remove_backup_location",
         "export_backup",
-        "restore_backup"
+        "restore_backup",
+
+        // GitHub Apps
+        "sync_github_app_installations",
+        "remove_github_app"
     };
 
     public static bool IsWriteTool(string toolName) => WriteToolNames.Contains(toolName);
@@ -228,6 +240,20 @@ public static class McpToolCatalog
         new("DELETE", "/api/backups/locations/{id}", "remove_backup_location", "write", "Deletes a saved S3 backup location."),
         new("GET", "/api/backups/locations/{id}/snapshots", "list_backup_snapshots", "read", "Lists snapshots in a saved backup location."),
         new("POST", "/api/backups/locations/{id}/export", "export_backup", "write", "Exports an encrypted control-plane backup snapshot."),
-        new("POST", "/api/backups/locations/{id}/restore", "restore_backup", "write", "Restores control-plane state from a saved snapshot and restarts UnHost.")
+        new("POST", "/api/backups/locations/{id}/restore", "restore_backup", "write", "Restores control-plane state from a saved snapshot and restarts UnHost."),
+
+        // GitHub Apps & verified push webhooks
+        new("POST", "/api/github/apps/manifest", null, null, "Excluded: interactive browser GitHub App Manifest redirect flow."),
+        new("GET", "/api/github/apps/callback", null, null, "Excluded: interactive browser callback redirect from GitHub."),
+        new("GET", "/api/github/apps/{id}/setup", null, null, "Excluded: interactive browser installation setup redirect from GitHub."),
+        new("POST", "/api/webhooks/github/{appId}", null, null, "Excluded: incoming HMAC-verified GitHub webhook receiver."),
+        new("GET", "/api/github/apps", "list_github_apps", "read", "Lists connected GitHub Apps and installations."),
+        new("GET", "/api/github/apps/{id}", "get_github_app", "read", "Gets a connected GitHub App."),
+        new("POST", "/api/github/apps/{id}/sync", "sync_github_app_installations", "write", "Synchronizes installations for a GitHub App."),
+        new("DELETE", "/api/github/apps/{id}", "remove_github_app", "write", "Removes an unlinked GitHub App connection."),
+        new("GET", "/api/github/apps/{id}/repositories", "list_github_repositories", "read", "Lists repositories accessible to a connected GitHub App."),
+        new("GET", "/api/github/apps/{id}/branches", "list_github_branches", "read", "Lists branches for a repository accessible to a GitHub App."),
+        new("GET", "/api/github/apps/{id}/dockerfiles", "list_github_dockerfiles", "read", "Discovers Dockerfile paths and suggested build contexts in a GitHub repository."),
+        new("GET", "/api/github/apps/{id}/deliveries", "list_github_webhook_deliveries", "read", "Lists recent verified webhook deliveries for a GitHub App.")
     ];
 }

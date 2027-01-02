@@ -17,7 +17,13 @@ public sealed record ApplicationGitSourceResponse(
     bool HasGitCredentials,
     string? GitUsername,
     long CreatedAt,
-    long UpdatedAt);
+    long UpdatedAt,
+    string? GitHubAppId = null,
+    long? GitHubInstallationId = null,
+    long? GitHubRepositoryId = null,
+    string? GitHubRepositoryFullName = null,
+    bool AutoDeployEnabled = false,
+    string? AutoDeployBranch = null);
 
 public sealed record GitBuildSummaryResponse(
     string Id,
@@ -40,7 +46,10 @@ public sealed record GitBuildSummaryResponse(
     string? ErrorMessage,
     long CreatedAt,
     long? StartedAt,
-    long? FinishedAt);
+    long? FinishedAt,
+    string Trigger = "git_deploy",
+    string? WebhookDeliveryId = null,
+    string? TriggerSummary = null);
 
 public sealed record GitBuildResponse(
     string Id,
@@ -65,7 +74,10 @@ public sealed record GitBuildResponse(
     bool LogTruncated,
     long CreatedAt,
     long? StartedAt,
-    long? FinishedAt);
+    long? FinishedAt,
+    string Trigger = "git_deploy",
+    string? WebhookDeliveryId = null,
+    string? TriggerSummary = null);
 
 public sealed record GitBuildLogEvent(string Stage, string Text);
 

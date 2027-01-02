@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
-import { Archive, Boxes, KeyRound, KeySquare, Network, Server, Waypoints, LogOut } from '@lucide/vue'
+import { Archive, Boxes, GitBranch, KeyRound, KeySquare, Network, Server, Waypoints, LogOut } from '@lucide/vue'
 import PublicRoutes from '@/components/PublicRoutes.vue'
 import BrandMark from '@/components/BrandMark.vue'
 import ApiKeysPanel from '@/components/ApiKeysPanel.vue'
 import ApplicationsPanel from '@/components/ApplicationsPanel.vue'
 import BackupsPanel from '@/components/BackupsPanel.vue'
+import GitHubAppsPanel from '@/components/GitHubAppsPanel.vue'
 import RegistriesPanel from '@/components/RegistriesPanel.vue'
 import RemoteSwarms from '@/components/RemoteSwarms.vue'
 import LocalClusterPanel from '@/components/LocalClusterPanel.vue'
@@ -25,6 +26,7 @@ const navigation = [
   { name: 'dashboard', label: 'Applications', icon: Boxes },
   { name: 'routes', label: 'Public routes', icon: Waypoints },
   { name: 'registries', label: 'Registries', icon: KeyRound },
+  { name: 'github', label: 'GitHub', icon: GitBranch },
   { name: 'backups', label: 'Backups', icon: Archive },
   { name: 'api-keys', label: 'API keys', icon: KeySquare },
   { name: 'cluster', label: 'Local cluster', icon: Network },
@@ -99,6 +101,7 @@ async function signOut() {
       </template>
       <RemoteSwarms v-else-if="route.name === 'remote'" />
       <RegistriesPanel v-else-if="route.name === 'registries'" />
+      <GitHubAppsPanel v-else-if="route.name === 'github'" />
       <BackupsPanel v-else-if="route.name === 'backups'" />
       <ApiKeysPanel v-else-if="route.name === 'api-keys'" />
       <PublicRoutes v-else-if="swarmId && route.name === 'routes'" :key="swarmId + ':' + route.fullPath" :swarm-id="swarmId" />
@@ -109,7 +112,7 @@ async function signOut() {
           Initialize or import the local Swarm cluster below to manage applications and public routes.
         </p>
       </section>
-      <LocalClusterPanel v-if="!remote && route.name !== 'remote' && route.name !== 'registries' && route.name !== 'backups' && route.name !== 'api-keys'" :hidden-panel="!!swarmId && route.name !== 'cluster'" v-show="!swarmId || route.name === 'cluster'" @cluster="cluster = $event" />
+      <LocalClusterPanel v-if="!remote && route.name !== 'remote' && route.name !== 'registries' && route.name !== 'github' && route.name !== 'backups' && route.name !== 'api-keys'" :hidden-panel="!!swarmId && route.name !== 'cluster'" v-show="!swarmId || route.name === 'cluster'" @cluster="cluster = $event" />
     </main>
   </div>
 </template>

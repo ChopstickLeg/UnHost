@@ -1401,9 +1401,13 @@ public sealed partial class SwarmApplications
                 : new Dictionary<string, DockerSecret>(StringComparer.Ordinal);
         }
 
-        if (maxVersion == 0)
+        var needsLegacyBaseline = maxVersion == 0 ||
+            !await deploymentStore.HasRealSnapshotAsync(swarm, application.Name, cancellation);
+
+        if (needsLegacyBaseline)
         {
-            // Seed a baseline working deployment for applications created before deployment tracking was enabled.
+            // Seed a baseline working deployment for applications created before deployment tracking was enabled
+            // (even if pre-deploy webhook build failures were previously recorded).
             var baselineSnapshot = DeploymentSnapshots.Capture(
                 preUpdateService.Spec,
                 secrets,
@@ -1429,7 +1433,7 @@ public sealed partial class SwarmApplications
                     IntentId = application.IntentId,
                     ServiceId = preUpdateService.Id,
                     ClusterId = clusterId,
-                    ConfigVersion = 1,
+                    ConfigVersion = maxVersion + 1,
                     Trigger = "baseline",
                     Image = baselineSnapshot.Image,
                     ImageDigest = DeploymentSnapshots.ExtractDigest(baselineSnapshot.Image),
@@ -1559,7 +1563,7 @@ public sealed partial class SwarmApplications
             BaselineUpdateStartedAt = baselineUpdateStartedAt,
             Status = "deploying",
             RecoveryStatus = "none",
-            Notes = notes,
+            Notes = AppendNote(notes, source?.Notes),
             CreatedAt = now
         };
 

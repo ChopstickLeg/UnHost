@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import ApplicationGitBuild from '../ApplicationGitBuild.vue'
 import ApplicationsPanel from '../ApplicationsPanel.vue'
+import { Select } from '@/components/ui/select'
 import type { Application } from '@/lib/applications'
 import type { LocalCluster } from '@/lib/cluster'
 import type { GitBuild, GitBuildSummary } from '@/lib/gitBuilds'
@@ -255,6 +256,7 @@ it('allows deploying a new application from a Git repository tab in Applications
   fetchMock.mockImplementation((input, init) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
     if (url === '/api/registries') return Promise.resolve(Response.json([registry]))
+    if (url === '/api/github/apps') return Promise.resolve(Response.json([]))
     if (url === '/api/builder') {
       return Promise.resolve(Response.json({ configured: true, reachable: true, mode: 'local-docker', engineVersion: '28.5.0', error: null }))
     }
@@ -290,10 +292,19 @@ it('allows deploying a new application from a Git repository tab in Applications
   await gitTab!.trigger('click')
   await flushPromises()
 
+  // GitHub App is now the default Git provider; switch to HTTPS URL for manual URL deploy test.
+  const manualTab = wrapper.findAll('[role="tab"]').find(t => t.text().includes('HTTPS URL'))
+  expect(manualTab).toBeDefined()
+  await manualTab!.trigger('click')
+  await flushPromises()
+
   await wrapper.get('#application-name').setValue('git-app')
   await wrapper.get('#application-git-url').setValue('https://github.com/org/git-app.git')
   await wrapper.get('#application-git-target').setValue('localhost:5000/org/git-app')
-  await wrapper.get('#application-registry').setValue('reg-1')
+  const regSelect = wrapper.findAllComponents(Select).find(c => c.props('id') === 'application-registry')!
+  regSelect.vm.$emit('update:modelValue', 'reg-1')
+  regSelect.vm.$emit('change', 'reg-1')
+  await flushPromises()
 
   await wrapper.get('form[aria-label="Deploy application"]').trigger('submit')
   await flushPromises()
@@ -405,4 +416,139 @@ it('recovers cleanly when an SSE build stream closes prematurely before done', a
   expect(wrapper.text()).toContain('succeeded')
   expect(wrapper.text()).toContain('sha256:444444444444')
   expect(wrapper.emitted('deployed')).toHaveLength(1)
+})
+
+it('links a GitHub App repository and enables auto-deploy on push to a selected branch', async () => {
+  fetchMock.mockImplementation((input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (url === '/api/builder') {
+      return Promise.resolve(Response.json({ configured: true, reachable: true, mode: 'local-docker', engineVersion: '28.5.0', error: null }))
+    }
+    if (url === '/api/github/apps') {
+      return Promise.resolve(Response.json([
+        {
+          id: 'gh-app-1',
+          gitHubAppId: 123,
+          name: 'unhost-prod',
+          slug: 'unhost-prod',
+          ownerLogin: 'acme',
+          ownerType: 'Organization',
+          htmlUrl: 'https://github.com/apps/unhost-prod',
+          installUrl: 'https://github.com/apps/unhost-prod/installations/new',
+          webhookUrl: 'https://unhost.example.com/api/webhooks/github/gh-app-1',
+          publicBaseUrl: 'https://unhost.example.com',
+          installations: [],
+          linkedApplicationCount: 0,
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+      ]))
+    }
+    if (url === '/api/github/apps/gh-app-1/repositories') {
+      return Promise.resolve(Response.json([
+        {
+          id: 900,
+          installationId: 77,
+          name: 'api',
+          fullName: 'acme/api',
+          private: true,
+          htmlUrl: 'https://github.com/acme/api',
+          cloneUrl: 'https://github.com/acme/api.git',
+          defaultBranch: 'main',
+          archived: false,
+          disabled: false,
+        },
+      ]))
+    }
+    if (url === '/api/github/apps/gh-app-1/branches?installationId=77&repository=acme%2Fapi') {
+      return Promise.resolve(Response.json([
+        { name: 'main', commitSha: '1111111111111111111111111111111111111111', protected: true },
+        { name: 'release', commitSha: '2222222222222222222222222222222222222222', protected: false },
+      ]))
+    }
+    if (url.startsWith('/api/github/apps/gh-app-1/dockerfiles?')) {
+      return Promise.resolve(Response.json({
+        dockerfiles: [
+          { path: 'Dockerfile', suggestedBuildContext: '.' },
+          { path: 'services/api/Dockerfile', suggestedBuildContext: 'services/api' },
+        ],
+        truncated: false,
+      }))
+    }
+    if (url === '/api/docker/service/svc-1/git-source?swarmId=swarm-1' && init?.method === 'PUT') {
+      return Promise.resolve(Response.json({
+        repositoryUrl: 'https://github.com/acme/api.git',
+        defaultRef: 'main',
+        dockerfilePath: 'Dockerfile',
+        buildContext: 'services/api',
+        targetRepository: 'localhost:5000/acme/api',
+        registryCredentialId: null,
+        hasGitCredentials: false,
+        gitUsername: null,
+        gitHubAppId: 'gh-app-1',
+        gitHubInstallationId: 77,
+        gitHubRepositoryId: 900,
+        gitHubRepositoryFullName: 'acme/api',
+        autoDeployEnabled: true,
+        autoDeployBranch: 'release',
+        createdAt: 1000,
+        updatedAt: 2000,
+      }))
+    }
+    if (url === '/api/docker/service/svc-1/builds?swarmId=swarm-1') {
+      return Promise.resolve(Response.json([]))
+    }
+    throw new Error(`Unexpected fetch: ${url}`)
+  })
+
+  const wrapper = mount(ApplicationGitBuild, {
+    props: { swarmId: 'swarm-1', application: { ...baseApp, gitSource: null }, registries: [registry] },
+    global: { stubs: { RouterLink: { template: '<a><slot /></a>' } } },
+  })
+  await flushPromises()
+
+  await wrapper.findAll('button').find(b => b.text().includes('Configure Git source'))!.trigger('click')
+  await flushPromises()
+
+  const githubTab = wrapper.findAll('[role="tab"]').find(t => t.text().includes('GitHub App'))!
+  await githubTab.trigger('click')
+  await flushPromises()
+
+  expect(wrapper.text()).toContain('Connected GitHub account')
+
+  const repoSelect = wrapper.findAllComponents(Select).find(c => c.props('id') === 'git-source-github-repo')!
+  repoSelect.vm.$emit('update:modelValue', '77:900')
+  repoSelect.vm.$emit('change', '77:900')
+  await flushPromises()
+
+  // Selecting a discovered nested Dockerfile auto-fills both Dockerfile path and build context!
+  const dockerfileSelect = wrapper.findAllComponents(Select).find(c => c.props('id') === 'git-source-dockerfile-select')!
+  dockerfileSelect.vm.$emit('change', 'services/api/Dockerfile')
+  await flushPromises()
+  expect((wrapper.get('#git-source-context').element as HTMLInputElement).value).toBe('services/api')
+
+  await wrapper.get('#git-source-target').setValue('localhost:5000/acme/api')
+  await wrapper.get('input[type="checkbox"]').setValue(true)
+  await flushPromises()
+  const branchSelect = wrapper.findAllComponents(Select).find(c => c.props('id') === 'git-source-autodeploy-branch')!
+  branchSelect.vm.$emit('update:modelValue', 'release')
+  branchSelect.vm.$emit('change', 'release')
+  await flushPromises()
+
+  await wrapper.get('form[aria-label="Configure Git source"]').trigger('submit')
+  await flushPromises()
+
+  const saveCall = fetchMock.mock.calls.find(
+    ([url, init]) => url === '/api/docker/service/svc-1/git-source?swarmId=swarm-1' && init?.method === 'PUT',
+  )
+  expect(saveCall).toBeDefined()
+  const body = JSON.parse(String(saveCall![1]!.body)) as Record<string, unknown>
+  expect(body.gitHubAppId).toBe('gh-app-1')
+  expect(body.gitHubInstallationId).toBe(77)
+  expect(body.gitHubRepositoryId).toBe(900)
+  expect(body.dockerfilePath).toBe('Dockerfile')
+  expect(body.buildContext).toBe('services/api')
+  expect(body.autoDeployEnabled).toBe(true)
+  expect(body.autoDeployBranch).toBe('release')
+  expect(wrapper.text()).toContain('Auto-deploy: release')
 })

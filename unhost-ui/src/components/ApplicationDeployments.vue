@@ -62,6 +62,7 @@ function triggerLabel(item: ApplicationDeployment) {
   switch (item.trigger) {
     case 'deploy': return 'Initial deploy'
     case 'git_deploy': return 'Git deploy'
+    case 'github_push': return 'GitHub push'
     case 'image_update': return 'Image update'
     case 'env_update': return 'Environment update'
     case 'secret_create': return 'Secret added'

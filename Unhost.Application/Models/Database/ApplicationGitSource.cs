@@ -12,6 +12,14 @@ public class ApplicationGitSource
     public string? RegistryCredentialId { get; set; }
     public string? GitUsername { get; set; }
     public string? EncryptedGitSecret { get; set; }
+    public string? GitHubAppId { get; set; }
+    public long? GitHubInstallationId { get; set; }
+    public long? GitHubRepositoryId { get; set; }
+    public string? GitHubRepositoryFullName { get; set; }
+    public bool AutoDeployEnabled { get; set; }
+    public string? AutoDeployBranch { get; set; }
+    public string? PendingWebhookPushJson { get; set; }
+    public long? LastAcceptedWebhookSequence { get; set; }
     public long CreatedAt { get; init; }
     public long UpdatedAt { get; set; }
 }

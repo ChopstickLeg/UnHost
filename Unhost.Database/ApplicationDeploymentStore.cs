@@ -137,6 +137,23 @@ public sealed class ApplicationDeploymentStore(UnhostDbContext context) : IAppli
         return latest;
     }
 
+    public Task<bool> HasRealSnapshotAsync(
+        string swarmId, string applicationName, CancellationToken cancellationToken)
+    {
+        var database = context;
+        var cluster = swarmId;
+        var appName = applicationName;
+        var cancellation = cancellationToken;
+        return database.ApplicationDeployments
+            .AsNoTracking()
+            .AnyAsync(
+                deployment =>
+                    deployment.SwarmId == cluster &&
+                    deployment.ApplicationName == appName &&
+                    deployment.SpecSnapshotJson != "{}",
+                cancellation);
+    }
+
     public Task<bool> HasActiveAsync(CancellationToken cancellationToken)
     {
         var database = context;
