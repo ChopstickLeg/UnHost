@@ -70,9 +70,9 @@ async function signOut() {
         >
           <BrandMark />
         </RouterLink>
-        <nav aria-label="Workspace" class="order-last flex w-full justify-between gap-2 lg:order-none lg:w-auto lg:gap-6">
+        <nav aria-label="Workspace" class="order-last flex w-full flex-wrap justify-between gap-x-4 gap-y-1 2xl:order-none 2xl:w-auto 2xl:flex-nowrap 2xl:gap-5">
           <RouterLink v-for="item in navigation" :key="item.name" :to="destination(item.name)"
-            class="flex h-12 items-center gap-2 border-b-2 text-xs font-medium hover:text-foreground sm:text-sm lg:h-16"
+            class="flex h-12 items-center gap-2 whitespace-nowrap border-b-2 text-xs font-medium hover:text-foreground sm:text-sm 2xl:h-16"
             :class="route.name === destination(item.name).name ? 'border-foreground' : 'border-transparent text-muted-foreground'">
             <component :is="item.icon" class="hidden size-4 sm:block" aria-hidden="true" />
             {{ item.label }}
