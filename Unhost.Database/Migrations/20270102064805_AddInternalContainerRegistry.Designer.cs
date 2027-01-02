@@ -980,6 +980,9 @@ partial class _20270102064805_AddInternalContainerRegistry
                     .IsRequired()
                     .HasColumnType("TEXT");
 
+                b.Property<string>("PreservedPreviousSpec")
+                    .HasColumnType("TEXT");
+
                 b.Property<string>("PreviousRegistryCredentialId")
                     .HasColumnType("TEXT");
 

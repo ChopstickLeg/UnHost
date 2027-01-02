@@ -305,7 +305,8 @@ public sealed partial class SwarmApplications
                 application.PendingRegistryCredentialId is not null ||
                 application.PendingUpdateVersion is not null ||
                 application.PendingExpectsRollout ||
-                application.PendingExpiresAt is not null)
+                application.PendingExpiresAt is not null ||
+                application.PreservedPreviousSpec is not null)
             {
                 var nextPrevious = willRollout && !string.Equals(oldCredentialId, nextCredentialId, StringComparison.Ordinal)
                     ? oldCredentialId
@@ -316,6 +317,7 @@ public sealed partial class SwarmApplications
                 application.PendingUpdateVersion = null;
                 application.PendingExpectsRollout = false;
                 application.PendingExpiresAt = null;
+                application.PreservedPreviousSpec = null;
                 await store.SaveAsync(CancellationToken.None);
                 if (nextPrevious is not null)
                     gate.MarkApplicationsDirty();
@@ -1052,7 +1054,8 @@ public sealed partial class SwarmApplications
                 application.PendingRegistryCredentialId is not null ||
                 application.PendingUpdateVersion is not null ||
                 application.PendingExpectsRollout ||
-                application.PendingExpiresAt is not null)
+                application.PendingExpiresAt is not null ||
+                application.PreservedPreviousSpec is not null)
             {
                 var nextPrevious = willRollout && !string.Equals(oldCredentialId, nextCredentialId, StringComparison.Ordinal)
                     ? oldCredentialId
@@ -1063,6 +1066,7 @@ public sealed partial class SwarmApplications
                 application.PendingUpdateVersion = null;
                 application.PendingExpectsRollout = false;
                 application.PendingExpiresAt = null;
+                application.PreservedPreviousSpec = null;
                 await store.SaveAsync(CancellationToken.None);
                 if (nextPrevious is not null)
                     gate.MarkApplicationsDirty();

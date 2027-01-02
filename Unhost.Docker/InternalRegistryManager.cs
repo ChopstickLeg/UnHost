@@ -142,8 +142,8 @@ public sealed class InternalRegistryManager(
 
             try
             {
-                await using var tar = BuildSingleFileTarArchive("etc/unhost-registry/htpasswd", Encoding.UTF8.GetBytes(htpasswdContent));
-                await docker.PutContainerArchiveAsync(containerId, "/", tar, cancellationToken);
+                await using var tar = BuildSingleFileTarArchive("unhost-registry/htpasswd", Encoding.UTF8.GetBytes(htpasswdContent));
+                await docker.PutContainerArchiveAsync(containerId, "/etc", tar, cancellationToken);
                 await docker.ConnectContainerToNetworkAsync(bridgeNetworkId, containerId, [RegistryAlias], cancellationToken);
                 await docker.StartContainerAsync(containerId, cancellationToken);
             }
@@ -162,8 +162,8 @@ public sealed class InternalRegistryManager(
             {
                 // Always reconcile htpasswd before starting an uninitialized or stopped container
                 // in case an earlier creation was interrupted before archive upload completed.
-                await using var tar = BuildSingleFileTarArchive("etc/unhost-registry/htpasswd", Encoding.UTF8.GetBytes(htpasswdContent));
-                await docker.PutContainerArchiveAsync(containerId, "/", tar, cancellationToken);
+                await using var tar = BuildSingleFileTarArchive("unhost-registry/htpasswd", Encoding.UTF8.GetBytes(htpasswdContent));
+                await docker.PutContainerArchiveAsync(containerId, "/etc", tar, cancellationToken);
                 await docker.StartContainerAsync(containerId, cancellationToken);
             }
         }
@@ -518,10 +518,10 @@ public sealed class InternalRegistryManager(
         for (var i = 0; i < segments.Length - 1; i++)
         {
             dirPath.Append(segments[i]).Append('/');
-            WriteTarHeader(ms, dirPath.ToString(), 0, mode: 0755, typeFlag: (byte)'5');
+            WriteTarHeader(ms, dirPath.ToString(), 0, mode: 0x1ED /* 0755 octal */, typeFlag: (byte)'5');
         }
 
-        WriteTarHeader(ms, relativePath.Trim('/'), content.Length, mode: 0644, typeFlag: (byte)'0');
+        WriteTarHeader(ms, relativePath.Trim('/'), content.Length, mode: 0x1A4 /* 0644 octal */, typeFlag: (byte)'0');
         ms.Write(content, 0, content.Length);
         var padding = (512 - (content.Length % 512)) % 512;
         if (padding > 0)

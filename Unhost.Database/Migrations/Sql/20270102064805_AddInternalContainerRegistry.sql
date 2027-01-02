@@ -1,5 +1,7 @@
 ﻿ALTER TABLE "ApplicationGitSources" ADD "UseInternalRegistry" INTEGER NOT NULL DEFAULT 0;
 
+ALTER TABLE "SwarmApplications" ADD "PreservedPreviousSpec" TEXT NULL;
+
 CREATE TABLE "InternalRegistrySettings" (
     "Id" INTEGER NOT NULL CONSTRAINT "PK_InternalRegistrySettings" PRIMARY KEY,
     "Enabled" INTEGER NOT NULL DEFAULT 1,

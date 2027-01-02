@@ -385,6 +385,8 @@ public sealed class InternalRegistryApiTests
         var finalBuild = await WaitForBuildTerminalAsync(client, $"/api/docker/git-builds/{build.Id}?swarmId=swarm-test");
         Assert.Equal("succeeded", finalBuild.Status);
         Assert.Equal(1, provisioner.EnsureCount);
+        Assert.NotNull(builder.LastBuildRegistryConfigHeader);
+        Assert.NotEmpty(builder.LastBuildRegistryConfigHeader!);
         Assert.NotNull(builder.LastPushAuthHeader);
         Assert.NotEmpty(builder.LastPushAuthHeader!);
         Assert.Equal("127.0.0.1:5050/unhost/swarm-test/hello-internal", builder.LastPushedRepository);
@@ -392,16 +394,63 @@ public sealed class InternalRegistryApiTests
         Assert.False(string.IsNullOrWhiteSpace(engine.DistributionRegistryAuth));
         Assert.False(string.IsNullOrWhiteSpace(engine.CreateRegistryAuth));
 
-        // Rotate credentials: proactively refreshes Swarm service X-Registry-Auth, AND subsequent
-        // restart passes the rotated X-Registry-Auth (not stale registryAuthFrom=spec).
+        // Deploy a second revision (v2) with a distinct digest so SwarmKit's PreviousSpec holds v1!
+        var v1Image = finalBuild.ImageReference!;
+        var v2Digest = "sha256:" + new string('9', 64);
+        builder.NextPushDigest = v2Digest;
+        engine.NextDistributionDigest = v2Digest;
+        using var rebuildResp = await client.PostAsJsonAsync(
+            "/api/docker/service/service-int-1/builds?swarmId=swarm-test", new { gitRef = "main" });
+        Assert.Equal(HttpStatusCode.Accepted, rebuildResp.StatusCode);
+        var rebuild = (await rebuildResp.Content.ReadFromJsonAsync<GitBuildResponse>(JsonOptions))!;
+        var finalRebuild = await WaitForBuildTerminalAsync(client, $"/api/docker/git-builds/{rebuild.Id}?swarmId=swarm-test");
+        Assert.Equal("succeeded", finalRebuild.Status);
+        Assert.EndsWith(v2Digest, finalRebuild.ImageReference!, StringComparison.Ordinal);
+
+        // Rotate credentials TWICE: proactively refreshes Swarm service X-Registry-Auth, AND preserves v1
+        // as the rollback target even though SwarmKit overwrites live PreviousSpec with v2 on each refresh!
         var initialAuth = engine.CreateRegistryAuth!;
-        using var rotateResp = await client.PostAsync("/api/registries/internal/rotate-credentials", null);
-        Assert.Equal(HttpStatusCode.OK, rotateResp.StatusCode);
+        using var rotateResp1 = await client.PostAsync("/api/registries/internal/rotate-credentials", null);
+        Assert.Equal(HttpStatusCode.OK, rotateResp1.StatusCode);
+        using var rotateResp2 = await client.PostAsync("/api/registries/internal/rotate-credentials", null);
+        Assert.Equal(HttpStatusCode.OK, rotateResp2.StatusCode);
         Assert.NotEmpty(engine.UpdateRequests);
         var proactiveRefresh = engine.UpdateRequests[^1];
         Assert.False(string.IsNullOrWhiteSpace(proactiveRefresh.RegistryAuth));
         Assert.NotEqual(initialAuth, proactiveRefresh.RegistryAuth);
         Assert.Null(proactiveRefresh.RegistryAuthFrom);
+
+        // Trigger rollback=previous AFTER the two credential rotations: MUST restore v1 (NOT v2!)
+        // with the freshly rotated X-Registry-Auth header!
+        engine.NextDistributionDigest = DockerApiTests.ImageDigest;
+        var currentVersion = engine.GetServiceVersion("service-int-1");
+        using var rollbackResp = await client.PostAsJsonAsync(
+            $"/api/docker/service/service-int-1/update?swarmId=swarm-test&version={currentVersion}&rollback=previous",
+            new { Name = "hello-internal" });
+        Assert.Equal(HttpStatusCode.OK, rollbackResp.StatusCode);
+        var rollbackUpdate = engine.UpdateRequests[^1];
+        Assert.Equal(proactiveRefresh.RegistryAuth, rollbackUpdate.RegistryAuth);
+        Assert.Null(rollbackUpdate.RegistryAuthFrom);
+        Assert.Equal(v1Image, rollbackUpdate.Image);
+
+        // Rotate again (now PreviousSpec is v2 and Spec is v1), then apply an env-var change:
+        // the env-var change MUST clear PreservedPreviousSpec so a subsequent rollback restores
+        // the immediate predecessor (v1 pre-env-change), NOT the older pre-rotation revision (v2)!
+        using var rotateResp3 = await client.PostAsync("/api/registries/internal/rotate-credentials", null);
+        Assert.Equal(HttpStatusCode.OK, rotateResp3.StatusCode);
+        var latestRefresh = engine.UpdateRequests[^1];
+        Assert.NotEqual(proactiveRefresh.RegistryAuth, latestRefresh.RegistryAuth);
+        var envVersion = engine.GetServiceVersion("service-int-1");
+        using var envResp = await client.PutAsJsonAsync(
+            $"/api/docker/service/service-int-1/env?swarmId=swarm-test&version={envVersion}",
+            new { variables = new[] { new { name = "APP_MODE", value = "staging" } } });
+        Assert.Equal(HttpStatusCode.OK, envResp.StatusCode);
+        var afterEnvVersion = engine.GetServiceVersion("service-int-1");
+        using var rollbackAfterEnvResp = await client.PostAsJsonAsync(
+            $"/api/docker/service/service-int-1/update?swarmId=swarm-test&version={afterEnvVersion}&rollback=previous",
+            new { Name = "hello-internal" });
+        Assert.Equal(HttpStatusCode.OK, rollbackAfterEnvResp.StatusCode);
+        Assert.Equal(v1Image, engine.UpdateRequests[^1].Image);
 
         using (var restartReq = new HttpRequestMessage(HttpMethod.Post, "/api/docker/service/service-int-1/restart?swarmId=swarm-test"))
         {
@@ -409,9 +458,8 @@ public sealed class InternalRegistryApiTests
             using var restartResp = await client.SendAsync(restartReq);
             Assert.Equal(HttpStatusCode.NoContent, restartResp.StatusCode);
         }
-        Assert.True(engine.UpdateRequests.Count >= 2);
         var restartUpdate = engine.UpdateRequests[^1];
-        Assert.Equal(proactiveRefresh.RegistryAuth, restartUpdate.RegistryAuth);
+        Assert.Equal(latestRefresh.RegistryAuth, restartUpdate.RegistryAuth);
         Assert.Null(restartUpdate.RegistryAuthFrom);
 
         // Persisted Git source marks UseInternalRegistry = true and exposes EffectiveTargetRepository.
@@ -689,14 +737,19 @@ public sealed class InternalRegistryApiTests
         public string Mode => "local-docker";
         public string? LastPushedRepository { get; private set; }
         public string? LastPushAuthHeader { get; private set; }
+        public string? LastBuildRegistryConfigHeader { get; private set; }
+        public string NextPushDigest { get; set; } = DockerApiTests.ImageDigest;
 
         public Task<BuilderStatusResponse> GetStatusAsync(CancellationToken cancellationToken) =>
             Task.FromResult(new BuilderStatusResponse(true, true, Mode, "28.5.0", null));
 
         public Task BuildImageAsync(
             Stream tarContext, string dockerfilePath, string imageTag, Dictionary<string, string>? labels,
-            string? registryConfigHeader, Func<string, Task> onLogLine, CancellationToken cancellationToken) =>
-            onLogLine($"Built {imageTag}");
+            string? registryConfigHeader, Func<string, Task> onLogLine, CancellationToken cancellationToken)
+        {
+            LastBuildRegistryConfigHeader = registryConfigHeader;
+            return onLogLine($"Built {imageTag}");
+        }
 
         public async Task<string> PushImageAsync(
             string repository, string tag, string? registryAuthHeader, Func<string, Task> onLogLine, CancellationToken cancellationToken)
@@ -704,7 +757,7 @@ public sealed class InternalRegistryApiTests
             LastPushedRepository = repository;
             LastPushAuthHeader = registryAuthHeader;
             await onLogLine($"Pushed {repository}:{tag}");
-            return DockerApiTests.ImageDigest;
+            return NextPushDigest;
         }
 
         public Task RemoveImageTagAsync(string imageTag, CancellationToken cancellationToken = default) =>
@@ -866,11 +919,14 @@ public sealed class InternalRegistryApiTests
         public string SocketPath { get; }
         public string? DistributionRegistryAuth { get; private set; }
         public string? CreateRegistryAuth { get; private set; }
+        public string NextDistributionDigest { get; set; } = DockerApiTests.ImageDigest;
         public bool SwarmLocked { get; set; }
-        public List<(string ServiceId, string? RegistryAuth, string? RegistryAuthFrom)> UpdateRequests { get; } = [];
+        public List<(string ServiceId, string? RegistryAuth, string? RegistryAuthFrom, string? Image)> UpdateRequests { get; } = [];
         private JsonElement? _createdServiceSpec;
         private readonly Dictionary<string, (ulong Version, JsonElement Spec, JsonElement? PreviousSpec)> _servicesById = new(StringComparer.Ordinal);
         private bool _ingressCreated;
+
+        public ulong GetServiceVersion(string serviceId) => _servicesById[serviceId].Version;
 
         public void SeedLiveServiceWithPreviousSpec(string serviceId, string name, string image, string previousImage)
         {
@@ -973,7 +1029,7 @@ public sealed class InternalRegistryApiTests
                 instance.DistributionRegistryAuth = req.Headers["X-Registry-Auth"].ToString();
                 return Results.Json(new
                 {
-                    Descriptor = new { digest = DockerApiTests.ImageDigest, mediaType = "application/vnd.oci.image.manifest.v1+json", size = 512 },
+                    Descriptor = new { digest = instance.NextDistributionDigest, mediaType = "application/vnd.oci.image.manifest.v1+json", size = 512 },
                     Platforms = new[] { new { architecture = "amd64", os = "linux" } }
                 }, DockerJson);
             });
@@ -1051,7 +1107,14 @@ public sealed class InternalRegistryApiTests
                 var cloned = doc.RootElement.Clone();
                 var auth = req.Headers.TryGetValue("X-Registry-Auth", out var authVal) ? authVal.ToString() : null;
                 var authFrom = req.Query.TryGetValue("registryAuthFrom", out var authFromVal) ? authFromVal.ToString() : null;
-                instance.UpdateRequests.Add((id, string.IsNullOrEmpty(auth) ? null : auth, string.IsNullOrEmpty(authFrom) ? null : authFrom));
+                string? updatedImage = null;
+                if (cloned.TryGetProperty("TaskTemplate", out var tt) &&
+                    tt.TryGetProperty("ContainerSpec", out var cs) &&
+                    cs.TryGetProperty("Image", out var img))
+                {
+                    updatedImage = img.GetString();
+                }
+                instance.UpdateRequests.Add((id, string.IsNullOrEmpty(auth) ? null : auth, string.IsNullOrEmpty(authFrom) ? null : authFrom, updatedImage));
                 instance._servicesById[id] = (existing.Version + 1, cloned, existing.Spec);
                 return Results.Json(new { Warnings = Array.Empty<string>() }, DockerJson);
             });

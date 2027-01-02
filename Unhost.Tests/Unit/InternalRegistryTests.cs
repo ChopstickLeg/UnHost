@@ -86,18 +86,19 @@ public sealed class InternalRegistryTests
     public void BuildSingleFileTarArchive_CreatesValidUstarArchiveWithDirectoryAndFile()
     {
         var payload = Encoding.UTF8.GetBytes("unhost:$2b$10$examplehash\n");
-        using var stream = InternalRegistryManager.BuildSingleFileTarArchive("etc/unhost-registry/htpasswd", payload);
+        using var stream = InternalRegistryManager.BuildSingleFileTarArchive("unhost-registry/htpasswd", payload);
         var bytes = stream.ToArray();
 
-        // Expected: 512 (etc/) + 512 (etc/unhost-registry/) + 512 (file header) + 512 (padded data) + 1024 (EOF)
-        Assert.Equal(3072, bytes.Length);
-        Assert.Equal("etc/", ReadTarName(bytes, 0));
+        // Expected: 512 (unhost-registry/) + 512 (file header) + 512 (padded data) + 1024 (EOF)
+        // Must NOT contain an "etc/" entry so extracting at "/etc" never modifies /etc permissions.
+        Assert.Equal(2560, bytes.Length);
+        Assert.Equal("unhost-registry/", ReadTarField(bytes, 0, 100));
+        Assert.Equal("0000755", ReadTarField(bytes, 100, 8));
         Assert.Equal((byte)'5', bytes[156]);
-        Assert.Equal("etc/unhost-registry/", ReadTarName(bytes, 512));
-        Assert.Equal((byte)'5', bytes[512 + 156]);
-        Assert.Equal("etc/unhost-registry/htpasswd", ReadTarName(bytes, 1024));
-        Assert.Equal((byte)'0', bytes[1024 + 156]);
-        Assert.Equal(payload, bytes[1536..(1536 + payload.Length)]);
+        Assert.Equal("unhost-registry/htpasswd", ReadTarField(bytes, 512, 100));
+        Assert.Equal("0000644", ReadTarField(bytes, 512 + 100, 8));
+        Assert.Equal((byte)'0', bytes[512 + 156]);
+        Assert.Equal(payload, bytes[1024..(1024 + payload.Length)]);
     }
 
     [Fact]
@@ -133,10 +134,10 @@ public sealed class InternalRegistryTests
         Assert.True(coordinator.HasActivePushes);
     }
 
-    private static string ReadTarName(byte[] archive, int offset)
+    private static string ReadTarField(byte[] archive, int offset, int maxLen)
     {
-        var end = Array.IndexOf(archive, (byte)0, offset, 100);
-        var len = end < 0 ? 100 : end - offset;
+        var end = Array.IndexOf(archive, (byte)0, offset, maxLen);
+        var len = end < 0 ? maxLen : end - offset;
         return Encoding.UTF8.GetString(archive, offset, len);
     }
 }

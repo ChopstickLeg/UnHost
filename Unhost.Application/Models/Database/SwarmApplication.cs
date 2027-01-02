@@ -7,6 +7,7 @@ public class SwarmApplication
     public required string IntentId { get; init; }
     public required string RequestHash { get; init; }
     public required string PinnedSpec { get; set; }
+    public string? PreservedPreviousSpec { get; set; }
     public string? ServiceId { get; set; }
     public bool Removing { get; set; }
     public string? RegistryCredentialId { get; set; }

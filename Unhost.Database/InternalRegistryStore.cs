@@ -40,7 +40,14 @@ public sealed class InternalRegistryStore(UnhostDbContext context) : IInternalRe
             .AsNoTracking()
             .Where(a => !a.Removing)
             .ToArrayAsync(cancellation);
-        return apps.Select(a => a.PinnedSpec).ToArray();
+        var specs = new List<string>(apps.Length * 2);
+        foreach (var app in apps)
+        {
+            specs.Add(app.PinnedSpec);
+            if (!string.IsNullOrWhiteSpace(app.PreservedPreviousSpec))
+                specs.Add(app.PreservedPreviousSpec);
+        }
+        return specs.ToArray();
     }
 
     public async Task<InternalRegistryDeploymentDigestRecord[]> ListAllDeploymentImagesAsync(CancellationToken cancellationToken)

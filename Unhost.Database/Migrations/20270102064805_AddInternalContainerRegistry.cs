@@ -17,6 +17,12 @@ public partial class _20270102064805_AddInternalContainerRegistry : Migration
             nullable: false,
             defaultValue: false);
 
+        migrationBuilder.AddColumn<string>(
+            name: "PreservedPreviousSpec",
+            table: "SwarmApplications",
+            type: "TEXT",
+            nullable: true);
+
         migrationBuilder.CreateTable(
             name: "InternalRegistrySettings",
             columns: table => new
@@ -54,6 +60,10 @@ public partial class _20270102064805_AddInternalContainerRegistry : Migration
     {
         migrationBuilder.DropTable(
             name: "InternalRegistrySettings");
+
+        migrationBuilder.DropColumn(
+            name: "PreservedPreviousSpec",
+            table: "SwarmApplications");
 
         migrationBuilder.DropColumn(
             name: "UseInternalRegistry",

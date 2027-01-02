@@ -568,42 +568,7 @@ public sealed class GitBuildCoordinator : IDisposable
             await AppendRedactedLogAsync("build", $"Preparing build context '{plan.BuildContext}' with Dockerfile '{plan.DockerfilePath}'...");
             await PersistSnapshotBestEffortAsync(run);
 
-            using (var buildCts = CancellationTokenSource.CreateLinkedTokenSource(run.Token))
-            {
-                buildCts.CancelAfter(_timeouts.EffectiveBuildTimeout);
-                await BuildContextArchiver.CreateTarArchiveAsync(
-                    repoDir,
-                    plan.BuildContext,
-                    plan.DockerfilePath,
-                    tarPath,
-                    buildCts.Token);
-
-                await AppendRedactedLogAsync("build", $"Building image {ephemeralBuildTag} on configured builder ({_builder.Mode})...");
-                var labels = new Dictionary<string, string>(StringComparer.Ordinal)
-                {
-                    ["unhost.build.id"] = plan.BuildId,
-                    ["unhost.git.commit"] = resolvedCommit,
-                    ["unhost.application"] = plan.ApplicationName
-                };
-
-                await using var tarStream = new FileStream(
-                    tarPath, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 64 * 1024, useAsync: true);
-                await _builder.BuildImageAsync(
-                    tarStream,
-                    plan.DockerfilePath,
-                    ephemeralBuildTag,
-                    labels,
-                    plan.RegistryAuth.BuildRegistryConfigHeader,
-                    line => AppendRedactedLogAsync("build", line),
-                    buildCts.Token);
-            }
-
-            // Stage 3: Push
-            currentStage = "push";
-            run.TransitionStage("running", "push");
-
             var isInternalPush = plan.UseInternalRegistry || plan.RegistryAuth.IsManagedInternalRegistry;
-
             IDisposable? internalPushLease = null;
             IDisposable? inFlightDigestLease = null;
             string pushedDigest;
@@ -611,11 +576,19 @@ public sealed class GitBuildCoordinator : IDisposable
             string deployedServiceId;
             try
             {
-                using (var pushCts = CancellationTokenSource.CreateLinkedTokenSource(run.Token))
+                var buildRegistryConfigHeader = plan.RegistryAuth.BuildRegistryConfigHeader;
+                var pushAuthHeader = plan.RegistryAuth.PushAuthHeader;
+                InternalRegistryCoordinator? internalCoordinator = null;
+
+                using (var buildCts = CancellationTokenSource.CreateLinkedTokenSource(run.Token))
                 {
-                    pushCts.CancelAfter(_timeouts.EffectivePushTimeout);
-                    var pushAuthHeader = plan.RegistryAuth.PushAuthHeader;
-                    InternalRegistryCoordinator? internalCoordinator = null;
+                    buildCts.CancelAfter(_timeouts.EffectiveBuildTimeout);
+                    await BuildContextArchiver.CreateTarArchiveAsync(
+                        repoDir,
+                        plan.BuildContext,
+                        plan.DockerfilePath,
+                        tarPath,
+                        buildCts.Token);
 
                     if (isInternalPush)
                     {
@@ -623,17 +596,17 @@ public sealed class GitBuildCoordinator : IDisposable
                         var internalRegistry = registryScope.ServiceProvider.GetService<InternalRegistryService>();
                         internalCoordinator = registryScope.ServiceProvider.GetService<InternalRegistryCoordinator>();
 
-                        // Acquire push lease BEFORE ensuring readiness so credential rotation or GC
-                        // cannot race with push credential resolution or blob upload.
+                        // Acquire push lease BEFORE BuildImageAsync so credential rotation or GC cannot
+                        // invalidate internal base-image pulls during build, push, or deployment submission.
                         if (internalCoordinator is not null)
                         {
-                            internalPushLease = await internalCoordinator.AcquirePushLeaseAsync(pushCts.Token);
+                            internalPushLease = await internalCoordinator.AcquirePushLeaseAsync(buildCts.Token);
                         }
 
                         if (internalRegistry is not null)
                         {
-                            await AppendRedactedLogAsync("push", "Ensuring UnHost internal container registry is running...");
-                            var ready = await internalRegistry.EnsureReadyAsync(pushCts.Token);
+                            await AppendRedactedLogAsync("build", "Ensuring UnHost internal container registry is running...");
+                            var ready = await internalRegistry.EnsureReadyAsync(buildCts.Token);
                             redactor.AddBasicCredentials(ready.Username, ready.Password);
 
                             if (!InternalRegistryNaming.MatchesInternalRegistry(
@@ -644,17 +617,54 @@ public sealed class GitBuildCoordinator : IDisposable
                                     $"The UnHost internal container registry endpoint changed to '{ready.EffectiveHost}' while this build was running. Retry the build to push to the current endpoint.");
                             }
 
-                            // Refresh push auth header under the lease so a credential rotation
-                            // that happened while the build was queued/cloning/building still succeeds.
+                            // Refresh BOTH build-stage (base image pull) and push-stage auth headers under
+                            // the lease so a rotation while queued or cloning never breaks either stage.
                             var imageHost = RegistryAddress.ImageRegistryHost(plan.TargetRepository);
-                            var refreshedHeader = new DockerRegistryAuthConfig(
+                            var dockerServer = RegistryAddress.ToDockerServerAddress(imageHost);
+                            var refreshedConfig = new DockerRegistryAuthConfig(
                                 ready.Username,
                                 ready.Password,
-                                RegistryAddress.ToDockerServerAddress(imageHost)).EncodeHeader();
-                            redactor.AddEncodedHeader(refreshedHeader);
-                            pushAuthHeader = refreshedHeader;
+                                dockerServer);
+                            var refreshedPushHeader = refreshedConfig.EncodeHeader();
+                            var refreshedBuildConfigHeader = DockerRegistryAuthConfig.EncodeRegistryConfigHeader(
+                                new Dictionary<string, DockerRegistryAuthConfig>(StringComparer.Ordinal)
+                                {
+                                    [dockerServer] = refreshedConfig
+                                });
+                            redactor.AddEncodedHeader(refreshedPushHeader);
+                            redactor.AddEncodedHeader(refreshedBuildConfigHeader);
+                            pushAuthHeader = refreshedPushHeader;
+                            buildRegistryConfigHeader = refreshedBuildConfigHeader;
                         }
                     }
+
+                    await AppendRedactedLogAsync("build", $"Building image {ephemeralBuildTag} on configured builder ({_builder.Mode})...");
+                    var labels = new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["unhost.build.id"] = plan.BuildId,
+                        ["unhost.git.commit"] = resolvedCommit,
+                        ["unhost.application"] = plan.ApplicationName
+                    };
+
+                    await using var tarStream = new FileStream(
+                        tarPath, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 64 * 1024, useAsync: true);
+                    await _builder.BuildImageAsync(
+                        tarStream,
+                        plan.DockerfilePath,
+                        ephemeralBuildTag,
+                        labels,
+                        buildRegistryConfigHeader,
+                        line => AppendRedactedLogAsync("build", line),
+                        buildCts.Token);
+                }
+
+                // Stage 3: Push
+                currentStage = "push";
+                run.TransitionStage("running", "push");
+
+                using (var pushCts = CancellationTokenSource.CreateLinkedTokenSource(run.Token))
+                {
+                    pushCts.CancelAfter(_timeouts.EffectivePushTimeout);
 
                     await AppendRedactedLogAsync("push", $"Pushing {ephemeralBuildTag} to registry...");
                     await PersistSnapshotBestEffortAsync(run);

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Unhost.API.Agents;
 using Unhost.Application;
 using Unhost.Application.Models.DTO.Response;
@@ -28,7 +29,9 @@ internal sealed class AgentInternalRegistryAccessProvider(
     IAgentEnrollmentStore enrollmentStore,
     AgentSessionRegistry sessions,
     DockerService localDocker,
-    ILocalSwarmStore localSwarmStore) : IInternalRegistryAgentAccessProvider
+    ILocalSwarmStore localSwarmStore,
+    ISwarmApplicationStore applicationStore,
+    ApplicationMutationGate mutationGate) : IInternalRegistryAgentAccessProvider
 {
     public async Task<InternalRegistryAgentAccessResponse[]> ListAgentAccessAsync(
         int localPort,
@@ -173,7 +176,7 @@ internal sealed class AgentInternalRegistryAccessProvider(
 
         var hasLocalSwarm = await localSwarmStore.AnyLocalAsync(cancellationToken);
         if (!await RefreshDockerClusterServicesAuthAsync(
-            localDocker, expectActiveSwarm: hasLocalSwarm, localPort, publicHostname, encodedAuthHeader, cancellationToken))
+            localDocker, expectActiveSwarm: hasLocalSwarm, localPort, publicHostname, encodedAuthHeader, applicationStore, mutationGate, cancellationToken))
         {
             unrefreshed.Add("local");
         }
@@ -201,7 +204,7 @@ internal sealed class AgentInternalRegistryAccessProvider(
             }
 
             if (!await RefreshDockerClusterServicesAuthAsync(
-                session.Docker, expectActiveSwarm: true, localPort, publicHostname, encodedAuthHeader, cancellationToken))
+                session.Docker, expectActiveSwarm: true, localPort, publicHostname, encodedAuthHeader, applicationStore, mutationGate, cancellationToken))
             {
                 unrefreshed.Add(string.IsNullOrWhiteSpace(session.Hostname) ? displayName : session.Hostname);
             }
@@ -213,7 +216,7 @@ internal sealed class AgentInternalRegistryAccessProvider(
                 continue;
 
             if (!await RefreshDockerClusterServicesAuthAsync(
-                session.Docker, expectActiveSwarm: true, localPort, publicHostname, encodedAuthHeader, cancellationToken))
+                session.Docker, expectActiveSwarm: true, localPort, publicHostname, encodedAuthHeader, applicationStore, mutationGate, cancellationToken))
             {
                 unrefreshed.Add(string.IsNullOrWhiteSpace(session.Hostname) ? session.ClusterId : session.Hostname);
             }
@@ -297,6 +300,8 @@ internal sealed class AgentInternalRegistryAccessProvider(
         int localPort,
         string? publicHostname,
         string encodedAuthHeader,
+        ISwarmApplicationStore applicationStore,
+        ApplicationMutationGate mutationGate,
         CancellationToken cancellationToken)
     {
         try
@@ -313,22 +318,62 @@ internal sealed class AgentInternalRegistryAccessProvider(
                     continue;
                 }
 
-                var image = svc.Spec.TaskTemplate?.ContainerSpec?.Image;
-                if (!InternalRegistryNaming.MatchesInternalRegistry(image, localPort, publicHostname))
+                var initialImage = svc.Spec.TaskTemplate?.ContainerSpec?.Image;
+                if (!InternalRegistryNaming.MatchesInternalRegistry(initialImage, localPort, publicHostname))
                     continue;
 
+                var swarmId = svc.Spec.Labels.GetValueOrDefault("unhost.swarm");
+                var swarmGate = !string.IsNullOrWhiteSpace(swarmId) ? mutationGate.ForSwarm(swarmId) : null;
+                var gateHeld = false;
                 try
                 {
+                    if (swarmGate is not null)
+                    {
+                        await swarmGate.WaitAsync(timeout.Token);
+                        gateHeld = true;
+                    }
+
+                    // Re-inspect under the per-swarm mutation gate so concurrent service updates cannot
+                    // interleave with credential refresh or leave a stale preserved PreviousSpec.
+                    var live = await docker.InspectIfPresentAsync(svc.Id, timeout.Token);
+                    if (live?.Version is null ||
+                        live.Spec.Labels?.ContainsKey("unhost.application") != true)
+                    {
+                        continue;
+                    }
+
+                    var liveImage = live.Spec.TaskTemplate?.ContainerSpec?.Image;
+                    if (!InternalRegistryNaming.MatchesInternalRegistry(liveImage, localPort, publicHostname))
+                        continue;
+
                     // Re-submit the unchanged Spec with the fresh X-Registry-Auth header so SwarmKit
                     // persists updated pull credentials in Raft without restarting healthy tasks.
                     await docker.UpdateServiceAsync(
-                        svc.Id,
-                        svc.Version.Index,
-                        svc.Spec,
+                        live.Id,
+                        live.Version.Index,
+                        live.Spec,
                         registryAuthFrom: null,
                         rollback: null,
                         registryAuth: encodedAuthHeader,
                         cancellationToken: timeout.Token);
+
+                    // SwarmKit unconditionally overwrites PreviousSpec with the current Spec on any
+                    // non-rollback UpdateService call. Now that the update succeeded under swarmGate,
+                    // durably preserve the real PreviousSpec (without clobbering an earlier preserved
+                    // target across consecutive rotations) so rollback still restores the prior revision.
+                    if (live.PreviousSpec is not null &&
+                        !string.IsNullOrWhiteSpace(swarmId) &&
+                        !string.IsNullOrWhiteSpace(live.Spec.Name))
+                    {
+                        var app = await applicationStore.FindAsync(swarmId, live.Spec.Name, CancellationToken.None);
+                        if (app is not null)
+                            app = await applicationStore.ReloadAsync(app, CancellationToken.None);
+                        if (app is not null && string.IsNullOrWhiteSpace(app.PreservedPreviousSpec))
+                        {
+                            app.PreservedPreviousSpec = SwarmApplications.SerializeServiceSpec(live.PreviousSpec);
+                            await applicationStore.SaveAsync(CancellationToken.None);
+                        }
+                    }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -337,6 +382,11 @@ internal sealed class AgentInternalRegistryAccessProvider(
                 catch
                 {
                     allSucceeded = false;
+                }
+                finally
+                {
+                    if (gateHeld)
+                        swarmGate!.Release();
                 }
             }
             return allSucceeded;
