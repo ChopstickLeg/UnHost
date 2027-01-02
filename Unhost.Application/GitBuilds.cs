@@ -1127,9 +1127,9 @@ public sealed partial class GitBuilds(
             return (effective, true);
         }
 
-        var isInternal = internalRegistry is not null &&
-            await internalRegistry.IsInternalRegistryImageAsync(source.TargetRepository, cancellationToken);
-        return (source.TargetRepository, isInternal);
+        // Preserve explicit repository overrides (even when pointing at a custom path on the internal
+        // registry host); internal auth and lease handling are driven by RegistryAuth.IsManagedInternalRegistry.
+        return (source.TargetRepository, false);
     }
 
     private static (bool Enabled, string? Branch) ValidateAutoDeployConfig(

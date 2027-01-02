@@ -471,6 +471,32 @@ public sealed class InternalRegistryApiTests
         Assert.Equal("127.0.0.1:5050/unhost/swarm-test/hello-internal", source.EffectiveTargetRepository);
         Assert.Null(source.RegistryCredentialId);
 
+        // Explicit custom repository path on the internal registry host MUST remain preserved
+        // across rebuilds (not overwritten back to UseInternalRegistry=true / empty TargetRepository)!
+        builder.NextPushDigest = DockerApiTests.ImageDigest;
+        engine.NextDistributionDigest = DockerApiTests.ImageDigest;
+        using var customInternalResp = await client.PutAsJsonAsync("/api/docker/service/service-int-1/git-source?swarmId=swarm-test", new
+        {
+            repositoryUrl = "https://github.com/org/demo.git",
+            defaultRef = "main",
+            dockerfilePath = "Dockerfile",
+            buildContext = ".",
+            targetRepository = "127.0.0.1:5050/custom/team-app"
+        });
+        Assert.Equal(HttpStatusCode.OK, customInternalResp.StatusCode);
+        using var customRebuildResp = await client.PostAsJsonAsync(
+            "/api/docker/service/service-int-1/builds?swarmId=swarm-test", new { gitRef = "main" });
+        Assert.Equal(HttpStatusCode.Accepted, customRebuildResp.StatusCode);
+        var customRebuild = (await customRebuildResp.Content.ReadFromJsonAsync<GitBuildResponse>(JsonOptions))!;
+        var customFinal = await WaitForBuildTerminalAsync(client, $"/api/docker/git-builds/{customRebuild.Id}?swarmId=swarm-test");
+        Assert.Equal("succeeded", customFinal.Status);
+        Assert.Equal("127.0.0.1:5050/custom/team-app", builder.LastPushedRepository);
+        var afterCustomSource = await client.GetFromJsonAsync<ApplicationGitSourceResponse>(
+            "/api/docker/service/service-int-1/git-source?swarmId=swarm-test", JsonOptions);
+        Assert.NotNull(afterCustomSource);
+        Assert.False(afterCustomSource!.UseInternalRegistry);
+        Assert.Equal("127.0.0.1:5050/custom/team-app", afterCustomSource.TargetRepository);
+
         // Updating Git source to an external target repository switches off UseInternalRegistry.
         using var overrideResp = await client.PutAsJsonAsync("/api/docker/service/service-int-1/git-source?swarmId=swarm-test", new
         {
