@@ -124,6 +124,11 @@ Local and remote Swarm endpoints are collapsed into single tools with an optiona
 | `create_registry` | `write` | Validates and saves a new container registry credential. |
 | `update_registry` | `write` | Updates a saved container registry credential. |
 | `remove_registry` | `write` | Removes an unused registry credential. |
+| `get_internal_registry` | `read` | Inspects the UnHost-managed internal container registry status, storage usage, and agent access. |
+| `configure_internal_registry` | `write` | Updates internal container registry settings (enable/disable, port, optional HTTPS domain, retention, GC schedule). |
+| `provision_internal_registry` | `write` | Provisions, starts, or repairs the UnHost-managed internal container registry container and Caddy route. |
+| `run_internal_registry_gc` | `write` | Prunes expired unreferenced manifests (protecting active and rollback digests) and runs garbage collection. |
+| `rotate_internal_registry_credentials` | `write` | Rotates internal registry credentials and reloads registry authentication. |
 
 ### Control-Plane Backups (`Unhost.API/Mcp/BackupMcpTools.cs`)
 

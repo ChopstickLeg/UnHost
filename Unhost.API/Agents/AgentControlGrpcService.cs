@@ -1,7 +1,9 @@
+using System.Buffers;
 using Google.Protobuf;
 using Grpc.Core;
 using Unhost.Agent.V1;
 using Unhost.Application;
+using Unhost.Registry;
 
 namespace Unhost.API.Agents;
 
@@ -255,6 +257,158 @@ public sealed class AgentControlGrpcService(
             logger.LogInformation("Remote agent disconnected for cluster {ClusterId}.", clusterId);
         }
     }
+
+    public override async Task ProxyRegistry(
+        RegistryProxyRequest request,
+        IServerStreamWriter<RegistryProxyChunk> responseStream,
+        ServerCallContext context)
+    {
+        var clientCert = context.GetHttpContext().Connection.ClientCertificate;
+        if (!ca.ValidateClientCertificate(clientCert, out var clusterId, out _, out var error))
+        {
+            throw new RpcException(new Status(StatusCode.Unauthenticated, error ?? "Invalid client certificate."));
+        }
+
+        using var scope = scopeFactory.CreateScope();
+        var enrollmentStore = scope.ServiceProvider.GetRequiredService<IAgentEnrollmentStore>();
+        if (!await enrollmentStore.IsActiveCertificateAsync(clusterId, clientCert!.SerialNumber, context.CancellationToken))
+        {
+            throw new RpcException(new Status(StatusCode.PermissionDenied, "Agent certificate is not active or has been revoked."));
+        }
+
+        var method = request.Method?.Trim().ToUpperInvariant() ?? string.Empty;
+        if (method is not ("GET" or "HEAD"))
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "Only GET and HEAD methods are permitted on the internal registry pull tunnel."));
+        }
+
+        if (!InternalRegistryClient.IsSafeV2Path(request.PathAndQuery))
+        {
+            throw new RpcException(new Status(StatusCode.InvalidArgument, "Invalid OCI Distribution /v2/ path."));
+        }
+
+        var internalRegistry = scope.ServiceProvider.GetService<InternalRegistryService>();
+        if (internalRegistry is null)
+        {
+            throw new RpcException(new Status(StatusCode.Unavailable, "Internal container registry service is not configured."));
+        }
+
+        var proxyGate = sessions.GetRegistryProxyGate(clusterId);
+        if (!await proxyGate.WaitAsync(TimeSpan.FromSeconds(5), context.CancellationToken))
+        {
+            throw new RpcException(new Status(StatusCode.ResourceExhausted, "Too many concurrent internal registry pull streams for this agent."));
+        }
+
+        try
+        {
+            HttpResponseMessage upstream;
+            try
+            {
+                var headers = new Dictionary<string, string>(request.Headers, StringComparer.OrdinalIgnoreCase);
+                upstream = await internalRegistry.OpenProxyReadStreamAsync(
+                    method, request.PathAndQuery, headers, context.CancellationToken);
+            }
+            catch (ApplicationProblem ex)
+            {
+                var statusCode = ex.StatusCode == 400 ? StatusCode.InvalidArgument : StatusCode.Unavailable;
+                throw new RpcException(new Status(statusCode, ex.Message));
+            }
+            catch (HttpRequestException ex)
+            {
+                throw new RpcException(new Status(StatusCode.Unavailable, $"Internal registry upstream error: {ex.Message}"));
+            }
+
+            using (upstream)
+            {
+                var firstChunk = new RegistryProxyChunk
+                {
+                    StatusCode = (int)upstream.StatusCode,
+                    ContentLength = upstream.Content.Headers.ContentLength ?? -1
+                };
+
+                CopyProxyResponseHeaders(upstream, firstChunk);
+
+                if (method == "HEAD")
+                {
+                    await responseStream.WriteAsync(firstChunk, context.CancellationToken);
+                    return;
+                }
+
+                await using var bodyStream = await upstream.Content.ReadAsStreamAsync(context.CancellationToken);
+                var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+                try
+                {
+                    var firstSent = false;
+                    while (true)
+                    {
+                        int read;
+                        using (var readTimeout = CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken))
+                        {
+                            readTimeout.CancelAfter(TimeSpan.FromSeconds(60));
+                            read = await bodyStream.ReadAsync(buffer.AsMemory(0, buffer.Length), readTimeout.Token);
+                        }
+
+                        if (read == 0)
+                        {
+                            if (!firstSent)
+                            {
+                                await responseStream.WriteAsync(firstChunk, context.CancellationToken);
+                            }
+                            break;
+                        }
+
+                        if (!firstSent)
+                        {
+                            firstChunk.Data = ByteString.CopyFrom(buffer, 0, read);
+                            await responseStream.WriteAsync(firstChunk, context.CancellationToken);
+                            firstSent = true;
+                        }
+                        else
+                        {
+                            await responseStream.WriteAsync(new RegistryProxyChunk
+                            {
+                                Data = ByteString.CopyFrom(buffer, 0, read)
+                            }, context.CancellationToken);
+                        }
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }
+            }
+        }
+        finally
+        {
+            proxyGate.Release();
+        }
+    }
+
+    private static void CopyProxyResponseHeaders(HttpResponseMessage upstream, RegistryProxyChunk chunk)
+    {
+        foreach (var header in upstream.Headers)
+        {
+            if (IsAllowedProxyResponseHeader(header.Key))
+                chunk.Headers[header.Key] = string.Join(", ", header.Value);
+        }
+
+        foreach (var header in upstream.Content.Headers)
+        {
+            if (IsAllowedProxyResponseHeader(header.Key))
+                chunk.Headers[header.Key] = string.Join(", ", header.Value);
+        }
+    }
+
+    private static bool IsAllowedProxyResponseHeader(string name) =>
+        name.Equals("Content-Type", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("Docker-Content-Digest", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("Docker-Distribution-Api-Version", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("WWW-Authenticate", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("ETag", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("Accept-Ranges", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("Content-Range", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("Cache-Control", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("Location", StringComparison.OrdinalIgnoreCase);
 
     private async Task SyncSessionOnConnectAsync(
         AgentPkiCoordinator coordinator,

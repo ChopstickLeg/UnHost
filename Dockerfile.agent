@@ -15,4 +15,7 @@ COPY --from=build /publish/ /app/
 RUN mkdir -p /data && chown "$APP_UID" /data
 USER $APP_UID
 
+ENV UNHOST_REGISTRY_PROXY_LISTEN=0.0.0.0:5050
+EXPOSE 5050
+
 ENTRYPOINT ["/app/Unhost.Agent"]

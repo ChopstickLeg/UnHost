@@ -31,9 +31,31 @@ namespace Unhost.Docker.Models;
 [JsonSerializable(typeof(DockerSecret[]))]
 [JsonSerializable(typeof(DockerSecretCreateRequest))]
 [JsonSerializable(typeof(DockerSecretCreateResponse))]
+[JsonSerializable(typeof(DockerContainerCreateRequest))]
+[JsonSerializable(typeof(DockerContainerHostConfig))]
+[JsonSerializable(typeof(DockerPortBinding))]
+[JsonSerializable(typeof(DockerPortBinding[]))]
+[JsonSerializable(typeof(Dictionary<string, DockerPortBinding[]>))]
+[JsonSerializable(typeof(Dictionary<string, DockerEmptyObject>))]
+[JsonSerializable(typeof(DockerEmptyObject))]
+[JsonSerializable(typeof(DockerContainerRestartPolicy))]
+[JsonSerializable(typeof(DockerContainerCreateResponse))]
+[JsonSerializable(typeof(DockerContainerInspectResponse))]
+[JsonSerializable(typeof(DockerContainerState))]
+[JsonSerializable(typeof(DockerContainerConfig))]
+[JsonSerializable(typeof(DockerContainerNetworkSettings))]
+[JsonSerializable(typeof(DockerContainerNetworkEndpoint))]
+[JsonSerializable(typeof(Dictionary<string, DockerContainerNetworkEndpoint>))]
+[JsonSerializable(typeof(DockerNetworkConnectRequest))]
+[JsonSerializable(typeof(DockerEndpointSettings))]
+[JsonSerializable(typeof(DockerNetworkDisconnectRequest))]
+[JsonSerializable(typeof(DockerExecCreateRequest))]
+[JsonSerializable(typeof(DockerExecCreateResponse))]
+[JsonSerializable(typeof(DockerExecStartRequest))]
+[JsonSerializable(typeof(DockerExecInspectResponse))]
 [JsonSerializable(typeof(string))]
 internal sealed partial class DockerJsonContext : JsonSerializerContext;
 
-internal sealed record DockerNetwork(string Id, string Name, string Driver, string Scope, Dictionary<string, string>? Labels);
-internal sealed record DockerNetworkCreateRequest(string Name, string Driver, string Scope, Dictionary<string, string> Labels);
+internal sealed record DockerNetwork(string Id, string Name, string Driver, string Scope, Dictionary<string, string>? Labels, bool? Attachable = null);
+internal sealed record DockerNetworkCreateRequest(string Name, string Driver, string Scope, Dictionary<string, string> Labels, bool? Attachable = null);
 internal sealed record DockerNetworkCreateResponse(string Id);

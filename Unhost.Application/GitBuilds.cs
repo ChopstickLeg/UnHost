@@ -6,6 +6,7 @@ using Unhost.Application.Models.DTO.Response;
 using Unhost.Git;
 using Unhost.GitHub;
 using Unhost.GitHub.Models;
+using Unhost.Registry;
 
 namespace Unhost.Application;
 
@@ -25,7 +26,8 @@ public sealed partial class GitBuilds(
     ISwarmApplicationStore applicationStore,
     ApplicationMutationGate gate,
     GitHubApps? gitHubApps = null,
-    IGitHubStore? gitHubStore = null)
+    IGitHubStore? gitHubStore = null,
+    InternalRegistryService? internalRegistry = null)
 {
     private const int DefaultHistoryLimit = 20;
 
@@ -43,7 +45,13 @@ public sealed partial class GitBuilds(
             throw new ApplicationProblem(403, "Git sources can only be configured for UnHost-managed applications.");
 
         var source = await store.FindSourceAsync(swarmId, inspected.Name, cancellationToken);
-        return source is null ? null : ToSourceResponse(source);
+        if (source is null)
+            return null;
+
+        var effectiveRepo = source.UseInternalRegistry && internalRegistry is not null
+            ? await internalRegistry.TryGetEffectiveTargetRepositoryAsync(swarmId, inspected.Name, cancellationToken)
+            : source.TargetRepository;
+        return ToSourceResponse(source, effectiveRepo);
     }
 
     public async Task<ApplicationGitSourceResponse> UpsertGitSourceAsync(
@@ -63,10 +71,15 @@ public sealed partial class GitBuilds(
         var defaultRef = GitBuildValidation.ValidateGitRef(request.DefaultRef, allowDefault: true);
         var dockerfilePath = GitBuildValidation.ValidateDockerfilePath(request.DockerfilePath);
         var buildContext = GitBuildValidation.ValidateBuildContext(request.BuildContext);
-        var targetRepository = GitBuildValidation.ValidateTargetRepository(request.TargetRepository);
         var registryCredentialId = string.IsNullOrWhiteSpace(request.RegistryCredentialId)
             ? null
             : request.RegistryCredentialId.Trim();
+        var (useInternalRegistry, storedTargetRepository, effectiveTargetRepository) = await ResolveTargetRepositoryConfigAsync(
+            swarmId,
+            inspected.Name,
+            request.TargetRepository,
+            registryCredentialId,
+            cancellationToken);
         var gitHubAppId = string.IsNullOrWhiteSpace(request.GitHubAppId)
             ? null
             : request.GitHubAppId.Trim();
@@ -107,7 +120,7 @@ public sealed partial class GitBuilds(
 
             if (registryCredentialId is not null)
             {
-                _ = await registries.ResolveBuildAuthAsync(registryCredentialId, targetRepository, cancellationToken);
+                _ = await registries.ResolveBuildAuthAsync(registryCredentialId, effectiveTargetRepository, cancellationToken);
             }
 
             if (gitHubAppId is not null)
@@ -186,7 +199,8 @@ public sealed partial class GitBuilds(
                     DefaultRef = defaultRef,
                     DockerfilePath = dockerfilePath,
                     BuildContext = buildContext,
-                    TargetRepository = targetRepository,
+                    TargetRepository = storedTargetRepository,
+                    UseInternalRegistry = useInternalRegistry,
                     RegistryCredentialId = registryCredentialId,
                     GitUsername = finalUsername,
                     EncryptedGitSecret = finalEncryptedSecret,
@@ -214,7 +228,8 @@ public sealed partial class GitBuilds(
                 existing.DefaultRef = defaultRef;
                 existing.DockerfilePath = dockerfilePath;
                 existing.BuildContext = buildContext;
-                existing.TargetRepository = targetRepository;
+                existing.TargetRepository = storedTargetRepository;
+                existing.UseInternalRegistry = useInternalRegistry;
                 existing.RegistryCredentialId = registryCredentialId;
                 existing.GitUsername = finalUsername;
                 existing.EncryptedGitSecret = finalEncryptedSecret;
@@ -233,7 +248,7 @@ public sealed partial class GitBuilds(
             }
 
             await store.SaveAsync(cancellationToken);
-            return ToSourceResponse(existing);
+            return ToSourceResponse(existing, effectiveTargetRepository);
         }
         finally
         {
@@ -286,7 +301,15 @@ public sealed partial class GitBuilds(
         var gitRef = GitBuildValidation.ValidateGitRef(request.GitRef, allowDefault: true);
         var dockerfilePath = GitBuildValidation.ValidateDockerfilePath(request.DockerfilePath);
         var buildContext = GitBuildValidation.ValidateBuildContext(request.BuildContext);
-        var targetRepository = GitBuildValidation.ValidateTargetRepository(request.TargetRepository);
+        var registryCredentialId = string.IsNullOrWhiteSpace(request.RegistryCredentialId)
+            ? null
+            : request.RegistryCredentialId.Trim();
+        var (useInternalRegistry, _, targetRepository) = await ResolveTargetRepositoryConfigAsync(
+            swarmId,
+            rawName,
+            request.TargetRepository,
+            registryCredentialId,
+            cancellationToken);
         var gitHubAppId = string.IsNullOrWhiteSpace(request.GitHubAppId)
             ? null
             : request.GitHubAppId.Trim();
@@ -333,10 +356,6 @@ public sealed partial class GitBuilds(
         var liveServices = await apps.ListAsync(swarmId, cancellationToken);
         if (liveServices.Any(s => string.Equals(s.Name, rawName, StringComparison.Ordinal)))
             throw new ApplicationProblem(409, "A Docker service already uses this application name. Choose another name.");
-
-        var registryCredentialId = string.IsNullOrWhiteSpace(request.RegistryCredentialId)
-            ? null
-            : request.RegistryCredentialId.Trim();
 
         var buildId = Guid.NewGuid().ToString("N");
         var started = false;
@@ -426,6 +445,7 @@ public sealed partial class GitBuilds(
                 DockerfilePath = dockerfilePath,
                 BuildContext = buildContext,
                 TargetRepository = targetRepository,
+                UseInternalRegistry = useInternalRegistry,
                 GitUsername = gitUsername,
                 GitToken = gitToken,
                 GitHubAppId = gitHubAppId,
@@ -491,8 +511,10 @@ public sealed partial class GitBuilds(
             }
         }
 
+        var (effectiveTargetRepository, useInternalRegistry) = await ResolveSourceTargetRepositoryForBuildAsync(
+            source, cancellationToken);
         var resolvedRegistry = await registries.ResolveBuildAuthAsync(
-            source.RegistryCredentialId, source.TargetRepository, cancellationToken);
+            source.RegistryCredentialId, effectiveTargetRepository, cancellationToken);
 
         var buildId = Guid.NewGuid().ToString("N");
         if (!coordinator.TryReserveApplicationSlot(swarmId, inspected.Name, buildId, source.GitHubAppId))
@@ -513,7 +535,7 @@ public sealed partial class GitBuilds(
                 DisplayGitRef = gitRef,
                 DockerfilePath = source.DockerfilePath,
                 BuildContext = source.BuildContext,
-                TargetRepository = source.TargetRepository,
+                TargetRepository = effectiveTargetRepository,
                 RegistryCredentialId = resolvedRegistry.CredentialId,
                 RegistryCredentialName = resolvedRegistry.CredentialName,
                 Trigger = "git_deploy",
@@ -539,7 +561,8 @@ public sealed partial class GitBuilds(
                 DisplayGitRef = gitRef,
                 DockerfilePath = source.DockerfilePath,
                 BuildContext = source.BuildContext,
-                TargetRepository = source.TargetRepository,
+                TargetRepository = effectiveTargetRepository,
+                UseInternalRegistry = useInternalRegistry,
                 GitUsername = source.GitHubAppId is null ? source.GitUsername : null,
                 GitToken = gitToken,
                 GitHubAppId = source.GitHubAppId,
@@ -765,11 +788,15 @@ public sealed partial class GitBuilds(
         }
 
         var repo = GitBuildValidation.ValidateRepositoryUrl(source.RepositoryUrl);
+        string effectiveTargetRepository;
+        bool useInternalRegistry;
         RegistryCredentials.ResolvedBuildRegistryAuth resolvedRegistry;
         try
         {
+            (effectiveTargetRepository, useInternalRegistry) = await ResolveSourceTargetRepositoryForBuildAsync(
+                source, cancellationToken);
             resolvedRegistry = await registries.ResolveBuildAuthAsync(
-                source.RegistryCredentialId, source.TargetRepository, cancellationToken);
+                source.RegistryCredentialId, effectiveTargetRepository, cancellationToken);
         }
         catch (ApplicationProblem problem)
         {
@@ -829,7 +856,7 @@ public sealed partial class GitBuilds(
                 DisplayGitRef = push.BranchName,
                 DockerfilePath = source.DockerfilePath,
                 BuildContext = source.BuildContext,
-                TargetRepository = source.TargetRepository,
+                TargetRepository = effectiveTargetRepository,
                 RegistryCredentialId = resolvedRegistry.CredentialId,
                 RegistryCredentialName = resolvedRegistry.CredentialName,
                 Trigger = "github_push",
@@ -873,7 +900,8 @@ public sealed partial class GitBuilds(
                 DisplayGitRef = push.BranchName,
                 DockerfilePath = source.DockerfilePath,
                 BuildContext = source.BuildContext,
-                TargetRepository = source.TargetRepository,
+                TargetRepository = effectiveTargetRepository,
+                UseInternalRegistry = useInternalRegistry,
                 GitUsername = null,
                 GitToken = null,
                 GitHubAppId = source.GitHubAppId,
@@ -1008,7 +1036,9 @@ public sealed partial class GitBuilds(
         return ToBuildResponse(record);
     }
 
-    public static ApplicationGitSourceResponse ToSourceResponse(ApplicationGitSource source) => new(
+    public static ApplicationGitSourceResponse ToSourceResponse(
+        ApplicationGitSource source,
+        string? effectiveTargetRepository = null) => new(
         source.RepositoryUrl,
         source.DefaultRef,
         source.DockerfilePath,
@@ -1024,7 +1054,83 @@ public sealed partial class GitBuilds(
         source.GitHubRepositoryId,
         source.GitHubRepositoryFullName,
         source.AutoDeployEnabled,
-        source.AutoDeployBranch);
+        source.AutoDeployBranch,
+        source.UseInternalRegistry,
+        effectiveTargetRepository ?? (string.IsNullOrWhiteSpace(source.TargetRepository) ? null : source.TargetRepository));
+
+    private async Task<(bool UseInternalRegistry, string StoredTargetRepository, string EffectiveTargetRepository)> ResolveTargetRepositoryConfigAsync(
+        string swarmId,
+        string applicationName,
+        string? requestedTargetRepository,
+        string? registryCredentialId,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(requestedTargetRepository))
+        {
+            if (registryCredentialId is not null)
+            {
+                throw new ApplicationProblem(
+                    400,
+                    "Specify a custom target image repository when selecting an external registry credential, or leave both empty to use the UnHost internal registry.");
+            }
+
+            if (internalRegistry is null)
+            {
+                var validatedFallback = GitBuildValidation.ValidateTargetRepository(requestedTargetRepository);
+                return (false, validatedFallback, validatedFallback);
+            }
+
+            var config = await internalRegistry.GetOrCreateConfigAsync(cancellationToken);
+            if (!config.Enabled)
+            {
+                throw new ApplicationProblem(
+                    409,
+                    "The UnHost internal container registry is disabled. Enable it in Registries or provide a custom target image repository.");
+            }
+
+            var effective = InternalRegistryNaming.BuildFullRepository(
+                InternalRegistryNaming.ResolveEffectiveHost(config.LocalPort, config.PublicHostname),
+                swarmId,
+                applicationName);
+            return (true, string.Empty, effective);
+        }
+
+        var validated = GitBuildValidation.ValidateTargetRepository(requestedTargetRepository);
+        return (false, validated, validated);
+    }
+
+    private async Task<(string EffectiveTargetRepository, bool UseInternalRegistry)> ResolveSourceTargetRepositoryForBuildAsync(
+        ApplicationGitSource source,
+        CancellationToken cancellationToken)
+    {
+        if (source.UseInternalRegistry || string.IsNullOrWhiteSpace(source.TargetRepository))
+        {
+            if (internalRegistry is null)
+            {
+                throw new ApplicationProblem(
+                    503,
+                    "The UnHost internal container registry is not available. Configure a custom target image repository for this application.");
+            }
+
+            var config = await internalRegistry.GetOrCreateConfigAsync(cancellationToken);
+            if (!config.Enabled)
+            {
+                throw new ApplicationProblem(
+                    409,
+                    "The UnHost internal container registry is disabled. Enable it in Registries or configure a custom target image repository.");
+            }
+
+            var effective = InternalRegistryNaming.BuildFullRepository(
+                InternalRegistryNaming.ResolveEffectiveHost(config.LocalPort, config.PublicHostname),
+                source.SwarmId,
+                source.ApplicationName);
+            return (effective, true);
+        }
+
+        var isInternal = internalRegistry is not null &&
+            await internalRegistry.IsInternalRegistryImageAsync(source.TargetRepository, cancellationToken);
+        return (source.TargetRepository, isInternal);
+    }
 
     private static (bool Enabled, string? Branch) ValidateAutoDeployConfig(
         bool hasGitHubApp,

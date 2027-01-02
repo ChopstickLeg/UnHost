@@ -25,9 +25,11 @@ function quote(value: string) {
 const command = computed(() => {
   const token = issued.value
   if (!token || expired.value) return ''
+  const port = token.internalRegistryLocalPort ?? 5050
   return 'docker volume create --label unhost.ingress.admin=true unhost-caddy-admin &&\n' + [
     `docker run -d --name ${quote('unhost-agent-' + token.clusterId.slice(0, 8))} --restart unless-stopped`,
     '--group-add "$(stat -c %g /var/run/docker.sock)"',
+    `-p 127.0.0.1:${port}:${port}`,
     '-v /var/run/docker.sock:/var/run/docker.sock',
     '-v unhost-caddy-admin:/run/unhost-caddy',
     `-v ${quote('unhost-agent-' + token.clusterId + ':/data')}`,
@@ -35,6 +37,7 @@ const command = computed(() => {
     `-e UNHOST_CA_FINGERPRINT=${quote(token.caFingerprintSha256)}`,
     `-e UNHOST_CA_CERTIFICATE=${quote(token.caCertificateBase64)}`,
     `-e UNHOST_JOIN_TOKEN=${quote(token.token)}`,
+    `-e UNHOST_REGISTRY_PROXY_LISTEN=${quote('0.0.0.0:' + port)}`,
     'unhost-agent:local',
   ].join(' \\' + '\n  ')
 })

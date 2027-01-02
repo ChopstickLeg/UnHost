@@ -200,7 +200,22 @@ With an authenticated operator session and CSRF token, pass `?swarmId=<id>` (or 
 
 ## Build and deploy from a Git repository
 
-UnHost builds public and private HTTPS Git repositories on an installation-configured Docker builder, pushes the resulting image to an operator-configured registry, and deploys the pushed `sha256` digest through the standard Swarm image workflow so any cluster node can pull the artifact directly from the registry.
+UnHost builds public and private HTTPS Git repositories on an installation-configured Docker builder, pushes the resulting image to the **UnHost-managed internal container registry** by default (or an operator-configured external registry), and deploys the pushed `sha256` digest through the standard Swarm image workflow so cluster nodes can pull the artifact consistently across rollouts, restarts, and rollbacks.
+
+### UnHost-managed internal container registry
+
+Git and GitHub deployments work out of the box without configuring an external registry or registry credential:
+
+- **Automatic provisioning & security:** UnHost automatically provisions and maintains a `registry:2` container (`unhost-registry`) backed by a persistent Docker volume (`unhost-registry-data`) and auto-generated HTTP Basic Auth (`htpasswd`, encrypted at rest with ASP.NET Core Data Protection). The local loopback port (default `127.0.0.1:5050`) is bound strictly to host loopback.
+- **Cross-cluster access (local + remote agents):**
+  - **Zero-config default (loopback + agent mTLS gRPC tunnel):** Local single-node builds push and pull via `127.0.0.1:5050`. Remote `unhost-agent` instances expose a read-only OCI pull proxy on `127.0.0.1:5050` (`-p 127.0.0.1:5050:5050`) that streams image layers over the existing mTLS gRPC connection (`ProxyRegistry`) — no DNS or `daemon.json` changes required.
+  - **Optional HTTPS domain via Caddy (direct multi-node/remote pulls):** Configure a public HTTPS hostname (for example `registry.example.com`) under **Registries** (`/registries`). UnHost attaches `unhost-registry` and `unhost-caddy` to an attachable overlay network (`unhost-registry-ingress`) and configures automatic HTTPS in Caddy so every local and remote Swarm manager, worker node, and dedicated builder pulls directly over trusted HTTPS.
+- **Retention & garbage collection:** UnHost retains the latest *N* builds per application (default `5`), always protects active Swarm service digests and rollback-eligible working deployments across all clusters, deletes expired unreferenced manifests, and runs `registry garbage-collect` both on a configurable schedule (daily by default) and on demand.
+- **Per-app external override:** Operators can still supply a custom **Target image repository** (and optional **Container registry credential**) on any application to push to GHCR, Docker Hub, or a private registry.
+- **Endpoints & optional environment variables:**
+  - `GET /api/registries/internal`, `PUT /api/registries/internal`, `POST /api/registries/internal/provision`, `POST /api/registries/internal/gc`, `POST /api/registries/internal/rotate-credentials`.
+  - `UnHost__InternalRegistry__LocalPort` (default `5050`), `UnHost__InternalRegistry__Image` (default `registry:2`), `UnHost__InternalRegistry__GcCheckIntervalSeconds` (default `900`, `0` to disable scheduled GC), `UnHost__InternalRegistry__InternalEndpoint` (optional explicit internal API URL override).
+  - Agent environment variable: `UNHOST_REGISTRY_PROXY_LISTEN` (defaults to `0.0.0.0:5050` inside the agent container; publish `-p 127.0.0.1:5050:5050` on the remote host).
 
 ### Builder configuration
 

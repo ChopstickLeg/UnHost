@@ -20,12 +20,16 @@ public sealed record AgentOptions(
     string CaddyAdminSocketPath,
     string AgentVersion,
     string? ImageDigest = null,
-    string? CaCertificateBase64 = null);
+    string? CaCertificateBase64 = null,
+    string? RegistryProxyListenAddress = null);
 
 public sealed class AgentRunner(AgentOptions options, AgentCommandHandler? commandHandler = null)
 {
     private const int MaxGrpcMessageBytes = 16 * 1024 * 1024;
     private static readonly TimeSpan RenewalCheckInterval = TimeSpan.FromHours(12);
+    private int _registryProxyBoundPort;
+
+    public int RegistryProxyBoundPort => Volatile.Read(ref _registryProxyBoundPort);
 
     public static Uri ValidateControlPlaneUrl(string rawUrl)
     {
@@ -154,6 +158,22 @@ public sealed class AgentRunner(AgentOptions options, AgentCommandHandler? comma
         var dispatcher = commandHandler ?? new AgentCommandHandler(docker!, caddy!, CaddyService.AdminDirectory, options.CaddyAdminSocketPath);
         var logStreams = new ServiceLogStreams(dispatcher.Docker, NullLogger<ServiceLogStreams>.Instance);
 
+        AgentRegistryProxy? registryProxy = null;
+        if (AgentRegistryProxy.TryParseListenEndPoint(options.RegistryProxyListenAddress, out var proxyEndPoint) &&
+            proxyEndPoint is not null)
+        {
+            try
+            {
+                registryProxy = new AgentRegistryProxy(proxyEndPoint);
+                Volatile.Write(ref _registryProxyBoundPort, registryProxy.BoundPort);
+                Console.WriteLine($"Internal registry pull proxy listening on {proxyEndPoint.Address}:{registryProxy.BoundPort}.");
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Could not start internal registry pull proxy on {proxyEndPoint}: {ex.Message}");
+            }
+        }
+
         var backoff = TimeSpan.FromSeconds(1);
         var renewalBackoff = TimeSpan.FromSeconds(5);
         var nextForcedRenewalAllowedAt = DateTimeOffset.MinValue;
@@ -215,9 +235,12 @@ public sealed class AgentRunner(AgentOptions options, AgentCommandHandler? comma
                         ClusterId = connectionCredentials.ClusterId,
                         AgentVersion = options.AgentVersion,
                         ImageDigest = options.ImageDigest ?? string.Empty,
-                        Hostname = Environment.MachineName
+                        Hostname = Environment.MachineName,
+                        RegistryProxyEnabled = registryProxy is not null,
+                        RegistryProxyPort = registryProxy?.BoundPort ?? 0
                     };
                     hello.TrustedCaFingerprints.AddRange(connectionCredentials.TrustedCaFingerprints);
+                    registryProxy?.SetActiveChannel(channel);
 
                     await WriteAsync(call.RequestStream, writeLock, new AgentMessage { Hello = hello }, connection.Token);
 
@@ -396,6 +419,7 @@ public sealed class AgentRunner(AgentOptions options, AgentCommandHandler? comma
                 }
                 finally
                 {
+                    registryProxy?.SetActiveChannel(null);
                     if (updatedCredentials is not null)
                     {
                         // Dispose the previous credentials now that channel + handler have exited scope.
@@ -407,6 +431,11 @@ public sealed class AgentRunner(AgentOptions options, AgentCommandHandler? comma
         }
         finally
         {
+            if (registryProxy is not null)
+            {
+                Volatile.Write(ref _registryProxyBoundPort, 0);
+                await registryProxy.DisposeAsync();
+            }
             credentials.Dispose();
         }
     }

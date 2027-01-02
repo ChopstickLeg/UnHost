@@ -15,6 +15,7 @@ export interface Enrollment {
   expiresAt: string
   caFingerprintSha256: string
   caCertificateBase64: string
+  internalRegistryLocalPort?: number
 }
 
 export async function listAgents(): Promise<Agent[]> {

@@ -26,6 +26,7 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
     public DbSet<GitHubManifestSession> GitHubManifestSessions => Set<GitHubManifestSession>();
     public DbSet<GitHubWebhookDelivery> GitHubWebhookDeliveries => Set<GitHubWebhookDelivery>();
     public DbSet<GitHubWebhookDeliveryDispatch> GitHubWebhookDeliveryDispatches => Set<GitHubWebhookDeliveryDispatch>();
+    public DbSet<InternalRegistryConfig> InternalRegistrySettings => Set<InternalRegistryConfig>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -109,6 +110,7 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
             source.HasOne<RegistryCredential>().WithMany().HasForeignKey(x => x.RegistryCredentialId).OnDelete(DeleteBehavior.Restrict);
             source.HasOne<GitHubAppConnection>().WithMany().HasForeignKey(x => x.GitHubAppId).OnDelete(DeleteBehavior.Restrict);
             source.Property(x => x.AutoDeployEnabled).HasDefaultValue(false);
+            source.Property(x => x.UseInternalRegistry).HasDefaultValue(false);
             source.HasIndex(x => x.RegistryCredentialId);
             source.HasIndex(x => x.GitHubAppId);
             source.HasIndex(x => new { x.GitHubAppId, x.GitHubRepositoryId, x.AutoDeployEnabled });
@@ -211,6 +213,19 @@ public sealed class UnhostDbContext(DbContextOptions<UnhostDbContext> options) :
                 .WithMany()
                 .HasForeignKey(x => x.GitHubAppConnectionId)
                 .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<InternalRegistryConfig>(settings =>
+        {
+            settings.ToTable("InternalRegistrySettings", table => table.HasCheckConstraint("CK_InternalRegistrySettings_SingleRow", "Id = 1"));
+            settings.HasKey(x => x.Id);
+            settings.Property(x => x.Id).ValueGeneratedNever();
+            settings.Property(x => x.Enabled).HasDefaultValue(true);
+            settings.Property(x => x.LocalPort).HasDefaultValue(5050);
+            settings.Property(x => x.ManageCaddyRoute).HasDefaultValue(true);
+            settings.Property(x => x.RetentionKeepCount).HasDefaultValue(5);
+            settings.Property(x => x.AutoGcEnabled).HasDefaultValue(true);
+            settings.Property(x => x.GcIntervalHours).HasDefaultValue(24);
         });
     }
 }

@@ -509,8 +509,8 @@ async function saveSource() {
       formError.value = 'Select a connected GitHub App and repository.'
       return
     }
-    if (!targetRepository.value.trim()) {
-      formError.value = 'Enter a target image repository.'
+    if (!targetRepository.value.trim() && registryCredentialId.value) {
+      formError.value = 'Enter a custom target image repository when selecting an external registry credential, or clear both to use the UnHost internal registry.'
       return
     }
 
@@ -524,8 +524,8 @@ async function saveSource() {
         defaultRef: effectiveDefaultRef,
         dockerfilePath: dockerfilePath.value.trim() || 'Dockerfile',
         buildContext: buildContext.value.trim() || '.',
-        targetRepository: targetRepository.value.trim(),
-        registryCredentialId: registryCredentialId.value || null,
+        targetRepository: targetRepository.value.trim() || null,
+        registryCredentialId: targetRepository.value.trim() ? (registryCredentialId.value || null) : null,
         gitHubAppId: selectedGitHubAppId.value,
         gitHubInstallationId: repo?.installationId ?? fallbackInstId,
         gitHubRepositoryId: repo?.id ?? fallbackRepoId,
@@ -547,8 +547,12 @@ async function saveSource() {
     return
   }
 
-  if (!repoUrl.value.trim() || !targetRepository.value.trim()) {
-    formError.value = 'Enter both a Git repository URL and a target image repository.'
+  if (!repoUrl.value.trim()) {
+    formError.value = 'Enter an HTTPS Git repository URL.'
+    return
+  }
+  if (!targetRepository.value.trim() && registryCredentialId.value) {
+    formError.value = 'Enter a custom target image repository when selecting an external registry credential, or clear both to use the UnHost internal registry.'
     return
   }
 
@@ -559,8 +563,8 @@ async function saveSource() {
       defaultRef: defaultRef.value.trim() || 'main',
       dockerfilePath: dockerfilePath.value.trim() || 'Dockerfile',
       buildContext: buildContext.value.trim() || '.',
-      targetRepository: targetRepository.value.trim(),
-      registryCredentialId: registryCredentialId.value || null,
+      targetRepository: targetRepository.value.trim() || null,
+      registryCredentialId: targetRepository.value.trim() ? (registryCredentialId.value || null) : null,
       gitUsername: clearGitCredentials.value ? null : (gitUsername.value.trim() || null),
       gitToken: clearGitCredentials.value ? null : (gitToken.value || null),
       clearGitCredentials: clearGitCredentials.value,
@@ -956,13 +960,6 @@ onBeforeUnmount(() => {
             @input="markDockerfileManuallyEdited()"
           />
         </div>
-        <div class="space-y-1">
-          <Label for="git-source-target">Target image repository</Label>
-          <Input id="git-source-target" v-model="targetRepository" class="font-mono text-xs" placeholder="ghcr.io/org/my-app" required :disabled="savingSource" />
-          <p class="text-[11px] text-muted-foreground">
-            Registry path where UnHost pushes the built image so Swarm can deploy its digest.
-          </p>
-        </div>
 
         <div class="space-y-2 rounded-md border border-border bg-background/40 p-3 sm:col-span-2">
           <label class="flex items-center gap-2 text-xs font-medium">
@@ -1006,10 +1003,6 @@ onBeforeUnmount(() => {
           <Input id="git-source-ref" v-model="defaultRef" class="font-mono text-xs" placeholder="main" required :disabled="savingSource" />
         </div>
         <div class="space-y-1">
-          <Label for="git-source-target">Target image repository</Label>
-          <Input id="git-source-target" v-model="targetRepository" class="font-mono text-xs" placeholder="ghcr.io/org/my-app" required :disabled="savingSource" />
-        </div>
-        <div class="space-y-1">
           <Label for="git-source-dockerfile">Dockerfile path</Label>
           <Input id="git-source-dockerfile" v-model="dockerfilePath" class="font-mono text-xs" placeholder="Dockerfile" :disabled="savingSource" />
         </div>
@@ -1019,16 +1012,36 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div class="space-y-1">
-        <Label for="git-source-registry">Container registry credential (for pushing &amp; pulling built image)</Label>
-        <Select
-          id="git-source-registry"
-          v-model="registryCredentialId"
-          :options="registryOptions"
-          placeholder="No credential (public / unauthenticated local registry)"
-          :disabled="savingSource"
-        />
-      </div>
+      <details :open="Boolean(targetRepository.trim() || registryCredentialId)" class="rounded-md border border-border bg-background/40 p-3">
+        <summary class="cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground">
+          Container registry override (optional — defaults to UnHost internal registry)
+        </summary>
+        <div class="mt-3 grid gap-3 sm:grid-cols-2">
+          <div class="space-y-1">
+            <Label for="git-source-target">Target image repository (optional)</Label>
+            <Input
+              id="git-source-target"
+              v-model="targetRepository"
+              class="font-mono text-xs"
+              placeholder="Leave blank for UnHost internal registry (e.g. ghcr.io/org/my-app)"
+              :disabled="savingSource"
+            />
+            <p class="text-[11px] text-muted-foreground">
+              Leave empty to use the UnHost-managed internal registry automatically.
+            </p>
+          </div>
+          <div class="space-y-1">
+            <Label for="git-source-registry">Container registry credential (optional)</Label>
+            <Select
+              id="git-source-registry"
+              v-model="registryCredentialId"
+              :options="registryOptions"
+              placeholder="Automatic (UnHost internal) / Public"
+              :disabled="savingSource"
+            />
+          </div>
+        </div>
+      </details>
 
       <div v-if="sourceProvider === 'manual'" class="space-y-2 border-t border-border pt-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1080,7 +1093,15 @@ onBeforeUnmount(() => {
         </div>
         <div class="min-w-0">
           <dt class="text-muted-foreground">Target repository</dt>
-          <dd class="truncate font-mono">{{ source.targetRepository }}</dd>
+          <dd class="truncate font-mono">
+            <template v-if="source.useInternalRegistry || !source.targetRepository">
+              UnHost internal registry
+              <span v-if="source.effectiveTargetRepository" class="text-muted-foreground">
+                ({{ source.effectiveTargetRepository }})
+              </span>
+            </template>
+            <template v-else>{{ source.targetRepository }}</template>
+          </dd>
         </div>
         <div class="min-w-0">
           <dt class="text-muted-foreground">Authentication</dt>
@@ -1104,7 +1125,13 @@ onBeforeUnmount(() => {
         </div>
         <div class="min-w-0 sm:col-span-2">
           <dt class="text-muted-foreground">Registry credential</dt>
-          <dd class="truncate">{{ linkedRegistry ? `${linkedRegistry.name} (${linkedRegistry.serverAddress})` : 'None (unauthenticated)' }}</dd>
+          <dd class="truncate">
+            {{ linkedRegistry
+              ? `${linkedRegistry.name} (${linkedRegistry.serverAddress})`
+              : (source.useInternalRegistry || !source.targetRepository
+                ? 'UnHost Internal Registry (automatic)'
+                : 'None (unauthenticated)') }}
+          </dd>
         </div>
       </dl>
 

@@ -15,7 +15,7 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20270102012944_AddGitHubAppsAndPushWebhooks";
+    public override string LastMigrationId => "20270102064805_AddInternalContainerRegistry";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -235,6 +235,11 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
 
                 b.Property<long>("UpdatedAt")
                     .HasColumnType("INTEGER");
+
+                b.Property<bool>("UseInternalRegistry")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("INTEGER")
+                    .HasDefaultValue(false);
 
                 b.HasKey("SwarmId", "ApplicationName");
 
@@ -643,6 +648,91 @@ partial class UnhostDbContextModelSnapshot : ModelSnapshot
                 b.ToTable("InstallationSetup", t =>
                     {
                         t.HasCheckConstraint("CK_InstallationSetup_SingleRow", "Id = 1");
+                    });
+            });
+
+        modelBuilder.Entity("Unhost.Application.Models.Database.InternalRegistryConfig", b =>
+            {
+                b.Property<int>("Id")
+                    .HasColumnType("INTEGER");
+
+                b.Property<bool>("AutoGcEnabled")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("INTEGER")
+                    .HasDefaultValue(true);
+
+                b.Property<long>("CreatedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<bool>("Enabled")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("INTEGER")
+                    .HasDefaultValue(true);
+
+                b.Property<string>("EncryptedPassword")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<int>("GcIntervalHours")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("INTEGER")
+                    .HasDefaultValue(24);
+
+                b.Property<long?>("LastGcAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<int?>("LastGcManifestsDeleted")
+                    .HasColumnType("INTEGER");
+
+                b.Property<long?>("LastGcReclaimedBytes")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("LastGcStatus")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("LastGcSummary")
+                    .HasColumnType("TEXT");
+
+                b.Property<int>("LocalPort")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("INTEGER")
+                    .HasDefaultValue(5050);
+
+                b.Property<bool>("ManageCaddyRoute")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("INTEGER")
+                    .HasDefaultValue(true);
+
+                b.Property<string>("PasswordBcryptHash")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("PreviousPasswordBcryptHash")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("PreviousUsername")
+                    .HasColumnType("TEXT");
+
+                b.Property<string>("PublicHostname")
+                    .HasColumnType("TEXT");
+
+                b.Property<int>("RetentionKeepCount")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("INTEGER")
+                    .HasDefaultValue(5);
+
+                b.Property<long>("UpdatedAt")
+                    .HasColumnType("INTEGER");
+
+                b.Property<string>("Username")
+                    .IsRequired()
+                    .HasColumnType("TEXT");
+
+                b.HasKey("Id");
+
+                b.ToTable("InternalRegistrySettings", t =>
+                    {
+                        t.HasCheckConstraint("CK_InternalRegistrySettings_SingleRow", "Id = 1");
                     });
             });
 

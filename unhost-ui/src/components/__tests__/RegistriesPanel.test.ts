@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import RegistriesPanel from '../RegistriesPanel.vue'
-import type { RegistryCredential } from '@/lib/registries'
+import type { InternalRegistryStatus, RegistryCredential } from '@/lib/registries'
 
 enableAutoUnmount(afterEach)
 const fetchMock = vi.fn<typeof fetch>()
@@ -15,6 +15,47 @@ const ghcr: RegistryCredential = {
   updatedAt: 1700000000000,
 }
 
+const defaultInternalStatus: InternalRegistryStatus = {
+  enabled: true,
+  provisioned: true,
+  running: true,
+  healthy: true,
+  state: 'running',
+  error: null,
+  localPort: 5050,
+  publicHostname: null,
+  manageCaddyRoute: true,
+  caddyRouteActive: false,
+  caddyRouteError: null,
+  effectiveHost: '127.0.0.1:5050',
+  accessMode: 'loopback-and-agent-tunnel',
+  username: 'unhost',
+  retentionKeepCount: 5,
+  autoGcEnabled: true,
+  gcIntervalHours: 24,
+  diskUsageBytes: 24 * 1024 * 1024,
+  repositoryCount: 2,
+  imageCount: 6,
+  lastGcAt: null,
+  lastGcStatus: null,
+  lastGcSummary: null,
+  lastGcManifestsDeleted: null,
+  lastGcReclaimedBytes: null,
+  agents: [
+    {
+      clusterId: 'remote-1',
+      label: 'EU Production',
+      hostname: 'eu-mgr-1',
+      connected: true,
+      registryProxyEnabled: true,
+      registryProxyPort: 5050,
+      accessible: true,
+      accessMode: 'agent-grpc-tunnel',
+      note: null,
+    },
+  ],
+}
+
 beforeEach(() => {
   fetchMock.mockReset()
   vi.stubGlobal('fetch', fetchMock)
@@ -22,10 +63,16 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals())
 
 it('creates, validates, edits without exposing secrets, and removes a registry credential', async () => {
-  fetchMock.mockResolvedValueOnce(Response.json([]))
+  fetchMock
+    .mockResolvedValueOnce(Response.json([]))
+    .mockResolvedValueOnce(Response.json(defaultInternalStatus))
   const wrapper = mount(RegistriesPanel)
   await flushPromises()
 
+  expect(wrapper.text()).toContain('UnHost internal container registry')
+  expect(wrapper.text()).toContain('127.0.0.1:5050')
+  expect(wrapper.text()).toContain('EU Production')
+  expect(wrapper.text()).toContain('gRPC tunnel :5050')
   expect(wrapper.text()).toContain('No private registries configured yet.')
   await wrapper.findAll('button').find(b => b.text().includes('Add registry'))!.trigger('click')
 
@@ -98,11 +145,83 @@ it('creates, validates, edits without exposing secrets, and removes a registry c
 })
 
 it('blocks removal confirmation when a registry credential is in use by applications', async () => {
-  fetchMock.mockResolvedValueOnce(Response.json([{ ...ghcr, applicationCount: 2 }]))
+  fetchMock
+    .mockResolvedValueOnce(Response.json([{ ...ghcr, applicationCount: 2 }]))
+    .mockResolvedValueOnce(Response.json(defaultInternalStatus))
   const wrapper = mount(RegistriesPanel)
   await flushPromises()
 
   await wrapper.findAll('button').find(b => b.text().includes('Remove'))!.trigger('click')
   expect(wrapper.text()).toContain('Cannot remove GHCR Prod while it is used by 2 applications.')
   expect(wrapper.findAll('button').some(b => b.text().includes('Confirm removal'))).toBe(false)
+})
+
+it('configures internal registry HTTPS hostname and triggers garbage collection', async () => {
+  fetchMock
+    .mockResolvedValueOnce(Response.json([]))
+    .mockResolvedValueOnce(Response.json(defaultInternalStatus))
+  const wrapper = mount(RegistriesPanel)
+  await flushPromises()
+
+  // Configure HTTPS domain + retention
+  await wrapper.findAll('button').find(b => b.text().includes('Configure'))!.trigger('click')
+  const configForm = wrapper.get('form[aria-label="Configure internal registry"]')
+  await configForm.get('#internal-registry-hostname').setValue('registry.example.com')
+  await configForm.get('#internal-registry-retention').setValue('8')
+
+  const updatedInternal: InternalRegistryStatus = {
+    ...defaultInternalStatus,
+    publicHostname: 'registry.example.com',
+    effectiveHost: 'registry.example.com',
+    accessMode: 'https-domain',
+    caddyRouteActive: true,
+    retentionKeepCount: 8,
+  }
+  fetchMock.mockResolvedValueOnce(Response.json(updatedInternal))
+  await configForm.trigger('submit')
+  await flushPromises()
+
+  expect(fetchMock).toHaveBeenCalledWith(
+    '/api/registries/internal',
+    expect.objectContaining({
+      method: 'PUT',
+      body: JSON.stringify({
+        enabled: true,
+        localPort: 5050,
+        publicHostname: 'registry.example.com',
+        manageCaddyRoute: true,
+        retentionKeepCount: 8,
+        autoGcEnabled: true,
+        gcIntervalHours: 24,
+      }),
+    }),
+  )
+  expect(wrapper.text()).toContain('registry.example.com')
+  expect(wrapper.text()).toContain('Direct HTTPS (all clusters & workers)')
+
+  // Run garbage collection
+  fetchMock
+    .mockResolvedValueOnce(Response.json({
+      succeeded: true,
+      manifestsDeleted: 3,
+      protectedDigests: 4,
+      repositoriesScanned: 2,
+      reclaimedBytes: 12 * 1024 * 1024,
+      diskUsageBytes: 12 * 1024 * 1024,
+      summary: 'Removed 3 expired manifests across 2 repositories (protected 4 active/rollback digests).',
+      completedAt: 1700000005000,
+    }))
+    .mockResolvedValueOnce(Response.json({
+      ...updatedInternal,
+      lastGcAt: 1700000005000,
+      lastGcStatus: 'succeeded',
+      lastGcManifestsDeleted: 3,
+    }))
+
+  await wrapper.findAll('button').find(b => b.text().includes('Run garbage collection'))!.trigger('click')
+  await flushPromises()
+
+  expect(fetchMock).toHaveBeenCalledWith('/api/registries/internal/gc', expect.objectContaining({ method: 'POST' }))
+  expect(wrapper.text()).toContain('Removed 3 expired manifests')
+  expect(wrapper.text()).toContain('Reclaimed 12.0 MiB')
 })
