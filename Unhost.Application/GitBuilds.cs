@@ -619,6 +619,19 @@ public sealed partial class GitBuilds(
                 return new WebhookBuildDispatchResult(null, false, "Application is not currently deployed in this Swarm cluster.");
             }
 
+            // If the linked repository was renamed on GitHub, refresh its stored full name and canonical
+            // clone URL before building or queueing so git clone (which disables HTTP redirects when
+            // credentials are supplied) uses the current URL.
+            var (refreshedCloneUrl, normalizedFullName) = ResolveWebhookCloneUrl(source.RepositoryUrl, pushEvent.RepositoryFullName);
+            if (!string.Equals(source.GitHubRepositoryFullName, normalizedFullName, StringComparison.Ordinal) ||
+                !string.Equals(source.RepositoryUrl, refreshedCloneUrl, StringComparison.Ordinal))
+            {
+                GitBuildValidation.ValidateRepositoryUrl(refreshedCloneUrl);
+                source.GitHubRepositoryFullName = normalizedFullName;
+                source.RepositoryUrl = refreshedCloneUrl;
+                source.UpdatedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            }
+
             var triggerSummary = FormatWebhookTriggerSummary(branch, pushEvent.CommitSha, pushEvent.PusherName, pushEvent.CommitMessage, pushEvent.DeliveryId);
             var queuedRequest = new QueuedWebhookPush(
                 SwarmId: source.SwarmId,
@@ -928,6 +941,20 @@ public sealed partial class GitBuilds(
         {
             coordinator.PendingWebhookPersistGate.Release();
         }
+    }
+
+    private (string CloneUrl, string RepositoryFullName) ResolveWebhookCloneUrl(
+        string existingRepositoryUrl,
+        string repositoryFullName)
+    {
+        if (gitHubApps is not null)
+            return gitHubApps.ResolveCanonicalCloneUrl(repositoryFullName);
+
+        var (owner, repo) = GitHubValidation.ParseRepositoryFullName(repositoryFullName);
+        var baseUrl = Uri.TryCreate(existingRepositoryUrl, UriKind.Absolute, out var existingUri)
+            ? existingUri.GetLeftPart(UriPartial.Authority)
+            : "https://github.com";
+        return (GitHubValidation.NormalizeCloneUrl(baseUrl, owner, repo), $"{owner}/{repo}");
     }
 
     public async Task<GitBuildSummaryResponse[]> ListBuildsAsync(

@@ -428,6 +428,13 @@ public sealed class GitHubApps(
         return (cloneUrl, validInstallationId, matchedRepo.Id, $"{verifiedOwner}/{verifiedRepoName}");
     }
 
+    public (string CloneUrl, string RepositoryFullName) ResolveCanonicalCloneUrl(string repositoryFullName)
+    {
+        var (owner, repo) = GitHubValidation.ParseRepositoryFullName(repositoryFullName);
+        var normalizedFullName = $"{owner}/{repo}";
+        return (GitHubValidation.NormalizeCloneUrl(client.WebBaseUrl, owner, repo), normalizedFullName);
+    }
+
     public async Task<string> MintInstallationCloneTokenAsync(
         string appConnectionId,
         long installationId,
@@ -531,20 +538,7 @@ public sealed class GitHubApps(
 
     internal static GitHubWebhookDeliveryResponse ToDeliveryResponse(GitHubWebhookDelivery delivery)
     {
-        string[] buildIds = [];
-        if (!string.IsNullOrWhiteSpace(delivery.TriggeredBuildIdsJson))
-        {
-            try
-            {
-                buildIds = JsonSerializer.Deserialize(
-                    delivery.TriggeredBuildIdsJson,
-                    GitHubDeliveryJsonContext.Default.StringArray) ?? [];
-            }
-            catch (JsonException)
-            {
-                buildIds = [];
-            }
-        }
+        var buildIds = DeserializeBuildIds(delivery.TriggeredBuildIdsJson);
 
         return new GitHubWebhookDeliveryResponse(
             Id: delivery.Id,
@@ -560,6 +554,23 @@ public sealed class GitHubApps(
             Detail: delivery.Detail,
             TriggeredBuildIds: buildIds,
             ReceivedAt: delivery.ReceivedAt);
+    }
+
+    internal static string[] DeserializeBuildIds(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+            return [];
+
+        try
+        {
+            return JsonSerializer.Deserialize(
+                json,
+                GitHubDeliveryJsonContext.Default.StringArray) ?? [];
+        }
+        catch (JsonException)
+        {
+            return [];
+        }
     }
 
     internal static string SerializeBuildIds(string[] buildIds) =>

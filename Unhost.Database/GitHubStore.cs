@@ -186,14 +186,16 @@ public sealed class GitHubStore(UnhostDbContext context) : IGitHubStore
         var cutoff = staleProcessingCutoffMs;
         var nowMs = delivery.ReceivedAt;
 
-        // Atomically reclaim only deliveries that were interrupted on crash/cancel or exceeded the stale processing window.
+        // Atomically reclaim deliveries that were interrupted on crash/cancel, exceeded the stale
+        // processing window, or finished with failed/partial dispatch before every matched app succeeded.
         var reclaimed = await database.Database.ExecuteSqlAsync(
             $"""
             UPDATE GitHubWebhookDeliveries
             SET Outcome = 'processing', Detail = NULL, ReceivedAt = {nowMs}
             WHERE GitHubAppConnectionId = {appId}
               AND DeliveryId = {deliveryId}
-              AND (Outcome = 'interrupted' OR (Outcome = 'processing' AND ReceivedAt <= {cutoff}))
+              AND (Outcome IN ('interrupted', 'failed', 'partial_failure')
+                   OR (Outcome = 'processing' AND ReceivedAt <= {cutoff}))
             """,
             cancellation);
 

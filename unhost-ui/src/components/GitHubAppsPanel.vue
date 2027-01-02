@@ -75,7 +75,7 @@ function formatTimestamp(ms: number) {
 
 function outcomeClass(outcome: string) {
   if (outcome === 'triggered' || outcome === 'ping' || outcome === 'synced') return 'border-emerald-500/30 text-emerald-300'
-  if (outcome === 'queued') return 'border-amber-500/30 text-amber-300'
+  if (outcome === 'queued' || outcome === 'partial_failure') return 'border-amber-500/30 text-amber-300'
   if (outcome === 'failed') return 'border-red-500/30 text-red-300'
   return 'border-border text-muted-foreground'
 }
@@ -532,7 +532,7 @@ onBeforeUnmount(() => {
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex flex-wrap items-center gap-1.5">
                   <span class="rounded-full border px-2 py-0.5 text-[11px] capitalize" :class="outcomeClass(item.outcome)">
-                    {{ item.outcome }}
+                    {{ item.outcome.replace(/_/g, ' ') }}
                   </span>
                   <code class="text-foreground">{{ item.eventName }}</code>
                   <span v-if="item.repositoryFullName" class="font-mono text-muted-foreground">

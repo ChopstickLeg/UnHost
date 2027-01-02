@@ -606,6 +606,174 @@ public sealed class GitHubWebhooksApiTests
         }
     }
 
+    [Fact]
+    public async Task FailedAndPartialFanoutDeliveries_AllowRedelivery_AndRenamedRepoRefreshesCloneUrl()
+    {
+        await using var swarmEngine = await FakeSwarmEngine.StartAsync(SwarmId);
+        var fakeGitHub = new FakeGitHubClient(WebhookSecret, InstallationToken);
+        var fakeCloner = new FakeGitCloner();
+        var fakeBuilder = new FakeImageBuilder(Digest1);
+
+        using var factory = new ApiFactory
+        {
+            DockerSocketPath = swarmEngine.SocketPath,
+            CaddyAdminSocketPath = swarmEngine.SocketPath,
+            GitHubClient = fakeGitHub,
+            GitRepositoryCloner = fakeCloner,
+            ImageBuilder = fakeBuilder
+        };
+        using var client = factory.NewClient();
+        await SignInAsync(client);
+
+        using var importResp = await client.PostAsync("/api/docker/import", null);
+        Assert.Equal(HttpStatusCode.NoContent, importResp.StatusCode);
+
+        var appId = await ConnectAppViaManifestAsync(client, "unhost-retry-app", "code-retry");
+
+        // Create two applications linked to the same repository watching 'main'
+        var svc1 = await CreateAndLinkAppAsync(client, "fanout-one", appId, 9001, 50001, "acme-org/demo-service");
+        var svc2 = await CreateAndLinkAppAsync(client, "fanout-two", appId, 9001, 50001, "acme-org/demo-service");
+
+        using var unauth = factory.NewClient();
+
+        // 1. Total dispatch failure (builder unconfigured) -> Outcome='failed', redelivery after fix succeeds!
+        fakeBuilder.IsConfigured = false;
+        var commit1Payload = BuildPushPayloadJson(50001, "acme-org/demo-service", "refs/heads/main", Commit1, "alice", "Builder off");
+        using var failedResp = await SendWebhookAsync(unauth, appId, "push", "del-builder-off", commit1Payload, WebhookSecret);
+        Assert.Equal(HttpStatusCode.OK, failedResp.StatusCode);
+        var failedBody = (await failedResp.Content.ReadFromJsonAsync<GitHubWebhookReceiveResponse>(JsonOptions))!;
+        Assert.Equal("failed", failedBody.Outcome);
+        Assert.Empty(failedBody.TriggeredBuildIds);
+
+        fakeBuilder.IsConfigured = true;
+        using var retryAllResp = await SendWebhookAsync(unauth, appId, "push", "del-builder-off", commit1Payload, WebhookSecret);
+        Assert.Equal(HttpStatusCode.OK, retryAllResp.StatusCode);
+        var retryAllBody = (await retryAllResp.Content.ReadFromJsonAsync<GitHubWebhookReceiveResponse>(JsonOptions))!;
+        Assert.Equal("triggered", retryAllBody.Outcome);
+        Assert.Equal(2, retryAllBody.TriggeredBuildIds.Length);
+        foreach (var id in retryAllBody.TriggeredBuildIds)
+        {
+            var finished = await WaitForBuildTerminalAsync(client, SwarmId, id);
+            Assert.Equal("succeeded", finished.Status);
+        }
+
+        // Subsequent redelivery of the now-succeeded event must be treated as a duplicate
+        using var dupAfterSuccess = await SendWebhookAsync(unauth, appId, "push", "del-builder-off", commit1Payload, WebhookSecret);
+        Assert.Equal("duplicate", (await dupAfterSuccess.Content.ReadFromJsonAsync<GitHubWebhookReceiveResponse>(JsonOptions))!.Outcome);
+
+        // 2. Partial fan-out failure: temporarily mark fanout-two unavailable so fanout-one succeeds and fanout-two fails
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<UnhostDbContext>();
+            var app2 = db.SwarmApplications.Single(a => a.SwarmId == SwarmId && a.Name == "fanout-two");
+            app2.Removing = true;
+            await db.SaveChangesAsync();
+        }
+
+        var commit2Payload = BuildPushPayloadJson(50001, "acme-org/demo-service", "refs/heads/main", Commit2, "bob", "Partial fanout");
+        using var partialResp = await SendWebhookAsync(unauth, appId, "push", "del-partial-fanout", commit2Payload, WebhookSecret);
+        Assert.Equal(HttpStatusCode.OK, partialResp.StatusCode);
+        var partialBody = (await partialResp.Content.ReadFromJsonAsync<GitHubWebhookReceiveResponse>(JsonOptions))!;
+        Assert.Equal("partial_failure", partialBody.Outcome);
+        var partialBuild1 = Assert.Single(partialBody.TriggeredBuildIds);
+        Assert.Equal("succeeded", (await WaitForBuildTerminalAsync(client, SwarmId, partialBuild1)).Status);
+
+        // Restore fanout-two and redeliver the exact same delivery ID: ONLY fanout-two must build!
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<UnhostDbContext>();
+            var app2 = db.SwarmApplications.Single(a => a.SwarmId == SwarmId && a.Name == "fanout-two");
+            app2.Removing = false;
+            await db.SaveChangesAsync();
+        }
+
+        using var retryPartialResp = await SendWebhookAsync(unauth, appId, "push", "del-partial-fanout", commit2Payload, WebhookSecret);
+        Assert.Equal(HttpStatusCode.OK, retryPartialResp.StatusCode);
+        var retryPartialBody = (await retryPartialResp.Content.ReadFromJsonAsync<GitHubWebhookReceiveResponse>(JsonOptions))!;
+        Assert.Equal("triggered", retryPartialBody.Outcome);
+        var partialBuild2 = Assert.Single(retryPartialBody.TriggeredBuildIds);
+        Assert.NotEqual(partialBuild1, partialBuild2);
+        var partialBuild2Details = await WaitForBuildTerminalAsync(client, SwarmId, partialBuild2);
+        Assert.Equal("succeeded", partialBuild2Details.Status);
+        Assert.Equal("fanout-two", partialBuild2Details.ApplicationName);
+
+        // Delivery log preserves BOTH triggered build IDs across attempts, and another redelivery is a duplicate
+        var deliveries = await client.GetFromJsonAsync<GitHubWebhookDeliveryResponse[]>(
+            $"/api/github/apps/{appId}/deliveries?limit=10", JsonOptions);
+        var partialDelivery = Assert.Single(deliveries!, d => d.DeliveryId == "del-partial-fanout");
+        Assert.Equal("triggered", partialDelivery.Outcome);
+        Assert.Contains(partialBuild1, partialDelivery.TriggeredBuildIds);
+        Assert.Contains(partialBuild2, partialDelivery.TriggeredBuildIds);
+
+        using var dupPartialResp = await SendWebhookAsync(unauth, appId, "push", "del-partial-fanout", commit2Payload, WebhookSecret);
+        Assert.Equal("duplicate", (await dupPartialResp.Content.ReadFromJsonAsync<GitHubWebhookReceiveResponse>(JsonOptions))!.Outcome);
+
+        // 3. Renamed repository: same immutable repo ID with new full_name refreshes stored clone URL before cloning
+        var renamedPayload = BuildPushPayloadJson(50001, "acme-org/renamed-service", "refs/heads/main", Commit3, "carol", "After rename");
+        using var renamedResp = await SendWebhookAsync(unauth, appId, "push", "del-renamed-repo", renamedPayload, WebhookSecret);
+        Assert.Equal(HttpStatusCode.OK, renamedResp.StatusCode);
+        var renamedBody = (await renamedResp.Content.ReadFromJsonAsync<GitHubWebhookReceiveResponse>(JsonOptions))!;
+        Assert.Equal("triggered", renamedBody.Outcome);
+        Assert.Equal(2, renamedBody.TriggeredBuildIds.Length);
+        foreach (var id in renamedBody.TriggeredBuildIds)
+        {
+            var finished = await WaitForBuildTerminalAsync(client, SwarmId, id);
+            Assert.Equal("succeeded", finished.Status);
+            Assert.Equal("https://github.com/acme-org/renamed-service.git", finished.RepositoryUrl);
+        }
+
+        var renamedClones = fakeCloner.RecordedRequests.Where(r => r.GitRef == Commit3).ToArray();
+        Assert.Equal(2, renamedClones.Length);
+        Assert.All(renamedClones, req => Assert.Equal("https://github.com/acme-org/renamed-service.git", req.RepositoryUrl));
+
+        var updatedSource1 = await client.GetFromJsonAsync<ApplicationGitSourceResponse>(
+            $"/api/docker/service/{svc1}/git-source?swarmId={SwarmId}", JsonOptions);
+        var updatedSource2 = await client.GetFromJsonAsync<ApplicationGitSourceResponse>(
+            $"/api/docker/service/{svc2}/git-source?swarmId={SwarmId}", JsonOptions);
+        Assert.Equal("https://github.com/acme-org/renamed-service.git", updatedSource1!.RepositoryUrl);
+        Assert.Equal("acme-org/renamed-service", updatedSource1.GitHubRepositoryFullName);
+        Assert.Equal("https://github.com/acme-org/renamed-service.git", updatedSource2!.RepositoryUrl);
+        Assert.Equal("acme-org/renamed-service", updatedSource2.GitHubRepositoryFullName);
+    }
+
+    private static async Task<string> CreateAndLinkAppAsync(
+        HttpClient client,
+        string name,
+        string gitHubAppId,
+        long installationId,
+        long repositoryId,
+        string repositoryFullName)
+    {
+        using var createServiceResp = await client.PostAsJsonAsync($"/api/docker/service?swarmId={SwarmId}", new
+        {
+            name,
+            kind = "web",
+            image = $"localhost:5000/acme/{name}@{Digest1}",
+            mode = new { replicated = new { replicas = 1 } }
+        });
+        Assert.Equal(HttpStatusCode.OK, createServiceResp.StatusCode);
+        var createdSvc = (await createServiceResp.Content.ReadFromJsonAsync<CreateServiceResponse>(JsonOptions))!;
+
+        using var linkSourceResp = await client.PutAsJsonAsync(
+            $"/api/docker/service/{createdSvc.Id}/git-source?swarmId={SwarmId}",
+            new
+            {
+                repositoryUrl = $"https://github.com/{repositoryFullName}.git",
+                defaultRef = "main",
+                dockerfilePath = "Dockerfile",
+                buildContext = ".",
+                targetRepository = $"localhost:5000/acme/{name}",
+                gitHubAppId,
+                gitHubInstallationId = installationId,
+                gitHubRepositoryId = repositoryId,
+                gitHubRepositoryFullName = repositoryFullName,
+                autoDeployEnabled = true,
+                autoDeployBranch = "main"
+            });
+        Assert.Equal(HttpStatusCode.OK, linkSourceResp.StatusCode);
+        return createdSvc.Id;
+    }
+
     private static async Task<string> ConnectAppViaManifestAsync(HttpClient client, string name, string code)
     {
         using var manifestResp = await client.PostAsJsonAsync("/api/github/apps/manifest", new
@@ -859,7 +1027,7 @@ public sealed class GitHubWebhooksApiTests
     private sealed class FakeImageBuilder(string initialDigest) : IImageBuilder
     {
         public string NextDigest { get; set; } = initialDigest;
-        public bool IsConfigured => true;
+        public bool IsConfigured { get; set; } = true;
         public string Mode => "dedicated-docker";
 
         public Task<BuilderStatusResponse> GetStatusAsync(CancellationToken cancellationToken) =>

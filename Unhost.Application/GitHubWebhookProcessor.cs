@@ -232,6 +232,12 @@ public sealed class GitHubWebhookProcessor(
                 }
             }
 
+            var previousBuildIds = GitHubApps.DeserializeBuildIds(deliveryRecord.TriggeredBuildIdsJson);
+            var allBuildIds = previousBuildIds
+                .Concat(triggeredBuildIds)
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+
             var summaryParts = new List<string>();
             if (triggeredBuildIds.Count > 0)
                 summaryParts.Add($"Started {triggeredBuildIds.Count} build{(triggeredBuildIds.Count == 1 ? string.Empty : "s")}");
@@ -242,14 +248,34 @@ public sealed class GitHubWebhookProcessor(
             if (failedApps.Count > 0)
                 summaryParts.Add($"Failed: {string.Join("; ", failedApps)}");
 
-            deliveryRecord.Outcome = triggeredBuildIds.Count > 0
-                ? "triggered"
-                : (queuedApps.Count > 0 ? "queued" : (failedApps.Count > 0 ? "failed" : "ignored"));
+            var hasSucceededOrPriorWork = triggeredBuildIds.Count > 0 || queuedApps.Count > 0 ||
+                previousBuildIds.Length > 0 || skippedApps.Count > 0;
+            if (failedApps.Count > 0)
+            {
+                deliveryRecord.Outcome = hasSucceededOrPriorWork ? "partial_failure" : "failed";
+            }
+            else if (triggeredBuildIds.Count > 0)
+            {
+                deliveryRecord.Outcome = "triggered";
+            }
+            else if (queuedApps.Count > 0)
+            {
+                deliveryRecord.Outcome = "queued";
+            }
+            else if (previousBuildIds.Length > 0)
+            {
+                deliveryRecord.Outcome = "triggered";
+            }
+            else
+            {
+                deliveryRecord.Outcome = "ignored";
+            }
+
             deliveryRecord.Detail = summaryParts.Count > 0
                 ? string.Join(". ", summaryParts) + "."
                 : "No builds were started.";
-            deliveryRecord.TriggeredBuildIdsJson = triggeredBuildIds.Count > 0
-                ? GitHubApps.SerializeBuildIds(triggeredBuildIds.ToArray())
+            deliveryRecord.TriggeredBuildIdsJson = allBuildIds.Length > 0
+                ? GitHubApps.SerializeBuildIds(allBuildIds)
                 : null;
             await store.SaveAsync(CancellationToken.None);
             finalized = true;
